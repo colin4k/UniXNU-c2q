@@ -6,5 +6,6 @@ SECTIONS {
     .data : { *(.data*) }
     .bss (NOLOAD) : { *(.bss*) . = ALIGN(16); . += 16384; stack_top = .; }
     image_size = ALIGN(4096);
+    image_end = image_size;
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }

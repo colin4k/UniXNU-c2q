@@ -11,7 +11,7 @@ static uint64_t pair(const uint8_t *p) {
     return ((uint64_t)be(p)<<32) | be(p+4);
 }
 
-int banks(const uint8_t *b, size_t available, bank_fn emit) {
+static int walk(const uint8_t *b, size_t available, bank_fn emit, int strict) {
     if (!b || available < 40 || be(b) != 0xd00dfeed || be(b+20) != 17) return -1;
     size_t n = be(b+4), i = be(b+8), strings = be(b+12);
     size_t end = i + be(b+36), limit = strings + be(b+32);
@@ -27,6 +27,7 @@ int banks(const uint8_t *b, size_t available, bank_fn emit) {
             size_t start=i;
             while (i < end && b[i]) ++i;
             if (i==end || ++depth>128) return -1;
+            if (strict && depth==2 && same(b+start,i-start,"reserved-memory")) return -1;
             if (depth==1 && (root++ || start!=i)) return -1;
             if (depth==2) {
                 memory=0; active=1; reg=0; len=0;
@@ -40,6 +41,7 @@ int banks(const uint8_t *b, size_t available, bank_fn emit) {
             if (stop==limit) return -1;
             const uint8_t *p=b+key;
             size_t k=stop-key;
+            if (strict && (same(p,k,"linux,initrd-start") || same(p,k,"linux,initrd-end") || same(p,k,"linux,usable-memory-range"))) return -1;
             if (depth==1 && size==4) {
                 if (same(p,k,"#address-cells")) ac=be(b+i);
                 if (same(p,k,"#size-cells")) sc=be(b+i);
@@ -67,4 +69,11 @@ int banks(const uint8_t *b, size_t available, bank_fn emit) {
         } else if (tag!=4) return -1;
     }
     return -1;
+}
+
+int banks(const uint8_t *b, size_t n, bank_fn emit) {
+    return walk(b,n,emit,0);
+}
+int virt_banks(const uint8_t *b, size_t n, bank_fn emit) {
+    return walk(b,n,emit,1);
 }

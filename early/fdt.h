@@ -6,3 +6,4 @@ static inline uint32_t be(const uint8_t *p) {
 }
 typedef void (*bank_fn)(uint64_t, uint64_t);
 int banks(const uint8_t *, size_t, bank_fn);
+int virt_banks(const uint8_t *, size_t, bank_fn);

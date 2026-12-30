@@ -39,6 +39,8 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False):
                 if not chunk:
                     break
                 log.extend(chunk)
+                if b"FAULT END" in log and not trap:
+                    break
                 if end in log and b'\n' in log[log.index(end):]:
                     break
         finally:
@@ -61,6 +63,8 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False):
         print('EL1 trap OK', hex(offset))
         return
     banks = [(int(a,16),int(b,16)) for a,b in re.findall(r'^BANK (\w+) (\w+)$',text,re.M)]
+    if not efi and "PAGES 0000000040200000 0000000040210000" not in text.splitlines():
+        raise ValueError("Unexpected page allocation: " + text[-400:])
     if end not in log or banks != [(0x40000000,mib<<20)]:
         raise ValueError((label,banks,text[-400:]))
     if efi:
