@@ -1,0 +1,39 @@
+# UniXNU-c2q · SM-N9860
+
+三星 Galaxy Note20 Ultra 5G（国行 CHC，kona / SM8250）早期硬件研究。当前版本提供离线设备树检查和独立 ARM64 UEFI 应用。尚未接入 UniXNU 构建系统，没有手机端 UEFI 固件、XNU 启动或 iOS 桌面验证。请勿将 EFI 文件写入 boot、recovery 或其他分区。
+
+## 构建和测试
+
+在 macOS 或 Linux 使用 Python 3.12。构建不需要手机，也不需要解锁。
+
+~~~sh
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install ziglang==0.13.0
+sh build.sh
+file out/c2q.efi
+~~~
+
+probe.zig 依赖已启动的 ARM64 UEFI、Boot Services 和文本控制台。读取第一个 GOP 的当前模式、行宽（像素）、格式及缓冲区信息后返回，不设置显示模式、不写存储。多屏时不保证选中内屏。没有控制台时看不到输出。不能用它初始化三星面板。测试覆盖 PE 头和合成设备树样本，不能证明手机可启动。
+
+## 获取板级数据
+
+可选执行 sh survey.sh（需 adb），仅查询 SM-N9860。c2q.json 为 Android 实测基线。1440×3088、5888 字节行宽来自压缩缓冲，不能推导 UEFI 物理地址。4 KiB 为 Android 页大小。触摸与笔的坐标上限来自输入事件，不能据此判定芯片或总线。
+
+使用与 N9860ZCSDHYD1 匹配的自有原厂 AP 包，在仓库外解包。若成员带 .lz4 后缀，先用 lz4 -d 解压。安装 dtc 后可自动生成 DTS。每次指定新目录。
+
+~~~sh
+python3 inspect_c2q.py dtbo ../dtbo.img out/dtbo
+python3 inspect_c2q.py boot ../boot.img out/boot
+python3 inspect_c2q.py recovery ../recovery.img out/recovery
+~~~
+
+工具按实测分区容量检查上限，扫描未压缩 FDT v17，记录 SHA-256、偏移、长度和 dtc 状态。unchecked 仅通过头部筛选。零命中可能源自嵌套压缩。工具不会根据 board ID 自动选择或合并 overlay，容量匹配也不证明固件适用。
+
+## 下一次集成的前提
+
+1. 对照 DTB 和 DTBO 中的板号，确定 DRAM、reserved-memory、显示和触摸节点。拒绝套用平板的物理地址。
+2. 与 [SM-T970 记录](https://unixnu.com/devices/gts7xlwifi) 和 [SM8250 common](https://github.com/FFT-infra/UniXNU-sm8250-common) 对照，核实三星镜像封装、调试输出和存储布局，再制作 c2q 板级描述。
+3. 在可用 UEFI 环境中先核对 GOP 和内存保留区，再评估 XNU。不得将本仓库视为通过真机测试的刷机包。
+
+请勿提交原厂固件、设备标识、分区备份或个人日志。

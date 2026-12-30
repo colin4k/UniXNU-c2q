@@ -1,0 +1,10 @@
+{
+ "model":"SM-N9860", "device":"c2q", "region":"CHC", "soc":"SM8250",
+ "bootloader":"N9860ZCSDHYD1", "android_page_bytes":4096,
+ "ufs":"soc/1d84000.ufshc",
+ "partition_KiB":{"boot":69632,"dtbo":10240,"recovery":84852,"super":9730048,"userdata":238733292},
+ "android_display":{"width":1440,"height":3088,"compressed":true,"stride_bytes":5888,"gpu":"Adreno 650"},
+ "touch":{"name":"sec_touchscreen","max":[4095,4095],"slots":10},
+ "pen":{"name":"sec_e-pen","max":[7373,15811],"pressure_max":4095},
+ "unverified":["dram_ranges","reserved_memory","gop","touch_bus","panel","ufs_lba","boot_image_format"]
+}
