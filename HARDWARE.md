@@ -50,3 +50,14 @@ python3 -m unittest test_rev07c
 ~~~
 
 合并后 SE5 控制器为 0x994000，SE13 为 0xa94000。sec_ts 与 UFS 状态为 ok，st_fts 为 disabled，Wacom 节点没有显式 status。两个 WQHD 面板均有声明，不能根据板号选定。/memory/reg 全零，禁止以此构造 UEFI 内存图。若 sysfs 拒绝访问，保留未确认状态即可。
+
+## 用实机显示模式筛选 REV07C 面板
+
+运行 `python3 panel_modes.py out/fw > out/panel.json`，再执行 `diff -u panel-chc.json out/panel.json`。脚本用已登记的 Boot 和 DTBO 哈希及板号选择候选，逐个比较未合并覆盖层中同一面板下的完整时序。见 [比对结果](panel-chc.json)。
+
+| 面板 | 48 Hz 和 60 Hz 时的宽高 | 与 SurfaceFlinger 两个模式均匹配 |
+|---|---|---|
+| S6E3HAB_AMB687TZ01 | 1440×3200 | 否 |
+| S6E3HAC_AMB687VX01 | 1440×3088 | 是 |
+
+fragment@157 是唯一匹配项。1080×2316 是 Android 覆盖尺寸，未参与筛选。静态时序无法证明启动时选中的面板、供电状态和扫描缓冲区位置。Boot 头中的 video=vfb:640x400,bpp=32,memsize=3072000 也不能提供物理屏幕的地址和行跨度。保留运行时未确认状态，禁止据此直接初始化 DSI 或写入 splash 保留区。

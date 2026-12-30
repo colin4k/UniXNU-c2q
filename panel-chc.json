@@ -1,0 +1,101 @@
+{
+  "observed": [
+    [
+      1440,
+      3088,
+      48
+    ],
+    [
+      1440,
+      3088,
+      60
+    ]
+  ],
+  "matches": [
+    "/fragment@157/__overlay__/ss_dsi_panel_S6E3HAC_AMB687VX01_WQHD"
+  ],
+  "width_1440": {
+    "/fragment@11/__overlay__/qcom,mdss_dsi_sw43404_amoled_wqhd_cmd": [
+      [
+        1440,
+        2880,
+        40
+      ],
+      [
+        1440,
+        2880,
+        50
+      ],
+      [
+        1440,
+        2880,
+        60
+      ]
+    ],
+    "/fragment@12/__overlay__/qcom,mdss_dsi_sw43404_amoled_wqhd_video": [
+      [
+        1440,
+        2880,
+        60
+      ]
+    ],
+    "/fragment@154/__overlay__/ss_dsi_panel_S6E3HAB_AMB687TZ01_WQHD": [
+      [
+        1440,
+        3200,
+        48
+      ],
+      [
+        1440,
+        3200,
+        60
+      ]
+    ],
+    "/fragment@157/__overlay__/ss_dsi_panel_S6E3HAC_AMB687VX01_WQHD": [
+      [
+        1440,
+        3088,
+        48
+      ],
+      [
+        1440,
+        3088,
+        60
+      ]
+    ],
+    "/fragment@25/__overlay__/qcom,mdss_dsi_sim_cmd": [
+      [
+        1440,
+        2560,
+        60
+      ]
+    ],
+    "/fragment@27/__overlay__/qcom,mdss_dsi_sim_dsc_375_cmd": [
+      [
+        1440,
+        2560,
+        60
+      ]
+    ],
+    "/fragment@28/__overlay__/qcom,mdss_dsi_sim_dsc_10b_cmd": [
+      [
+        1440,
+        2560,
+        60
+      ],
+      [
+        1440,
+        2560,
+        90
+      ]
+    ],
+    "/fragment@33/__overlay__/qcom,mdss_dsi_xrsmrtvwr_video_jdi": [
+      [
+        1440,
+        1440,
+        75
+      ]
+    ]
+  },
+  "runtime_confirmed": false
+}
