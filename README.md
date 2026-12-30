@@ -1,6 +1,6 @@
 # UniXNU-c2q · SM-N9860
 
-[UniXNU 上游配置和 ADT 交接](UPSTREAM.md) 已在 QEMU 验证。c2q 仍是实验配置，尚未构建 XNU。
+[UniXNU 上游配置和 ADT 交接](UPSTREAM.md) 已在 QEMU 验证。[XNU 源码与 ARM64 验证](XNU.md) 覆盖补丁应用、启动参数布局、10 个目标文件和 5 个函数的模拟执行。c2q 仍是实验配置，尚未链接或启动完整内核。
 
 [Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
 

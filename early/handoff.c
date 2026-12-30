@@ -53,7 +53,13 @@ int stage(struct arena *ram, struct tables *t, uint64_t *pc) {
     if (!bytes || bytes>WINDOW-12288) return 0;
     args->tree=FIXTURE_BASE+12288;
     args->tree_bytes=bytes;
+#ifdef TEST_XNU_MOVE
+    extern void *xnu_move(void *, const void *, size_t);
+    if (xnu_move(mem+12288,adt_start,bytes)!=mem+12288) return 0;
+    for (size_t i=0;i<bytes;i++) if (mem[12288+i]!=adt_start[i]) return 0;
+#else
     for (size_t i=0;i<bytes;i++) mem[12288+i]=adt_start[i];
+#endif
 #else
     args->tree=FIXTURE_BASE+8192+2048;
     args->tree_bytes=108;

@@ -15,7 +15,7 @@ done
 link_image() {
     python3 -m ziglang ld.lld -T early/image.ld -o out/virt/$1.elf \
         out/virt/$2.o out/virt/fdt.c.o out/virt/$3.o out/virt/pages.c.o \
-        out/virt/tables.c.o out/virt/mmu.c.o out/virt/macho.c.o out/virt/${4:-handoff.c}.o out/virt/embed.S.o ${5:-}
+        out/virt/tables.c.o out/virt/mmu.c.o out/virt/macho.c.o out/virt/${4:-handoff.c}.o out/virt/embed.S.o ${5:-} ${6:-}
     python3 -m ziglang objcopy -O binary out/virt/$1.elf out/virt/$1.bin
     python3 early/pack_fixture.py --check out/virt/$1.bin
 }
@@ -29,10 +29,18 @@ for mode in split high ro gap xn; do
 done
 compile -DTEST_BADARGS -c early/handoff.c -o out/virt/badargs.o
 link_image badargs entry.S virt.c badargs
-if [ "${1:-}" = "--upstream" ]; then
+if [ "${1:-}" = "--upstream" ] || [ "${1:-}" = "--xnu" ]; then
     python3 early/pack_fixture.py --adt
     compile -c out/virt/adt.S -o out/virt/adt.o
     compile -DUPSTREAM_ADT -c early/handoff.c -o out/virt/upstream.o
     link_image upstream entry.S virt.c upstream out/virt/adt.o
     python3 early/pack_fixture.py --adt --check out/virt/upstream.bin
+fi
+if [ "${1:-}" = "--xnu" ]; then
+    python3 xnu_objects.py
+    compile -c out/virt/xnu_move.S -o out/virt/xnu_move.o
+    compile -DUPSTREAM_ADT -DTEST_XNU_MOVE -c early/handoff.c -o out/virt/xnu_stage.o
+    compile -DTEST_XNU_MOVE -c early/virt.c -o out/virt/xnu_virt.o
+    link_image xnu entry.S xnu_virt xnu_stage out/virt/adt.o out/virt/xnu_move.o
+    python3 early/pack_fixture.py --adt --check out/virt/xnu.bin
 fi

@@ -19,4 +19,4 @@ page_size = 4096
 [kernel]
 defconfig = "c2q_diag_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
-patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:patches/xnu/before-os.series", "os:patches/xnu/series"]

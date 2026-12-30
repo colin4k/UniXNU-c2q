@@ -72,6 +72,9 @@ void survey(const uint8_t *fdt) {
     print("READBACK OK\n");
     uint64_t pc;
     if (!mmu_probe(&ram,a,b,&pc)) { print("MMU INVALID\n"); return; }
+#ifdef TEST_XNU_MOVE
+    print("XNU MEMMOVE OK\n");
+#endif
     const struct args64 *args=(void *)(FIXTURE_BASE+8192);
     print("MACHO pc="); hex(pc); print(" phys="); hex(args->phys); put('\n');
     int result=handoff(pc);

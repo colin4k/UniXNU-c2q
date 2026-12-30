@@ -1,5 +1,6 @@
 """Prepare verified UniXNU sources in a private temporary directory for one integration run."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import subprocess
@@ -33,6 +34,9 @@ def prepare(spec, cache, dest):
 
 
 if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--xnu', action='store_true', help='patch and compile selected ARM64 objects')
+    args = parser.parse_args()
     cache = ROOT/'out/upstream'
     cache.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as directory:
@@ -40,4 +44,5 @@ if __name__=='__main__':
         for item in json.loads((ROOT/'diagnostic-sources.json').read_text()):
             prepare(item,cache,source)
         subprocess.run([sys.executable,ROOT/'upstream_check.py','--upstream',source/'UniXNU',
-                        '--soc',source/'UniXNU-sm8250-common'], check=True)
+                        '--soc',source/'UniXNU-sm8250-common',
+                        *(['--xnu'] if args.xnu else [])], check=True)
