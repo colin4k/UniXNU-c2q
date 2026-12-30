@@ -21,3 +21,10 @@ void survey(const uint8_t *fdt) {
     banks(fdt,8u<<20,bank);
     print("VIRT END\n");
 }
+void report_fault(uint64_t slot, uint64_t esr, uint64_t offset, uint64_t far) {
+    print("FAULT slot="); hex(slot);
+    print(" esr="); hex(esr);
+    print(" offset="); hex(offset);
+    print(" far_raw="); hex(far);
+    print("\nFAULT END\n");
+}

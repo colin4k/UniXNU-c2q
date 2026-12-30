@@ -9,8 +9,10 @@ from pathlib import Path
 from check_map import check
 
 
-def boot(mib, efi=None, display=False, bios_dir=None):
+def boot(mib, efi=None, display=False, bios_dir=None, trap=False):
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
+    if trap:
+        label = 'trap'
     command = ['qemu-system-aarch64','-machine','virt,acpi=off','-cpu','cortex-a72',
                '-m',str(mib),'-nic','none','-nographic','-monitor','none','-no-reboot']
     if bios_dir:
@@ -20,8 +22,10 @@ def boot(mib, efi=None, display=False, bios_dir=None):
         if display:
             command.extend(['-device','ramfb'])
     else:
-        command.extend(['-kernel','out/virt/virt.bin'])
+        command.extend(['-kernel',f'out/virt/{label}.bin'])
     end = b'VIRT END' if not efi else b'bytes=' if display else b'GOP unavailable'
+    if trap:
+        end = b'FAULT END'
     log = bytearray()
     until = time.monotonic()+45
     with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
@@ -46,6 +50,16 @@ def boot(mib, efi=None, display=False, bios_dir=None):
                     child.kill()
             Path(f'out/{label}-{mib}.log').write_bytes(log)
     text = log.decode(errors='replace').replace('\r','')
+    if trap:
+        m = re.fullmatch(r'FAULT slot=0*4 esr=0*f20000c2 offset=([a-f0-9]{16}) far_raw=[a-f0-9]{16}\nFAULT END\n', text)
+        if not m:
+            raise ValueError(text[-400:])
+        offset = int(m[1], 16)
+        brk = (0xd4200000 | (0xc2 << 5)).to_bytes(4, 'little')
+        if offset % 4 or Path('out/virt/trap.bin').read_bytes()[offset:offset+4] != brk:
+            raise ValueError('ELR does not identify the test BRK')
+        print('EL1 trap OK', hex(offset))
+        return
     banks = [(int(a,16),int(b,16)) for a,b in re.findall(r'^BANK (\w+) (\w+)$',text,re.M)]
     if end not in log or banks != [(0x40000000,mib<<20)]:
         raise ValueError((label,banks,text[-400:]))
@@ -65,6 +79,7 @@ if __name__ == '__main__':
     parser.add_argument('--efi', default=os.getenv('QEMU_EFI','/usr/share/qemu-efi-aarch64/QEMU_EFI.fd'))
     parser.add_argument('--bios-dir')
     args = parser.parse_args()
+    boot(512, trap=True)
     for size in (512,768):
         boot(size)
         boot(size,args.efi,size==512,args.bios_dir)

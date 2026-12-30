@@ -52,3 +52,11 @@ python3 qemu_check.py --bios-dir /usr/share/seabios
 严格模式要求所有 EFI 类型 7 区间位于 FDT 声明的 RAM 内。对于 GOP 线性 RGB/BGR 模式，按每像素 4 字节核对行跨度和容量，要求完整缓冲区由 EFI 保留或 MMIO 描述符覆盖。该保守条件可能拒绝其他固件分配方式。无 GOP 时只检查内存。静态交集不会授予写权限，boot_validated 始终为 false。
 
 回放 512 MiB virt 样本时，800×600 缓冲区行跨度为 3200 字节，容量 3145728 字节，完整落在类型 0 的描述符内。768 MiB 样本没有 GOP。两者都不能确定 c2q 的物理地址。
+
+## QEMU virt 的 EL1 异常诊断
+
+运行 `sh early/build.sh` 生成正常入口 virt.bin 和独立的故障测试 trap.bin。使用 `python3 qemu_check.py --bios-dir /usr/share/seabios` 复测。仅测试异常入口可运行 `python3 -c 'from qemu_check import boot; boot(512, trap=True)'`。
+
+入口要求 EL1，其他异常级停在等待循环。屏蔽异步异常后设置 SP_EL1 与 2 KiB 对齐的 VBAR_EL1。发生异常时重置栈，通过 virt PL011 输出向量槽、ESR_EL1、相对镜像开头的 ELR_EL1 偏移及 FAR_EL1 原始值，然后停机。只有异常类型和有效位允许时才可解释 FAR。该路径不恢复现场，也不保证串口或内存故障时能输出。
+
+故障镜像在安装向量后执行 BRK #0xc2。测试检查当前 EL 使用 SP_EL1 的同步异常槽 4、ESR 0xf20000c2，并从二进制偏移读取原始指令核对 BRK 编码。正常镜像不插入这个断点。该入口独立于 EFI 应用，不适用于三星实机。
