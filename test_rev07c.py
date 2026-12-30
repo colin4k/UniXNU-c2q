@@ -1,4 +1,5 @@
 import os
+import struct
 import unittest
 from verify_rev07c import Path, merge, select, summarize, json
 
@@ -20,6 +21,15 @@ class TestRev(unittest.TestCase):
         actual = summarize(merged)
         from core_topology import core
         self.assertEqual(core(merged), json.loads(Path("rev07c-core.json").read_text()))
+        # A frequency domain selects a controller, not a fixed boot frequency.
+        controller = merged['/soc/qcom,cpufreq-hw']
+        self.assertIn(b'qcom,cpufreq-hw-epss', controller['compatible'].split(b'\0'))
+        self.assertEqual(controller['#freq-domain-cells'], struct.pack('>I',2))
+        for index,domain in enumerate((0,0,0,0,1,1,1,2)):
+            cpu = merged[f'/cpus/cpu@{index << 8:x}']
+            self.assertEqual(cpu['qcom,freq-domain'],controller['phandle']+struct.pack('>II',domain,4))
+            self.assertNotIn('bus-frequency',cpu)
+            self.assertNotIn('clock-frequency',cpu)
         from reservations import inventory
         from dynamic_regions import constraints
         self.assertEqual(constraints(merged), json.loads(Path("rev07c-dynamic.json").read_text()))

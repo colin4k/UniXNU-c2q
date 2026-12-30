@@ -7,6 +7,7 @@ import time
 import selectors
 from pathlib import Path
 from check_map import check
+from xnu_identify import SAMPLES, verify as verify_identify
 
 
 # ESR_EL1 and FAR_EL1 for a synchronous exception at the current EL.
@@ -29,7 +30,7 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
         raise ValueError('Invalid QEMU scenario')
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
     if cold is not None:
-        if cold not in ('cold','coldfault','platform','platformempty') or mib!=512:
+        if cold not in ('cold','coldfault','platform','platformempty',*SAMPLES) or mib!=512:
             raise ValueError('Unknown XNU cold scenario')
         label = cold
     if upstream or xnu:
@@ -94,6 +95,10 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
                     child.kill()
             Path(f'out/{label}-{mib}.log').write_bytes(log)
     text = log.decode(errors='replace').replace('\r','')
+    if cold in SAMPLES:
+        verify_identify(text,cold)
+        print(cold, 'XNU SecureDT iteration and guarded clock identification OK')
+        return
     if cold in ('platform','platformempty'):
         from xnu_platform import verify_platform
         verify_platform(text,cold=='platform')
@@ -151,7 +156,11 @@ if __name__ == '__main__':
     parser.add_argument('--xnu', action='store_true')
     parser.add_argument('--cold',action='store_true',help='include XNU cold entry and intentional fault')
     parser.add_argument('--platform',action='store_true',help='include static chain and empty table')
+    parser.add_argument('--identify',action='store_true',help='include guarded XNU clock samples')
     args = parser.parse_args()
+    if args.identify:
+        for sample in SAMPLES:
+            boot(512,cold=sample)
     if args.platform:
         boot(512,cold='platform')
         boot(512,cold='platformempty')

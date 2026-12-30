@@ -75,11 +75,11 @@ def init_prefix(data):
     return section[off:off+40]
 
 
-def arguments(tree):
-    if len(tree)!=13680:
+def arguments(tree,identify=False):
+    if len(tree) not in ((13680,13760,13768) if identify else (13680,)):
         raise ValueError('Expected the pinned 512 MiB mock tree')
     args = bytearray(1152)
-    struct.pack_into('<HH4xQQQQ',args,0,2,2,VIRT,RAM,SIZE,RAM+0x40000)
+    struct.pack_into('<HH4xQQQQ',args,0,2,2,VIRT,RAM,SIZE,RAM+(0x50000 if identify else 0x40000))
     struct.pack_into('<QI',args,96,VIRT+0xc000,len(tree))
     struct.pack_into('<QQ',args,1136,0x42,SIZE)
     return bytes(args)
@@ -122,7 +122,8 @@ def verify(text, fault):
             raise ValueError(f'Unexpected {name} in cold boot record: {value:#x}')
 
 
-def build(platform=False):
+def build(platform=False,identify=False):
+    platform = platform or identify
     OUT.mkdir(parents=True,exist_ok=True)
     text,entry,_,targets = relocate((OBJS/'start.o').read_bytes(),RAM,RAM+0x4000,
                                     RAM+0x10000,cold=True)
@@ -149,21 +150,46 @@ def build(platform=False):
         for name in ('platform.S','platform_data.S'):
             source = source.replace(f'#include "{name}"',(ROOT/'early'/name).read_text())
         source = source.replace('#include "platform.inc"',(OUT/'platform.inc').read_text())
-    for key,data in fragments.items():
-        rows = ['.byte '+','.join(map(str,data[i:i+32])) for i in range(0,len(data),32)]
-        source = source.replace(f'#include "{key}.inc"','\n'.join(rows))
-    (OUT/'cold_source.S').write_text(source)
+    if identify:
+        import xnu_identify as ident
+        source = source.replace('#include "identify.S"',(ROOT/'early/identify.S').read_text())
+        fragments.update(ident.assembly_helpers(OBJS))
+        labels.extend((name,lab.BASE,['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY'])
+                      for name in ident.SAMPLES)
+        (OUT/'identify.ld').write_text("""ENTRY(_start)
+SECTIONS {
+    . = 0x40000000;
+    .text : { *(.text) *(.text.*) }
+    .rodata : { *(.rodata*) }
+    .data : { *(.data*) *(__DATA*) }
+    .bss : { *(.bss*) *(COMMON) }
+    ASSERT(. <= 0x40050000, "identify image overflow")
+}
+""")
     # Keep the ELF headers out of QEMU's address space and all code in virt RAM.
     (OUT/'cold.ld').write_text(f'ENTRY(_start)\nSECTIONS {{ . = {RAM:#x}; .text : {{ *(.text) }} }}\n')
     zig = [sys.executable,'-m','ziglang']
     for label,virt,flags in labels:
+        inputs = fragments.copy()
+        script,extra = OUT/'cold.ld',[]
+        if identify and label in ident.SAMPLES:
+            active = ident.clock_tree(tree,label)
+            inputs.update(tree=active,platform_args=lab.platform_args(active,identify=True))
+            script = OUT/'identify.ld'
+            extra = [OBJS/'dt_view.elf.o',OBJS/'id_view.elf.o']
+        variant = source
+        for key,data in inputs.items():
+            rows = ['.byte '+','.join(map(str,data[i:i+32])) for i in range(0,len(data),32)]
+            variant = variant.replace(f'#include "{key}.inc"','\n'.join(rows))
+        asm = OUT/(label+'_source.S')
+        asm.write_text(variant)
         subprocess.run([*zig,'cc','-target','aarch64-freestanding-none','-g0','-DQEMU_VIRT_ONLY',
                         f'-DENTRY_OFFSET={entry}',f'-DTCR_BOOT={tcr}',f'-DKVA={virt}',f'-DRAM={RAM}',
-                        *flags,'-c',OUT/'cold_source.S','-o',OUT/(label+'.o')],check=True)
-        subprocess.run([*zig,'ld.lld','-T',OUT/'cold.ld','-e','_start',OUT/(label+'.o'),
+                        *flags,'-c',asm,'-o',OUT/(label+'.o')],check=True)
+        subprocess.run([*zig,'ld.lld','-T',script,'-e','_start',OUT/(label+'.o'),*extra,
                         '-o',OUT/(label+'.elf')],check=True)
         elf = (OUT/(label+'.elf')).read_bytes()
-        if elf.count(tree)!=1 or text not in elf:
+        if elf.count(inputs['tree'])!=1 or text not in elf:
             raise ValueError(f'Stale tree or entry in {label}.elf')
 
 
@@ -171,4 +197,6 @@ if __name__=='__main__':
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--platform',action='store_true')
-    build(parser.parse_args().platform)
+    parser.add_argument('--identify',action='store_true')
+    args = parser.parse_args()
+    build(args.platform,args.identify)

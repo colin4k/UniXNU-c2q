@@ -109,11 +109,13 @@ def build(src, upstream, out, ctx):
         (work/'dt_init.c').write_text(tree[:tree.index(marker)+len(marker)] +
             '\n__attribute__((used)) static const void *retain[] = {&DTSize,&DTEnd,&DTInitialized};\n')
         compile_arm(*pe,'-c','dt_init.c','-o','dt_init.o')
+        from xnu_identify import compile_readers
+        compile_readers(src,work,compile_arm,pe)
         print('XNU: generated',len(defs),'constants, assembled ARM64 start.o')
         data = (work/'start.o').read_bytes()
         for mib in (512,6144,8192,12288,14336):
             print('XNU entry:',mib,'MiB',simulate(data,mib))
         print('XNU entry: 12 GiB offset bases',simulate(data,12288,base=0x180200000))
         for name in ('assym.s','start.o','machine.o','registers.o','arm_init.o','arm_vm_init.o',
-                     'cpu.o','routines.o','strings.o','pe.o','dt_init.o'):
+                     'cpu.o','routines.o','strings.o','pe.o','dt_init.o','dt_view.elf.o','id_view.elf.o'):
             (work/name).replace(out/name)

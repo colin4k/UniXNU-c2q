@@ -106,8 +106,8 @@ def got(chain):
     return struct.pack('<6Q',*(BASE+targets[n] for n in INDIRECT))
 
 
-def platform_args(tree):
-    buf = bytearray(arguments(tree))
+def platform_args(tree,identify=False):
+    buf = bytearray(arguments(tree,identify=identify))
     struct.pack_into('<Q',buf,8,BASE)
     struct.pack_into('<Q',buf,96,BASE+0xc000)
     buf[108:116] = b'c2q-lab\0'
@@ -117,7 +117,7 @@ def platform_args(tree):
 def build_fragments(tree):
     clocks = identify_clocks(read_adt(tree))
     if clocks['missing']:
-        print('Stopped before pe_identify_machine. Missing ADT properties on',
+        print('Base platform samples stop before pe_identify_machine. Missing ADT properties on',
               clocks['cpu'],', '.join(clocks['missing']))
 
     def read(name):
@@ -146,7 +146,11 @@ def build_fragments(tree):
         if at<end or at+len(blob)>OBSERVER:
             raise ValueError('Platform text overlap')
         lines.append(f'.org {at:#x}')
+        if at==ADDRESSES['_SecureDTInit']:
+            lines.extend(['#ifdef TEST_IDENTIFY','b SecureDTInit','#else'])
         lines += ['.byte '+','.join(map(str,blob[i:i+32])) for i in range(0,len(blob),32)]
+        if at==ADDRESSES['_SecureDTInit']:
+            lines.append('#endif')
         end = at+len(blob)
     (OUT/'platform.inc').write_text('\n'.join(lines)+'\n')
 

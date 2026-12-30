@@ -2,6 +2,9 @@
 #include "platform.inc"
 .org 0x39a00
 platform_probe:
+#ifdef TEST_IDENTIFY
+#include "identify.S"
+#else
     mov x24,x30
     adr x25,globals
     ldr x1,[x25]
@@ -54,3 +57,4 @@ platform_probe:
     ldr w23,[x25,#0x58]
     mrs x27,sctlr_el1
     b report
+#endif

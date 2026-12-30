@@ -10,13 +10,13 @@
 python3 -m pip install ziglang==0.13.0 unicorn==2.1.4 pefile==2024.8.26
 python3 build_board.py
 python3 diagnostic_sources.py --entry
-python3 xnu_cold.py --platform
+python3 xnu_cold.py --platform --identify
 sh early/build.sh --xnu
 sh build.sh
-python3 qemu_check.py --xnu --cold --platform --bios-dir /usr/share/seabios
+python3 qemu_check.py --xnu --cold --platform --identify --bios-dir /usr/share/seabios
 ~~~
 
-首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold` 和 `--platform`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
+首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`、`--platform` 和 `--identify`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
 
 ## 补丁依赖
 
@@ -102,7 +102,7 @@ python3 qemu_check.py --xnu --cold --platform --bios-dir /usr/share/seabios
 1. arm_init 调用 XNU 的 memcpy 复制 1,152 字节的 boot_args。探针逐字节比较原始区与预填 0xa5 的副本，检查尾部标记未变，并确认 BootArgs 指向副本 0xfffffff00803b000。
 2. cpu_data_init 初始化测试 CPU 数据。探针读取标志、信号、计时值、时钟指针、休眠标记及 pmap CPU 编号。RTClockData 使用测试地址，没有访问物理时钟。
 3. PE_init_platform 在 vm_initialized 为假时登记启动参数、设备树和视频字段。实验调用 XNU 的 ml_page_protection_type、strlcpy、strlen 和 memcpy，并核对 25 字节的像素格式字符串。这不验证真实显示输出。
-4. SecureDTInit 登记设备树根地址、长度 13,680 字节及结束地址 0xfffffff00800f570。随后 PE_init_platform 调用 pe_identify_machine 的位置连接至 [测试探针](early/platform.S)。该函数本身尚未执行。登记设备树并不代表已经识别手机硬件。
+4. SecureDTInit 登记设备树根地址、长度 13,680 字节及结束地址 0xfffffff00800f570。随后 PE_init_platform 调用 pe_identify_machine 的位置连接至 [测试探针](early/platform.S)。这两个用例不执行该函数。登记设备树并不代表已经识别手机硬件。
 
 [platform_layout.c](early/platform_layout.c) 在编译时核对探针使用的 11 个结构偏移。主机检查每个用例的 25 个串口字段，包括返回地址 0xfffffff008039664。日志分别位于 out/platform-512.log 与 out/platformempty-512.log。自动测试另覆盖截断记录、错误字段、未对齐的重定位和错误的附加偏移。
 
@@ -116,8 +116,29 @@ python3 qemu_check.py --xnu --cold --platform --bios-dir /usr/share/seabios
 
 ### 构建限制
 
-本次额外编译 cpu.c、machine_routines.c、subrs.c、pe_init.c。device_tree.c 后面的迭代器使用普通 Clang 不支持的 XNU 分配器内建函数。脚本只编译该文件开头到 SecureDTInit 结束的原始代码，并在其后追加对内部变量的引用，便于观察写入结果。未编译完整设备树模块。固定版本 pe_init.c 的 panic 区域断言有一个指针转窄整数警告，相关代码未在测试路径执行。
+本次额外编译 cpu.c、machine_routines.c、subrs.c、pe_init.c。device_tree.c 后面的迭代器使用普通 Clang 不支持的 XNU 分配器内建函数。platform 和 platformempty 只使用该文件开头到 SecureDTInit 结束的原始代码，并在其后追加对内部变量的引用，便于观察写入结果。未编译完整设备树模块。固定版本 pe_init.c 的 panic 区域断言有一个指针转窄整数警告，相关代码未在测试路径执行。
+
+## 时钟识别实验
+
+`--identify` 在 platform 的静态指针链路径上增加六个单核 QEMU 用例。[构建脚本](xnu_identify.py) 按固定版本的 Darwin 头文件和宏预处理两份 C 源码，再生成 AArch64 裸机 ELF 目标文件。device_tree.c 去掉了需要内核分配器的 SecureDTEnterEntry 和 SecureDTExitEntry，保留查找、取值和枚举函数。pe_identify_machine.c 保留到 pe_arm_get_soc_base_phys 结束。链接器限制实验镜像的结束地址不超过 0x40050000。这些对象不用于手机。
+
+PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树状态。[探针](early/identify.c) 逐个枚举 /cpus 下的八个节点，要求恰有一个 running 节点。从 arm-io 的 ranges 读到 0x17000000，仅核对地址值，未访问该地址。时钟字段只接受 4 或 8 字节的小端整数，数值须在 1 到 0xffffffff 之间。检查只在实验探针内生效，未修改 XNU 的缺值处理逻辑。
+
+| 用例 | cpu0 输入 | 观察结果 |
+| --- | --- | --- |
+| missinghz | 原始模拟 ADT，仅有 19.2 MHz 时基 | 保留原始字节，跳过识别 |
+| clock32 | 4 字节模拟总线 76.8 MHz、CPU 921.6 MHz | XNU 返回 CPU 比率 24/2，递减计数器比率 1/4 |
+| clock64 | 8 字节模拟总线 96 MHz、CPU 1440 MHz | XNU 返回 CPU 比率 30/2，递减计数器比率 1/5 |
+| zerobus | 总线频率为 0 | 跳过识别 |
+| widebus | 总线频率为 2³² + 96,000,000 Hz | 读出高位，跳过识别 |
+| badwidth | 两个属性各 3 字节 | 拒绝长度，跳过识别 |
+
+只有 clock32 和 clock64 调用了固定版本的 pe_identify_machine。主机对每个用例核对 25 个串口字段，包含输入、调用标记、时基、总线与 CPU 频率、上下限以及比率。跳过时要求所有输出字段为零。模拟频率仅写入测试副本，原始 ADT、板级配置和固件保持不变。日志位于 `out/<用例名>-512.log`。
+
+### 原厂固件的证据范围
+
+对 N9860ZCSDHYD1 的 kona 2.1 与 REV07C 候选设备树离线合并后，/soc/timer 的频率为 19,200,000 Hz。八个 CPU 节点的 qcom,freq-domain 指向 /soc/qcom,cpufreq-hw，按节点地址递增分为域 0 的四核、域 1 的三核和域 2 的一核。各节点均未提供 bus-frequency 或 clock-frequency。域编号不能推导出引导时的实际频率。上述检查已加入 [离线合并测试](test_rev07c.py)，仅在本地有匹配的 boot.img、dtbo.img 和 LIBFDT 时运行。
 
 ## 完整内核仍需的工作
 
-下一步要验证 pe_identify_machine 需要的设备树属性、时钟与平台标识。当前未链接完整内核，没有执行完整的 arm_vm_init，也没有启动用户空间。完整构建仍需支持 __builtin_xnu_type_summary 的编译器、migcom、iig 和 Darwin 链接工具。真机启动入口、可用内存和动态保留区仍待确认。保持 board.toml 的 example = true。
+下一步要确认引导阶段可用的时钟来源以及上游 ADT 生成器应如何传递这些值。当前未链接完整内核，没有执行完整的 arm_vm_init，也没有启动用户空间。完整构建仍需支持 __builtin_xnu_type_summary 的编译器、migcom、iig 和 Darwin 链接工具。真机启动入口、可用内存和动态保留区仍待确认。保持 board.toml 的 example = true。
