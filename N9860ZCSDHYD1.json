@@ -1,0 +1,344 @@
+{
+  "boot": {
+    "header": 2,
+    "page": 4096,
+    "sha256": "36f7515c6aad76a98fa12357265e37c6454fe9883672c38e49ccb339269e24cd",
+    "size": 71303168,
+    "trees": [
+      {
+        "/memory": "00000000000000000000000000000000",
+        "/soc/ufshc@1d84000": "01d840000000300001d9000000008000",
+        "board_id": [
+          0,
+          0
+        ],
+        "model": "Qualcomm Technologies, Inc. kona v2.1 SoC",
+        "offset": 53964800,
+        "splash_reg": [
+          "0x9c000000",
+          "0x2300000"
+        ]
+      },
+      {
+        "/memory": "00000000000000000000000000000000",
+        "/soc/ufshc@1d84000": "01d840000000300001d9000000008000",
+        "board_id": [
+          0,
+          0
+        ],
+        "model": "Qualcomm Technologies, Inc. kona v2 SoC",
+        "offset": 54493320,
+        "splash_reg": [
+          "0x9c000000",
+          "0x2300000"
+        ]
+      },
+      {
+        "/memory": "00000000000000000000000000000000",
+        "/soc/ufshc@1d84000": "01d840000000300001d9000000008000",
+        "board_id": [
+          0,
+          0
+        ],
+        "model": "Qualcomm Technologies, Inc. kona v1 SoC",
+        "offset": 55021836,
+        "splash_reg": [
+          "0x9c000000",
+          "0x2300000"
+        ]
+      },
+      {
+        "metadata_keys": [
+          "MP_DATA",
+          "qcom,rtic-id"
+        ],
+        "offset": 55544902
+      }
+    ]
+  },
+  "dtbo": {
+    "sha256": "a87a65af792b6cbb3b451ac60481e0c0b77dd02c5e28271e26cfa989fd5778c5",
+    "size": 10485760,
+    "trees": [
+      {
+        "metadata_keys": [
+          "dtbo-version"
+        ],
+        "offset": 256
+      },
+      {
+        "board_id": [
+          8,
+          3
+        ],
+        "input": {
+          "qupv3_se13_i2c/st_fts@49": {
+            "compatible": [
+              "st,fts"
+            ],
+            "status": [
+              "disabled"
+            ]
+          },
+          "qupv3_se13_i2c/wacom@56": {
+            "compatible": [
+              "wacom,w90xx"
+            ],
+            "irq_gpio_cell": 59
+          },
+          "qupv3_se5_i2c/touchscreen@48": {
+            "compatible": [
+              "sec,sec_ts"
+            ],
+            "irq_gpio_cell": 15,
+            "sec,firmware_name": [
+              "tsp_sec/y79a_c2_4layer.bin",
+              "tsp_sec/y79a_c2_6layer.bin"
+            ],
+            "status": [
+              "ok"
+            ]
+          }
+        },
+        "model": "Samsung C2Q CHN PROJECT - C2 REV0.1 DV1 (board-id,3)",
+        "offset": 357,
+        "panels": [
+          "ss_dsi_panel_S6E3HAB_AMB687TZ01_WQHD",
+          "ss_dsi_panel_S6E3HAC_AMB687VX01_WQHD",
+          "ss_dsi_panel_PBA_BOOTING_FHD"
+        ],
+        "ufs_status": [
+          "ok"
+        ]
+      },
+      {
+        "board_id": [
+          8,
+          10
+        ],
+        "input": {
+          "qupv3_se13_i2c/st_fts@49": {
+            "compatible": [
+              "st,fts"
+            ],
+            "status": [
+              "disabled"
+            ]
+          },
+          "qupv3_se13_i2c/wacom@56": {
+            "compatible": [
+              "wacom,w90xx"
+            ],
+            "irq_gpio_cell": 59
+          },
+          "qupv3_se5_i2c/touchscreen@48": {
+            "compatible": [
+              "sec,sec_ts"
+            ],
+            "irq_gpio_cell": 15,
+            "sec,firmware_name": [
+              "tsp_sec/y79a_c2_4layer.bin"
+            ],
+            "status": [
+              "ok"
+            ]
+          }
+        },
+        "model": "Samsung C2Q CHN PROJECT - SM-N9860_REV07C (board-id,10)",
+        "offset": 512124,
+        "panels": [
+          "ss_dsi_panel_S6E3HAB_AMB687TZ01_WQHD",
+          "ss_dsi_panel_S6E3HAC_AMB687VX01_WQHD",
+          "ss_dsi_panel_PBA_BOOTING_FHD"
+        ],
+        "ufs_status": [
+          "ok"
+        ]
+      },
+      {
+        "board_id": [
+          8,
+          8
+        ],
+        "input": {
+          "qupv3_se13_i2c/st_fts@49": {
+            "compatible": [
+              "st,fts"
+            ],
+            "status": [
+              "disabled"
+            ]
+          },
+          "qupv3_se13_i2c/wacom@56": {
+            "compatible": [
+              "wacom,w90xx"
+            ],
+            "irq_gpio_cell": 59
+          },
+          "qupv3_se5_i2c/touchscreen@48": {
+            "compatible": [
+              "sec,sec_ts"
+            ],
+            "irq_gpio_cell": 15,
+            "sec,firmware_name": [
+              "tsp_sec/y79a_c2_4layer.bin"
+            ],
+            "status": [
+              "ok"
+            ]
+          }
+        },
+        "model": "Samsung C2Q CHN PROJECT - SM-N9860_REV06A (board-id,8)",
+        "offset": 1029602,
+        "panels": [
+          "ss_dsi_panel_S6E3HAB_AMB687TZ01_WQHD",
+          "ss_dsi_panel_S6E3HAC_AMB687VX01_WQHD",
+          "ss_dsi_panel_PBA_BOOTING_FHD"
+        ],
+        "ufs_status": [
+          "ok"
+        ]
+      },
+      {
+        "board_id": [
+          8,
+          6
+        ],
+        "input": {
+          "qupv3_se13_i2c/st_fts@49": {
+            "compatible": [
+              "st,fts"
+            ],
+            "status": [
+              "disabled"
+            ]
+          },
+          "qupv3_se13_i2c/wacom@56": {
+            "compatible": [
+              "wacom,w90xx"
+            ],
+            "irq_gpio_cell": 59
+          },
+          "qupv3_se5_i2c/touchscreen@48": {
+            "compatible": [
+              "sec,sec_ts"
+            ],
+            "irq_gpio_cell": 15,
+            "sec,firmware_name": [
+              "tsp_sec/y79a_c2_4layer.bin",
+              "tsp_sec/y79a_c2_6layer.bin"
+            ],
+            "status": [
+              "ok"
+            ]
+          }
+        },
+        "model": "Samsung C2Q CHN PROJECT - SM-N9860_REV04 (board-id,6)",
+        "offset": 1546060,
+        "panels": [
+          "ss_dsi_panel_S6E3HAB_AMB687TZ01_WQHD",
+          "ss_dsi_panel_S6E3HAC_AMB687VX01_WQHD",
+          "ss_dsi_panel_PBA_BOOTING_FHD"
+        ],
+        "ufs_status": [
+          "ok"
+        ]
+      },
+      {
+        "board_id": [
+          8,
+          9
+        ],
+        "input": {
+          "qupv3_se13_i2c/st_fts@49": {
+            "compatible": [
+              "st,fts"
+            ],
+            "status": [
+              "disabled"
+            ]
+          },
+          "qupv3_se13_i2c/wacom@56": {
+            "compatible": [
+              "wacom,w90xx"
+            ],
+            "irq_gpio_cell": 59
+          },
+          "qupv3_se5_i2c/touchscreen@48": {
+            "compatible": [
+              "sec,sec_ts"
+            ],
+            "irq_gpio_cell": 15,
+            "sec,firmware_name": [
+              "tsp_sec/y79a_c2_4layer.bin"
+            ],
+            "status": [
+              "ok"
+            ]
+          }
+        },
+        "model": "Samsung C2Q CHN PROJECT - SM-N9860_REV06 (board-id,9)",
+        "offset": 2062077,
+        "panels": [
+          "ss_dsi_panel_S6E3HAB_AMB687TZ01_WQHD",
+          "ss_dsi_panel_S6E3HAC_AMB687VX01_WQHD",
+          "ss_dsi_panel_PBA_BOOTING_FHD"
+        ],
+        "ufs_status": [
+          "ok"
+        ]
+      },
+      {
+        "board_id": [
+          8,
+          7
+        ],
+        "input": {
+          "qupv3_se13_i2c/st_fts@49": {
+            "compatible": [
+              "st,fts"
+            ],
+            "status": [
+              "disabled"
+            ]
+          },
+          "qupv3_se13_i2c/wacom@56": {
+            "compatible": [
+              "wacom,w90xx"
+            ],
+            "irq_gpio_cell": 59
+          },
+          "qupv3_se5_i2c/touchscreen@48": {
+            "compatible": [
+              "sec,sec_ts"
+            ],
+            "irq_gpio_cell": 15,
+            "sec,firmware_name": [
+              "tsp_sec/y79a_c2_4layer.bin"
+            ],
+            "status": [
+              "ok"
+            ]
+          }
+        },
+        "model": "Samsung C2Q CHN PROJECT - SM-N9860_REV05 (board-id,7)",
+        "offset": 2578867,
+        "panels": [
+          "ss_dsi_panel_S6E3HAB_AMB687TZ01_WQHD",
+          "ss_dsi_panel_S6E3HAC_AMB687VX01_WQHD",
+          "ss_dsi_panel_PBA_BOOTING_FHD"
+        ],
+        "ufs_status": [
+          "ok"
+        ]
+      }
+    ]
+  },
+  "recovery": {
+    "header": 2,
+    "matches_dtbo_then_boot": true,
+    "page": 4096,
+    "sha256": "f5b3bf0376b479b40c0e964704bd7603fd26ed662a9a165d3fefa868d7636da2",
+    "size": 86888448
+  }
+}
