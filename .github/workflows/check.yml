@@ -10,5 +10,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python3 -m pip install ziglang==0.13.0
+      - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
+      - run: python3 -m pip install ziglang==0.13.0 unicorn==2.1.4 pefile==2024.8.26
+      - run: python3 build_board.py
       - run: sh build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c2q-offline-diagnostics
+          if-no-files-found: error
+          path: |
+            out/c2q.efi
+            out/c2q-diagnostic.dtb

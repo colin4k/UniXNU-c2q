@@ -1,5 +1,6 @@
 # UniXNU-c2q · SM-N9860
 
+当前版本 0.2。参见 [诊断构建、EFI 模拟测试与内存冲突检查](DIAGNOSTICS.md) 和 [原厂固件分析](HARDWARE.md)。
 三星 Galaxy Note20 Ultra 5G（国行 CHC，kona / SM8250）早期硬件研究。当前版本提供离线设备树检查和独立 ARM64 UEFI 应用。尚未接入 UniXNU 构建系统，没有手机端 UEFI 固件、XNU 启动或 iOS 桌面验证。请勿将 EFI 文件写入 boot、recovery 或其他分区。
 
 ## 构建和测试
@@ -14,7 +15,7 @@ sh build.sh
 file out/c2q.efi
 ~~~
 
-probe.zig 依赖已启动的 ARM64 UEFI、Boot Services 和文本控制台。读取第一个 GOP 的当前模式、行宽（像素）、格式及缓冲区信息后返回，不设置显示模式、不写存储。多屏时不保证选中内屏。没有控制台时看不到输出。不能用它初始化三星面板。测试覆盖 PE 头和合成设备树样本，不能证明手机可启动。
+probe.zig 依赖已启动的 ARM64 UEFI、Boot Services 和文本控制台。先输出 UEFI 内存图，再读取第一个 GOP 的当前模式、行宽（像素）、格式及缓冲区信息后返回，不设置显示模式、不写存储。多屏时不保证选中内屏。没有控制台时看不到输出。不能用它初始化三星面板。测试覆盖 PE 头和合成设备树样本，不能证明手机可启动。
 
 ## 获取板级数据
 

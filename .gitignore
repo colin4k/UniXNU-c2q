@@ -10,3 +10,4 @@ __pycache__/
 *.bundle
 *.zip
 .DS_Store
+!dts/c2q.dts

@@ -1,0 +1,164 @@
+{
+  "fixed": [
+    {
+      "node": "hyp_region@80000000",
+      "start": "0x80000000",
+      "end_exclusive": "0x80600000"
+    },
+    {
+      "node": "xbl_aop_region@80700000",
+      "start": "0x80603000",
+      "end_exclusive": "0x80860000"
+    },
+    {
+      "node": "reserved-memory@80860000",
+      "start": "0x80860000",
+      "end_exclusive": "0x80880000"
+    },
+    {
+      "node": "smem_region@80900000",
+      "start": "0x80900000",
+      "end_exclusive": "0x80b00000"
+    },
+    {
+      "node": "removed_region@80b00000",
+      "start": "0x80b00000",
+      "end_exclusive": "0x86e00000"
+    },
+    {
+      "node": "pil_slpi_region@88c00000",
+      "start": "0x89200000",
+      "end_exclusive": "0x8a700000"
+    },
+    {
+      "node": "pil_adsp_region@8a100000",
+      "start": "0x8a700000",
+      "end_exclusive": "0x8d300000"
+    },
+    {
+      "node": "pil_spss_region@8be00000",
+      "start": "0x8d300000",
+      "end_exclusive": "0x8d400000"
+    },
+    {
+      "node": "pil_npu_region@86900000",
+      "start": "0x8d400000",
+      "end_exclusive": "0x8d900000"
+    },
+    {
+      "node": "pil_video_region@86e00000",
+      "start": "0x8d900000",
+      "end_exclusive": "0x8de00000"
+    },
+    {
+      "node": "pil_cvp_region@87300000",
+      "start": "0x8de00000",
+      "end_exclusive": "0x8e300000"
+    },
+    {
+      "node": "pil_cdsp_region@87800000",
+      "start": "0x8e300000",
+      "end_exclusive": "0x8fd00000"
+    },
+    {
+      "node": "pil_camera_region@86200000",
+      "start": "0x8fd00000",
+      "end_exclusive": "0x90200000"
+    },
+    {
+      "node": "pil_wlan_fw_region@86700000",
+      "start": "0x90200000",
+      "end_exclusive": "0x90300000"
+    },
+    {
+      "node": "pil_ipa_fw_region@86800000",
+      "start": "0x90300000",
+      "end_exclusive": "0x90310000"
+    },
+    {
+      "node": "pil_ipa_gsi_region@86810000",
+      "start": "0x90310000",
+      "end_exclusive": "0x9031a000"
+    },
+    {
+      "node": "pil_gpu_region@8681a000",
+      "start": "0x9031a000",
+      "end_exclusive": "0x9031c000"
+    },
+    {
+      "node": "cdsp_secure_heap@8bf00000",
+      "start": "0x90400000",
+      "end_exclusive": "0x90a00000"
+    },
+    {
+      "node": "cont_splash_region@9c000000",
+      "start": "0x9c000000",
+      "end_exclusive": "0x9e300000"
+    },
+    {
+      "node": "disp_rdump_region@9c000000",
+      "start": "0x9c000000",
+      "end_exclusive": "0x9d200000"
+    },
+    {
+      "node": "dfps_data_region@9e300000",
+      "start": "0x9e300000",
+      "end_exclusive": "0x9e400000"
+    },
+    {
+      "node": "sec_debug_region@0",
+      "start": "0x9f000000",
+      "end_exclusive": "0x9f800000"
+    },
+    {
+      "node": "ss_plog_region@9F800000",
+      "start": "0x9f800000",
+      "end_exclusive": "0x9fa00000"
+    },
+    {
+      "node": "ramoops@9FA00000",
+      "start": "0x9fa00000",
+      "end_exclusive": "0x9fb00000"
+    },
+    {
+      "node": "hdm_region@9FB00000",
+      "start": "0x9fb00000",
+      "end_exclusive": "0x9fb01000"
+    },
+    {
+      "node": "kaslr_region@A0001000",
+      "start": "0xa0001000",
+      "end_exclusive": "0xa0002000"
+    },
+    {
+      "node": "tima_region@B0100000",
+      "start": "0xb0100000",
+      "end_exclusive": "0xb0200000"
+    },
+    {
+      "node": "rkp_region@B0200000",
+      "start": "0xb0200000",
+      "end_exclusive": "0xb0400000"
+    },
+    {
+      "node": "sec_debug_rdx_bootdev@0",
+      "start": "0x100000000",
+      "end_exclusive": "0x10ad00000"
+    }
+  ],
+  "unresolved": [
+    "adsp_region",
+    "camera_mem_region",
+    "cdsp_region",
+    "cnss_wlan_region",
+    "linux,cma",
+    "mailbox_region",
+    "mem_dump_region",
+    "qseecom_region",
+    "qseecom_ta_region",
+    "sdsp_region",
+    "secure_display_region",
+    "sp_region",
+    "user_contig_region"
+  ]
+}

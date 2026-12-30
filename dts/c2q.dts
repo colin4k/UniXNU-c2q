@@ -1,0 +1,45 @@
+/dts-v1/;
+/include/ "sm8250.dtsi"
+
+// Offline topology only. No unmeasured DRAM, regulator or IRQ configuration.
+/ {
+    model = "Samsung Galaxy Note20 Ultra 5G (SM-N9860) REV07C candidate";
+    compatible = "samsung,c2q", "qcom,sm8250";
+    unixnu,diagnostic-only;
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        cont_splash_region@9c000000 {
+            reg = <0 0x9c000000 0 0x02300000>;
+            no-map;
+        };
+    };
+    soc {
+        i2c@994000 {
+            compatible = "qcom,i2c-geni";
+            reg = <0 0x994000 0 0x4000>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            status = "disabled";
+            touchscreen@48 {
+                compatible = "sec,sec_ts";
+                reg = <0x48>;
+                status = "disabled";
+            };
+        };
+        i2c@a94000 {
+            compatible = "qcom,i2c-geni";
+            reg = <0 0xa94000 0 0x4000>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            status = "disabled";
+            wacom@56 {
+                compatible = "wacom,w90xx";
+                reg = <0x56>;
+                status = "disabled";
+            };
+        };
+    };
+};

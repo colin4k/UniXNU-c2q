@@ -16,5 +16,8 @@ class TestRev(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv('LIBFDT'), 'set LIBFDT for offline integration')
     def test_merge(self):
-        actual = summarize(merge(*select(Path('out/fw')), os.environ['LIBFDT']))
+        merged = merge(*select(Path('out/fw')), os.environ['LIBFDT'])
+        actual = summarize(merged)
+        from reservations import inventory
         self.assertEqual(actual, json.loads(Path('rev07c-candidate.json').read_text()))
+        self.assertEqual(inventory(merged),json.loads(Path('rev07c-reservations.json').read_text()))

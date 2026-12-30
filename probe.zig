@@ -11,9 +11,8 @@ fn say(msg: []const u8) void {
     _ = out.outputString(&buf);
 }
 
-pub fn main() u.Status {
+fn display() u.Status {
     const bs = u.system_table.boot_services orelse return .Unsupported;
-    say("c2q / GOP survey 0.1\r\n");
     var ptr: ?*anyopaque = null;
     const s = bs.locateProtocol(&GOP.guid, null, &ptr);
     if (s != .Success) {
@@ -27,4 +26,53 @@ pub fn main() u.Status {
     var b: [240]u8 = undefined;
     say(std.fmt.bufPrint(&b, "mode {d}/{d} {d}x{d} pitch_px={d} format={d}\r\nbase=0x{x} bytes={d}\r\n", .{ m.mode, m.max_mode, i.horizontal_resolution, i.vertical_resolution, i.pixels_per_scan_line, @intFromEnum(i.pixel_format), m.frame_buffer_base, m.frame_buffer_size }) catch return .LoadError);
     return .Success;
+}
+
+// Dedicated image storage avoids changing the map during collection.
+var storage: [65536]u8 align(8) = undefined;
+
+fn memory() u.Status {
+    const bs = u.system_table.boot_services orelse return .Unsupported;
+    var size: usize = storage.len;
+    var key: usize = 0;
+    var stride: usize = 0;
+    var version: u32 = 0;
+    const status = bs.getMemoryMap(&size, @ptrCast(&storage), &key, &stride, &version);
+    var buf: [240]u8 = undefined;
+    if (status != .Success) {
+        say(std.fmt.bufPrint(&buf, "MAP error=0x{x} bytes={d}\r\n", .{ @intFromEnum(status), size }) catch return .LoadError);
+        return status;
+    }
+    const Desc = u.tables.MemoryDescriptor;
+    if (version != 1 or stride < @sizeOf(Desc) or stride % 8 != 0 or size == 0 or size > storage.len or size % stride != 0) {
+        say("MAP invalid header\r\n");
+        return .CompromisedData;
+    }
+    say(std.fmt.bufPrint(&buf, "MAP v1 count={d} stride={d}\r\n", .{ size / stride, stride }) catch return .LoadError);
+    var conventional: u64 = 0;
+    var largest: u64 = 0;
+    for (0..size / stride) |idx| {
+        const d: *const Desc = @ptrCast(@alignCast(&storage[idx * stride]));
+        const start = d.physical_start;
+        const pages = d.number_of_pages;
+        if (start % 4096 != 0 or pages == 0 or pages > (std.math.maxInt(u64) - start) / 4096) {
+            say("MAP invalid descriptor\r\n");
+            return .CompromisedData;
+        }
+        if (d.type == .ConventionalMemory and !d.attribute.memory_runtime) {
+            conventional = std.math.add(u64, conventional, pages) catch return .CompromisedData;
+            largest = @max(largest, pages);
+        }
+        say(std.fmt.bufPrint(&buf, "MEM {d} {x} {x} {x}\r\n", .{ @intFromEnum(d.type), start, start + pages * 4096, @as(u64, @bitCast(d.attribute)) }) catch return .LoadError);
+    }
+    say(std.fmt.bufPrint(&buf, "END pages={d} largest={d}\r\n", .{ conventional, largest }) catch return .LoadError);
+    return .Success;
+}
+
+pub fn main() u.Status {
+    if (u.system_table.con_out == null) return .Unsupported;
+    say("c2q / memory + GOP 0.2\r\n");
+    const status = memory();
+    const gop = display();
+    return if (status != .Success) status else gop;
 }

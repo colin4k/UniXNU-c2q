@@ -1,0 +1,16 @@
+schema_version = 2
+
+[board]
+example = true
+name = "c2q"
+soc = "SM8250"
+soc_source = "sm8250"
+os_profile = "ipados-17.7.11-21H461"
+description = "SM-N9860 CHC REV07C offline topology only"
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu"]
+
+[device_tree]
+source = "device:dts/c2q.dts"
+include_dirs = ["soc:dts"]

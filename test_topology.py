@@ -1,0 +1,44 @@
+import json
+import struct
+import unittest
+from pathlib import Path
+from check_map import check
+from reservations import inventory
+from build_board import verify
+
+LOG = """MAP v1 count=2 stride=48
+MEM 7 80000000 80001000 8
+MEM 0 80001000 80002000 0
+END pages=1 largest=1"""
+RANGES = json.loads(Path('rev07c-reservations.json').read_text())
+
+
+class Checks(unittest.TestCase):
+    def test_overlap_reserved(self):
+        result = check(LOG,RANGES)
+        self.assertEqual(result['conflicts'][0][0],'hyp_region@80000000')
+        self.assertFalse(result['boot_validated'])
+
+    def test_log_failures(self):
+        for bad in [LOG[:-1],LOG.replace('count=2','count=1'),LOG+LOG,
+                    LOG.replace('MEM 0 80001000','MEM 0 80000000')]:
+            with self.assertRaises(ValueError):
+                check(bad,RANGES)
+
+    def test_inventory(self):
+        cell = struct.pack('>I',2)
+        tree = {'/':{'#address-cells':cell,'#size-cells':cell},'/reserved-memory':{},
+                '/reserved-memory/late':{},'/reserved-memory/off':{'status':b'disabled'},
+                '/reserved-memory/a':{'reg':struct.pack('>QQ',4096,8192)}}
+        result = inventory(tree)
+        self.assertEqual(result['unresolved'],['late'])
+        self.assertEqual(result['fixed'][0]['end_exclusive'],'0x3000')
+
+    @unittest.skipUnless(Path('out/c2q-diagnostic.dtb').exists(),'build_board.py first')
+    def test_dtb(self):
+        reference = json.loads(Path('rev07c-candidate.json').read_text())
+        blob = Path('out/c2q-diagnostic.dtb').read_bytes()
+        verify(blob, reference)
+        reference['/soc/i2c@994000/touchscreen@48']['reg']='00000049'
+        with self.assertRaises(ValueError):
+            verify(blob, reference)
