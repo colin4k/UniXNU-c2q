@@ -44,3 +44,11 @@ python3 qemu_check.py --bios-dir /usr/share/seabios
 ## 真机缺口
 
 [SM-T970 的移植记录](https://github.com/rui12366B/UniXNU-gts7xlwifi/blob/c7e2944c15122790c0bf8bcef392e2e7f3686793/porting.toml) 明确依赖独立 UEFI 工程，未在仓库中提供该固件。c2q 仍需确认三星实际启动交接、实机内存图、安全的日志通道及面板状态。没有这些证据时，继续保留 example=true。诊断 DTB 不作为 QEMU 或手机的启动 DTB。
+
+## 交叉检查同一次 EFI 启动的输出
+
+使用 `python3 check_map.py out/ramfb-512.log --handoff`。输入从 MAP 到 GOP 最后一行，允许前置固件横幅。省略选项可继续读取旧版仅含内存图的日志。命令行默认同时列出与 REV07C 静态保留区的交集，仅在设备匹配时才有参考意义。QEMU 测试传入空保留区表。
+
+严格模式要求所有 EFI 类型 7 区间位于 FDT 声明的 RAM 内。对于 GOP 线性 RGB/BGR 模式，按每像素 4 字节核对行跨度和容量，要求完整缓冲区由 EFI 保留或 MMIO 描述符覆盖。该保守条件可能拒绝其他固件分配方式。无 GOP 时只检查内存。静态交集不会授予写权限，boot_validated 始终为 false。
+
+回放 512 MiB virt 样本时，800×600 缓冲区行跨度为 3200 字节，容量 3145728 字节，完整落在类型 0 的描述符内。768 MiB 样本没有 GOP。两者都不能确定 c2q 的物理地址。

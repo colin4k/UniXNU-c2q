@@ -50,7 +50,7 @@ def boot(mib, efi=None, display=False, bios_dir=None):
     if end not in log or banks != [(0x40000000,mib<<20)]:
         raise ValueError((label,banks,text[-400:]))
     if efi:
-        summary = check(text,{'fixed':[], 'unresolved':[]})
+        summary = check(text,{'fixed':[], 'unresolved':[]}, handoff=True)
         if not 0 < summary['conventional_pages'] <= mib*256 or 'FDT END' not in text:
             raise ValueError('Invalid EFI map')
         if display:
