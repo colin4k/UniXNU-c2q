@@ -9,8 +9,30 @@ from pathlib import Path
 from check_map import check
 
 
-def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False):
+# ESR_EL1 and FAR_EL1 for a synchronous exception at the current EL.
+FAULTS = {
+    'ro': (0x9600004f, 0x80001000),
+    'gap': (0x96000007, 0x80002000),
+    'xn': (0x8600000f, 0x80000000),
+}
+
+
+def verify_abort(label, text):
+    m = re.search(r'\nMMU OK\nFAULT slot=0*4 esr=([0-9a-f]{16}) offset=[0-9a-f]{16} '
+                  r'far_raw=([0-9a-f]{16})\nFAULT END\n\Z', text)
+    if not m or tuple(int(v, 16) for v in m.groups()) != FAULTS[label]:
+        raise ValueError('Unexpected MMU exception: ' + text[-400:])
+
+
+def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None):
+    if sum(map(bool, (efi, trap, split, fault))) > 1 or (fault and fault not in FAULTS):
+        raise ValueError('Invalid QEMU scenario')
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
+    if fault:
+        label = fault
+    high = mib == 6144 and not (efi or split or trap or fault)
+    if high:
+        label = 'high'
     if split:
         label = 'split'
     if trap:
@@ -26,7 +48,7 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False):
     else:
         command.extend(['-kernel',f'out/virt/{label}.bin'])
     end = b'VIRT END' if not efi else b'bytes=' if display else b'GOP unavailable'
-    if trap:
+    if trap or fault:
         end = b'FAULT END'
     log = bytearray()
     until = time.monotonic()+45
@@ -41,7 +63,7 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False):
                 if not chunk:
                     break
                 log.extend(chunk)
-                if b"FAULT END" in log and not trap:
+                if b"FAULT END" in log and not (trap or fault):
                     break
                 if end in log and b'\n' in log[log.index(end):]:
                     break
@@ -65,12 +87,14 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False):
         print('EL1 trap OK', hex(offset))
         return
     banks = [(int(a,16),int(b,16)) for a,b in re.findall(r'^BANK (\w+) (\w+)$',text,re.M)]
-    second = 0x40400000 if split else 0x40210000
+    second = {'split': 0x40400000, 'high': 0x180000000}.get(label, 0x40210000)
     if not efi and (f"PAGES 0000000040200000 {second:016x}" not in text.splitlines()
-                    or "READBACK OK" not in text.splitlines()):
+                    or "READBACK OK" not in text.splitlines() or "MMU OK" not in text.splitlines()):
         raise ValueError("Unexpected page allocation: " + text[-400:])
     if end not in log or banks != [(0x40000000,mib<<20)]:
         raise ValueError((label,banks,text[-400:]))
+    if fault:
+        verify_abort(fault, text)
     if efi:
         summary = check(text,{'fixed':[], 'unresolved':[]}, handoff=True)
         if not 0 < summary['conventional_pages'] <= mib*256 or 'FDT END' not in text:
@@ -89,6 +113,9 @@ if __name__ == '__main__':
     args = parser.parse_args()
     boot(512, trap=True)
     boot(512, split=True)
+    boot(6144)
+    for case in FAULTS:
+        boot(512, fault=case)
     for size in (512,768):
         boot(size)
         boot(size,args.efi,size==512,args.bios_dir)

@@ -1,5 +1,7 @@
 # UniXNU-c2q · SM-N9860
 
+QEMU virt 的直接入口现可验证 EL1 页表、权限异常与 4 GiB 以上的物理地址。复测见 [MMU 验证](EARLY.md#el1-地址转换与页面权限)。
+
 当前版本 0.3。见 [ARM64 早期入口与 EDK2 验证](EARLY.md)。参见 [诊断构建、EFI 模拟测试与内存冲突检查](DIAGNOSTICS.md) 和 [原厂固件分析](HARDWARE.md)。
 三星 Galaxy Note20 Ultra 5G（国行 CHC，kona / SM8250）早期硬件研究。当前版本提供离线设备树检查和独立 ARM64 UEFI 应用。尚未接入 UniXNU 构建系统，没有手机端 UEFI 固件、XNU 启动或 iOS 桌面验证。请勿将 EFI 文件写入 boot、recovery 或其他分区。
 

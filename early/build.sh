@@ -5,15 +5,20 @@ mkdir -p out/virt
 compile() {
     python3 -m ziglang cc -target aarch64-freestanding-none -DQEMU_VIRT_ONLY -mstrict-align -mgeneral-regs-only -Xclang -target-feature -Xclang -neon -Xclang -target-feature -Xclang -fp-armv8 -ffreestanding -fno-stack-protector -fno-builtin -fpie -Os "$@"
 }
-for f in entry.S fdt.c pages.c virt.c; do
+for f in entry.S fdt.c pages.c tables.c mmu.c virt.c; do
     compile -c early/$f -o out/virt/$f.o
 done
-python3 -m ziglang ld.lld -T early/image.ld -o out/virt/virt.elf out/virt/entry.S.o out/virt/fdt.c.o out/virt/virt.c.o out/virt/pages.c.o
-python3 -m ziglang objcopy -O binary out/virt/virt.elf out/virt/virt.bin
-# Keep the deliberately faulting entry out of the normal image.
-python3 -m ziglang cc -target aarch64-freestanding-none -DTEST_TRAP -c early/entry.S -o out/virt/trap.o
-python3 -m ziglang ld.lld -T early/image.ld -o out/virt/trap.elf out/virt/trap.o out/virt/fdt.c.o out/virt/virt.c.o out/virt/pages.c.o
-python3 -m ziglang objcopy -O binary out/virt/trap.elf out/virt/trap.bin
-compile -DTEST_SPLIT -c early/virt.c -o out/virt/split.o
-python3 -m ziglang ld.lld -T early/image.ld -o out/virt/split.elf out/virt/entry.S.o out/virt/fdt.c.o out/virt/split.o out/virt/pages.c.o
-python3 -m ziglang objcopy -O binary out/virt/split.elf out/virt/split.bin
+link_image() {
+    python3 -m ziglang ld.lld -T early/image.ld -o out/virt/$1.elf \
+        out/virt/$2.o out/virt/fdt.c.o out/virt/$3.o out/virt/pages.c.o \
+        out/virt/tables.c.o out/virt/mmu.c.o
+    python3 -m ziglang objcopy -O binary out/virt/$1.elf out/virt/$1.bin
+}
+link_image virt entry.S virt.c
+compile -DTEST_TRAP -c early/entry.S -o out/virt/trap.o
+link_image trap trap virt.c
+for mode in split high ro gap xn; do
+    flag=$(printf '%s' "$mode" | tr '[:lower:]' '[:upper:]')
+    compile -DTEST_$flag -c early/virt.c -o out/virt/$mode.o
+    link_image "$mode" entry.S "$mode"
+done

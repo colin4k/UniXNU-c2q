@@ -3,7 +3,8 @@
 #error "No hardware UART backend"
 #endif
 #include "pages.h"
-extern char _start[], image_end[];
+extern __attribute__((visibility("hidden"))) char _start[], image_end[];
+int mmu_probe(struct arena *, uintptr_t, uintptr_t);
 static struct arena ram;
 static int invalid;
 static void put(char c) {
@@ -16,7 +17,12 @@ static void hex(uint64_t v) {
     for (int i=60;i>=0;i-=4) put("0123456789abcdef"[(v>>i)&15]);
 }
 static void bank(uint64_t base, uint64_t size) {
-    if (base<0x40000000 || base+size>0x70000000 || !add_bank(&ram,base,size)) invalid=1;
+#ifdef TEST_HIGH
+    const uint64_t limit=0x1c0000000ULL;
+#else
+    const uint64_t limit=0x70000000;
+#endif
+    if (base<0x40000000 || base+size>limit || !add_bank(&ram,base,size)) invalid=1;
     print("BANK "); hex(base); put(' '); hex(size); put('\n');
 }
 void survey(const uint8_t *fdt) {
@@ -32,6 +38,11 @@ void survey(const uint8_t *fdt) {
     ram.count=0;
     if (!add_bank(&ram,0x40400000,0x1fc00000) ||
         !add_bank(&ram,0x40000000,0x201000)) return;
+#endif
+#ifdef TEST_HIGH
+    // Leave one low test page, then force the RO page and tables above 4 GiB.
+    if (invalid || ram.count!=1 || ram.banks[0].hi!=0x1c0000000ULL ||
+        !block(&ram.pool,0x40201000,0x180000000ULL-0x40201000)) return;
 #endif
     uint64_t a,b;
     if (invalid || !ram.count || ram.banks[0].lo!=0x40000000 ||
@@ -59,6 +70,15 @@ void survey(const uint8_t *fdt) {
     for (unsigned j=0;j<3;j++)
         for (unsigned i=0;i<512;i++) pages[j][i]=0;
     print("READBACK OK\n");
+    if (!mmu_probe(&ram,a,b)) { print("MMU INVALID\n"); return; }
+    print("MMU OK\n");
+#ifdef TEST_RO
+    __asm__ volatile("str xzr, [%0]" :: "r"(0x80001000ULL) : "memory");
+#elif defined(TEST_GAP)
+    __asm__ volatile("ldr xzr, [%0]" :: "r"(0x80002000ULL) : "memory");
+#elif defined(TEST_XN)
+    __asm__ volatile("br %0" :: "r"(0x80000000ULL) : "memory");
+#endif
     print("VIRT END\n");
 }
 void report_fault(uint64_t slot, uint64_t esr, uint64_t offset, uint64_t far) {
