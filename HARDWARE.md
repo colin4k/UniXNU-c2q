@@ -61,3 +61,13 @@ python3 -m unittest test_rev07c
 | S6E3HAC_AMB687VX01 | 1440×3088 | 是 |
 
 fragment@157 是唯一匹配项。1080×2316 是 Android 覆盖尺寸，未参与筛选。静态时序无法证明启动时选中的面板、供电状态和扫描缓冲区位置。Boot 头中的 video=vfb:640x400,bpp=32,memsize=3072000 也不能提供物理屏幕的地址和行跨度。保留运行时未确认状态，禁止据此直接初始化 DSI 或写入 splash 保留区。
+
+## REV07C 动态保留内存
+
+执行 `python3 dynamic_regions.py out/fw > out/dynamic.json`，用 `diff -u rev07c-dynamic.json out/dynamic.json` 复核。可设置 LIBFDT 指向共享库。结果见 [13 个动态请求](rev07c-dynamic.json)。窗口均采用左闭右开区间，alignment 为 null 表示节点未提供该属性。
+
+- camera_mem_region 请求 1 GiB，在 [0x180000000, 0x200000000) 内按 32 MiB 对齐。窗口左端不能直接用作相机地址。
+- 其余 12 项的窗口均为 [0, 0xffffffff)。其中 mailbox_region 为 128 KiB 且带 no-map，secure_display_region 为 216 MiB 且带 reusable。后者不能用作启动画面的地址依据。
+- 合并覆盖层后，qseecom_region 从 20 MiB 变为 28 MiB，qseecom_ta_region 从 16 MiB 变为 48 MiB。只读基础树会低估这两项合计 40 MiB。
+
+这些请求描述原厂系统的分配约束。没有运行时证据时，不应把整个窗口标成已占用，或把请求大小直接从可用 RAM 扣除。EFI 检查仍将这些节点列为 unresolved。

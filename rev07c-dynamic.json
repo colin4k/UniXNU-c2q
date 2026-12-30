@@ -1,0 +1,175 @@
+{
+  "requests": [
+    {
+      "node": "adsp_region",
+      "bytes": 12582912,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "camera_mem_region",
+      "bytes": 1073741824,
+      "alignment": 33554432,
+      "windows_half_open": [
+        [
+          "0x180000000",
+          "0x200000000"
+        ]
+      ],
+      "reusable": false,
+      "no_map": false
+    },
+    {
+      "node": "cdsp_region",
+      "bytes": 4194304,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "cnss_wlan_region",
+      "bytes": 29360128,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "linux,cma",
+      "bytes": 33554432,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "mailbox_region",
+      "bytes": 131072,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": false,
+      "no_map": true
+    },
+    {
+      "node": "mem_dump_region",
+      "bytes": 41943040,
+      "alignment": null,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "qseecom_region",
+      "bytes": 29360128,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "qseecom_ta_region",
+      "bytes": 50331648,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "sdsp_region",
+      "bytes": 8388608,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "secure_display_region",
+      "bytes": 226492416,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "sp_region",
+      "bytes": 16777216,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    },
+    {
+      "node": "user_contig_region",
+      "bytes": 16777216,
+      "alignment": 4194304,
+      "windows_half_open": [
+        [
+          "0x0",
+          "0xffffffff"
+        ]
+      ],
+      "reusable": true,
+      "no_map": false
+    }
+  ],
+  "unknown": [],
+  "addresses_confirmed": false
+}

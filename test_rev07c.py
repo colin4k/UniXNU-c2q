@@ -19,5 +19,7 @@ class TestRev(unittest.TestCase):
         merged = merge(*select(Path('out/fw')), os.environ['LIBFDT'])
         actual = summarize(merged)
         from reservations import inventory
+        from dynamic_regions import constraints
+        self.assertEqual(constraints(merged), json.loads(Path("rev07c-dynamic.json").read_text()))
         self.assertEqual(actual, json.loads(Path('rev07c-candidate.json').read_text()))
         self.assertEqual(inventory(merged),json.loads(Path('rev07c-reservations.json').read_text()))
