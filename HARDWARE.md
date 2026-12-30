@@ -35,3 +35,18 @@ adb shell cat /sys/devices/soc0/platform_version
 ~~~
 
 这些属性可能不可读。需结合引导器实际选择的 FDT 确认板号，不能直接将 Android revision 当成 board-id。下一步应先核对最终保留区、运行时内存图和显示交接信息，再制作可启动板级配置。
+
+## REV07C 候选组合的离线合并
+
+真机 ro.revision 为 10，soc0/revision 为 2.1，platform_version 为 65536（0x10000）。只用前两个读数匹配当前固件。平台版本保留为原始读数，不当作 SoC 修订号。基础树 qcom,msm-id = <0x164 0x20001>，覆盖层 qcom,board-id = <8 10>，分别唯一命中 Kona v2.1 和 SM-N9860_REV07C。覆盖层 187 个外部符号全部可解析。该组合通过离线合并，尚无运行时 FDT 证明引导器实际选用了它。
+
+verify_rev07c.py 仅接受摘要符合基线的已解压 boot.img 和 dtbo.img。使用系统 libfdt（本地验证版本 1.7.2），不保存完整合并树。将两份文件放入 out/fw 后，在装有 dtc 的 Mac 执行：
+
+~~~sh
+export LIBFDT="$(brew --prefix dtc)/lib/libfdt.dylib"
+python3 verify_rev07c.py out/fw --libfdt "$LIBFDT" > out/merged.json
+diff -u rev07c-candidate.json out/merged.json
+python3 -m unittest test_rev07c
+~~~
+
+合并后 SE5 控制器为 0x994000，SE13 为 0xa94000。sec_ts 与 UFS 状态为 ok，st_fts 为 disabled，Wacom 节点没有显式 status。两个 WQHD 面板均有声明，不能根据板号选定。/memory/reg 全零，禁止以此构造 UEFI 内存图。若 sysfs 拒绝访问，保留未确认状态即可。

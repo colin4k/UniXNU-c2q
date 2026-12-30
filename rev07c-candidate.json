@@ -1,0 +1,37 @@
+{
+  "/memory": {
+    "reg": "00000000000000000000000000000000"
+  },
+  "/reserved-memory/cont_splash_region@9c000000": {
+    "reg": "000000009c0000000000000002300000"
+  },
+  "/soc/i2c@994000": {
+    "compatible": "qcom,i2c-geni",
+    "reg": "0099400000004000",
+    "status": "ok"
+  },
+  "/soc/i2c@994000/touchscreen@48": {
+    "compatible": "sec,sec_ts",
+    "reg": "00000048",
+    "status": "ok"
+  },
+  "/soc/i2c@a94000": {
+    "compatible": "qcom,i2c-geni",
+    "reg": "00a9400000004000",
+    "status": "ok"
+  },
+  "/soc/i2c@a94000/st_fts@49": {
+    "compatible": "st,fts",
+    "reg": "00000049",
+    "status": "disabled"
+  },
+  "/soc/i2c@a94000/wacom@56": {
+    "compatible": "wacom,w90xx",
+    "reg": "00000056"
+  },
+  "/soc/ufshc@1d84000": {
+    "compatible": "qcom,ufshc",
+    "reg": "01d840000000300001d9000000008000",
+    "status": "ok"
+  }
+}
