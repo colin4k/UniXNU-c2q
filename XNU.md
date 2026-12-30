@@ -10,13 +10,13 @@
 python3 -m pip install ziglang==0.13.0 unicorn==2.1.4 pefile==2024.8.26
 python3 build_board.py
 python3 diagnostic_sources.py --entry
-python3 xnu_cold.py
+python3 xnu_cold.py --platform
 sh early/build.sh --xnu
 sh build.sh
-python3 qemu_check.py --xnu --cold --bios-dir /usr/share/seabios
+python3 qemu_check.py --xnu --cold --platform --bios-dir /usr/share/seabios
 ~~~
 
-首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
+首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold` 和 `--platform`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
 
 ## 补丁依赖
 
@@ -59,9 +59,9 @@ python3 qemu_check.py --xnu --cold --bios-dir /usr/share/seabios
 
 ## QEMU 冷启动与地址切换
 
-[xnu_cold.py](xnu_cold.py) 为 QEMU virt 的 Cortex-A72 生成两个仅用于模拟器的 ELF，使用 512 MiB RAM、单核和 4 KiB 页表。启动地址、简化的 Mach 头、栈空间、启动参数、异常向量和设备树来自测试环境。构建器检查目标文件、符号、重定位与指令布局，按本实验的固定地址解析冷启动路径。没有对完整内核执行链接。
+[xnu_cold.py](xnu_cold.py) 为 QEMU virt 的 Cortex-A72 默认生成两个仅用于模拟器的 ELF，指定 `--platform` 后增加两个平台初始化用例，使用 512 MiB RAM、单核和 4 KiB 页表。启动地址、简化的 Mach 头、栈空间、启动参数、异常向量和设备树来自测试环境。构建器检查目标文件、符号、重定位与指令布局，按本实验的固定地址解析冷启动路径。没有对完整内核执行链接。
 
-实际执行顺序如下。
+基础用例 cold 和 coldfault 的执行顺序如下。
 
 1. [测试入口](early/cold.S) 在 EL1 将 boot_args 的物理指针放入 x0，跳到 XNU 的 __start。_start_first_cpu 写入恒等映射和内核虚拟映射。
 2. common_start 使用从 proc_reg.h 编译得到的 TCR_EL1_BOOT。它调用 machine_routines_asm.s 中的 set_mmu_ttb，设置两套页表、内存属性和异常向量，随后开启 MMU 并转到高位虚拟地址。
@@ -82,6 +82,42 @@ python3 qemu_check.py --xnu --cold --bios-dir /usr/share/seabios
 - 正常用例 cold 验证映射边界的地址转换按预期失败，要求异常记录为空。日志位于 out/cold-512.log。
 - 异常用例 coldfault 还在 0xfffffff000038900 执行一次实际读取，地址为窗口结束后的第一个字节 0xfffffff020000000。测试向量记录的 ESR_EL1 为 0x96000006，对应同级数据访问异常和二级地址转换错误。主机还核对故障地址与触发指令地址。日志位于 out/coldfault-512.log。
 
+## 平台初始化实验
+
+平台用例复用上述 EL1 启动过程，在 arm_set_kernel_tbi 返回后继续运行。QEMU 使用 512 MiB 单核环境，虚拟基址为 0xfffffff008000000。这个地址与基础用例不同，方便验证非零的内核地址偏移。
+
+[xnu_platform.py](xnu_platform.py) 从本次构建的 Mach-O 目标文件提取测试路径所需的代码。它解析分支、页地址、页内偏移和全局偏移表重定位，并检查 PE_state 的附加偏移。各函数片段保持原有的内部跳转距离。没有纳入实验的 fileset 分支和第二次平台初始化分支用陷阱填充。测试数据包括简化 Mach 头、全局偏移表、两条普通数据指针和模拟的每 CPU 数据区。
+
+### 两种输入
+
+| 用例 | 输入 | QEMU 检查 |
+| --- | --- | --- |
+| platform | 测试表包含一条由两个数据指针组成的链 | 计算偏移 0xffc000，指针分别指向 0xfffffff008009000 的原始参数和 0xfffffff00800c000 的设备树 |
+| platformempty | 表的起止地址相同 | 计算相同偏移，两个数据槽均保留输入值 |
+
+这两种用例只测试当前配置的静态映像路径。目标文件的链接重定位由主机构建器处理，启动时的数据指针调整由 arm_init 中的 XNU 代码执行。没有加载实际的内核集合或手机固件。
+
+### 运行到哪里
+
+1. arm_init 调用 XNU 的 memcpy 复制 1,152 字节的 boot_args。探针逐字节比较原始区与预填 0xa5 的副本，检查尾部标记未变，并确认 BootArgs 指向副本 0xfffffff00803b000。
+2. cpu_data_init 初始化测试 CPU 数据。探针读取标志、信号、计时值、时钟指针、休眠标记及 pmap CPU 编号。RTClockData 使用测试地址，没有访问物理时钟。
+3. PE_init_platform 在 vm_initialized 为假时登记启动参数、设备树和视频字段。实验调用 XNU 的 ml_page_protection_type、strlcpy、strlen 和 memcpy，并核对 25 字节的像素格式字符串。这不验证真实显示输出。
+4. SecureDTInit 登记设备树根地址、长度 13,680 字节及结束地址 0xfffffff00800f570。随后 PE_init_platform 调用 pe_identify_machine 的位置连接至 [测试探针](early/platform.S)。该函数本身尚未执行。登记设备树并不代表已经识别手机硬件。
+
+[platform_layout.c](early/platform_layout.c) 在编译时核对探针使用的 11 个结构偏移。主机检查每个用例的 25 个串口字段，包括返回地址 0xfffffff008039664。日志分别位于 out/platform-512.log 与 out/platformempty-512.log。自动测试另覆盖截断记录、错误字段、未对齐的重定位和错误的附加偏移。
+
+### 再次构建时的检查
+
+上游 ADT 包含每次变化的随机字段。重复构建时曾观察到 Zig 复用含旧 ADT 的汇编目标文件。构建器现在先展开汇编片段，再编译单个源文件，并检查每个 ELF 都含有本次设备树与入口代码。连续两次运行中，ADT 有 256 字节发生变化，四个 ELF 均只嵌入新版本。
+
+### 设备识别前的时钟检查
+
+构建平台用例时，[ADT 检查器](adt_check.py) 会报告运行中 CPU 的时钟输入。当前 cpu0 有 19,200,000 Hz 的 timebase-frequency，但缺少 bus-frequency 和 clock-frequency。固定版本的 pe_identify_machine 会从频率字段更新时钟速率，后续计算还将总线速率用作除数。这里存在零除数风险，属于源码检查结果，未在 QEMU 触发。上游生成器创建 CPU 节点时只传递了时基频率，单改 DTS 还不够。没有用猜测的频率替换缺失值。
+
+### 构建限制
+
+本次额外编译 cpu.c、machine_routines.c、subrs.c、pe_init.c。device_tree.c 后面的迭代器使用普通 Clang 不支持的 XNU 分配器内建函数。脚本只编译该文件开头到 SecureDTInit 结束的原始代码，并在其后追加对内部变量的引用，便于观察写入结果。未编译完整设备树模块。固定版本 pe_init.c 的 panic 区域断言有一个指针转窄整数警告，相关代码未在测试路径执行。
+
 ## 完整内核仍需的工作
 
-下一步需要验证真实链接布局与内核映像元数据，并继续到启动参数复制、CPU 数据和平台初始化。当前没有运行这些步骤，没有执行完整的 arm_vm_init，也没有启动用户空间。完整构建仍需支持 __builtin_xnu_type_summary 的编译器、migcom、iig 和 Darwin 链接工具。真机启动入口、可用内存和动态保留区仍待确认。保持 board.toml 的 example = true。
+下一步要验证 pe_identify_machine 需要的设备树属性、时钟与平台标识。当前未链接完整内核，没有执行完整的 arm_vm_init，也没有启动用户空间。完整构建仍需支持 __builtin_xnu_type_summary 的编译器、migcom、iig 和 Darwin 链接工具。真机启动入口、可用内存和动态保留区仍待确认。保持 board.toml 的 example = true。

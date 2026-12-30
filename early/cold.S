@@ -23,7 +23,11 @@ ttb:
 #include "ttb.inc"
 .org 0x9000
 args:
+#ifdef TEST_PLATFORM
+#include "platform_args.inc"
+#else
 #include "args.inc"
+#endif
 .org 0xa000
 sysregs:
     .quad TCR_BOOT, 0
@@ -39,6 +43,9 @@ tree:
 
 // No mapped UART during XNU startup. Collect evidence before switching
 // to the identity alias for the diagnostic-only serial epilogue.
+#ifdef TEST_PLATFORM
+#include "platform.S"
+#else
 .org 0x38780
 init_entry:
 #include "init.inc"
@@ -106,6 +113,7 @@ bad_read:
     mov x24,#0
     b report
 #endif
+#endif
 trap:
     mrs x22,esr_el1
     mrs x23,far_el1
@@ -163,3 +171,7 @@ put:
 done:
     .asciz "COLD END\n"
     .ltorg
+
+#ifdef TEST_PLATFORM
+#include "platform_data.S"
+#endif

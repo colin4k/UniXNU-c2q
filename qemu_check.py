@@ -29,7 +29,7 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
         raise ValueError('Invalid QEMU scenario')
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
     if cold is not None:
-        if cold not in ('cold','coldfault') or mib!=512:
+        if cold not in ('cold','coldfault','platform','platformempty') or mib!=512:
             raise ValueError('Unknown XNU cold scenario')
         label = cold
     if upstream or xnu:
@@ -94,6 +94,11 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
                     child.kill()
             Path(f'out/{label}-{mib}.log').write_bytes(log)
     text = log.decode(errors='replace').replace('\r','')
+    if cold in ('platform','platformempty'):
+        from xnu_platform import verify_platform
+        verify_platform(text,cold=='platform')
+        print(cold, 'XNU slide, boot arguments, CPU data and SecureDTInit OK')
+        return
     if cold:
         from xnu_cold import verify
         verify(text,cold=='coldfault')
@@ -145,7 +150,11 @@ if __name__ == '__main__':
     parser.add_argument('--upstream', action='store_true')
     parser.add_argument('--xnu', action='store_true')
     parser.add_argument('--cold',action='store_true',help='include XNU cold entry and intentional fault')
+    parser.add_argument('--platform',action='store_true',help='include static chain and empty table')
     args = parser.parse_args()
+    if args.platform:
+        boot(512,cold='platform')
+        boot(512,cold='platformempty')
     if args.cold:
         boot(512,cold='cold')
         boot(512,cold='coldfault')

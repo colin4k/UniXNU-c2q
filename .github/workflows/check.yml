@@ -14,10 +14,10 @@ jobs:
       - run: python3 -m pip install ziglang==0.13.0 unicorn==2.1.4 pefile==2024.8.26
       - run: python3 build_board.py
       - run: python3 diagnostic_sources.py --entry
-      - run: python3 xnu_cold.py
+      - run: python3 xnu_cold.py --platform
       - run: sh early/build.sh --xnu
       - run: sh build.sh
-      - run: python3 qemu_check.py --xnu --cold --bios-dir /usr/share/seabios
+      - run: python3 qemu_check.py --xnu --cold --platform --bios-dir /usr/share/seabios
       - uses: actions/upload-artifact@v4
         with:
           name: c2q-offline-diagnostics

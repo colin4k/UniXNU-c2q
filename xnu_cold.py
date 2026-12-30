@@ -102,24 +102,27 @@ def expected_values(tree, fault):
                 elr=VIRT+0x38900 if fault else 0,checksum=total,call_return=VIRT+0x387ac)
 
 
-def verify(text, fault):
-    tree = (ROOT/'out/integration/mock.adt').read_bytes()
-    expected = expected_values(tree,fault)
+def parse_record(text, expected):
     lines = text.splitlines()
     if (len(lines)!=len(expected)+1 or lines[-1]!='COLD END' or
             any(not re.fullmatch('[a-f0-9]{16}',line) for line in lines[:-1])):
         raise ValueError('Incomplete cold boot record: '+text[-250:])
-    for name,line in zip(expected,lines):
-        value = int(line,16)
+    return zip(expected,(int(line,16) for line in lines[:-1]))
+
+
+def verify(text, fault):
+    tree = (ROOT/'out/integration/mock.adt').read_bytes()
+    expected = expected_values(tree,fault)
+    for name,value in parse_record(text,expected):
         if name in ('args_pa','init_pa'):
             value &= 0x0000fffffffff001  # PA page and PAR_EL1.F
         if name=='outside':
             value &= 0x7f  # PAR_EL1.F plus the translation fault status
         if value!=expected[name]:
-            raise ValueError(f'Unexpected {name} in cold boot record: {line}')
+            raise ValueError(f'Unexpected {name} in cold boot record: {value:#x}')
 
 
-def build():
+def build(platform=False):
     OUT.mkdir(parents=True,exist_ok=True)
     text,entry,_,targets = relocate((OBJS/'start.o').read_bytes(),RAM,RAM+0x4000,
                                     RAM+0x10000,cold=True)
@@ -131,20 +134,41 @@ def build():
     fragments['init'] = init_prefix((OBJS/'arm_init.o').read_bytes())
     if targets['_arm_init']!=RAM+0x38780 or len(text)>4*PAGE:
         raise ValueError('Unexpected startup addresses')
+    labels = [('cold',VIRT,[]),('coldfault',VIRT,['-DTEST_COLD_FAULT'])]
+    if platform:
+        import xnu_platform as lab
+        lab.build_fragments(tree)
+        fragments.update(platform_args=lab.platform_args(tree),got_chain=lab.got(True),
+                         got_empty=lab.got(False),references=lab.pointers())
+        labels.extend([('platform',lab.BASE,['-DTEST_PLATFORM','-DTEST_CHAIN']),
+                       ('platformempty',lab.BASE,['-DTEST_PLATFORM'])])
+    # Zig 0.13 may cache assembly without tracking changes to included .inc
+    # files. Feed it one complete source, including the newly generated tree.
+    source = (ROOT/'early/cold.S').read_text()
+    if platform:
+        for name in ('platform.S','platform_data.S'):
+            source = source.replace(f'#include "{name}"',(ROOT/'early'/name).read_text())
+        source = source.replace('#include "platform.inc"',(OUT/'platform.inc').read_text())
     for key,data in fragments.items():
-        (OUT/(key+'.inc')).write_text(''.join('.byte '+','.join(map(str,data[i:i+32]))+'\n'
-                                                for i in range(0,len(data),32)))
+        rows = ['.byte '+','.join(map(str,data[i:i+32])) for i in range(0,len(data),32)]
+        source = source.replace(f'#include "{key}.inc"','\n'.join(rows))
+    (OUT/'cold_source.S').write_text(source)
     # Keep the ELF headers out of QEMU's address space and all code in virt RAM.
     (OUT/'cold.ld').write_text(f'ENTRY(_start)\nSECTIONS {{ . = {RAM:#x}; .text : {{ *(.text) }} }}\n')
     zig = [sys.executable,'-m','ziglang']
-    for label in ('cold','coldfault'):
-        flags = ['-DTEST_COLD_FAULT'] if label=='coldfault' else []
+    for label,virt,flags in labels:
         subprocess.run([*zig,'cc','-target','aarch64-freestanding-none','-g0','-DQEMU_VIRT_ONLY',
-                        f'-DENTRY_OFFSET={entry}',f'-DTCR_BOOT={tcr}',f'-DKVA={VIRT}',f'-DRAM={RAM}',
-                        *flags,'-I',OUT,'-c',ROOT/'early/cold.S','-o',OUT/(label+'.o')],check=True)
+                        f'-DENTRY_OFFSET={entry}',f'-DTCR_BOOT={tcr}',f'-DKVA={virt}',f'-DRAM={RAM}',
+                        *flags,'-c',OUT/'cold_source.S','-o',OUT/(label+'.o')],check=True)
         subprocess.run([*zig,'ld.lld','-T',OUT/'cold.ld','-e','_start',OUT/(label+'.o'),
                         '-o',OUT/(label+'.elf')],check=True)
+        elf = (OUT/(label+'.elf')).read_bytes()
+        if elf.count(tree)!=1 or text not in elf:
+            raise ValueError(f'Stale tree or entry in {label}.elf')
 
 
 if __name__=='__main__':
-    build()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--platform',action='store_true')
+    build(parser.parse_args().platform)

@@ -78,3 +78,23 @@ def verify_adt(blob, core):
         expected += struct.pack('<QQ',child+offset,size)
     expect('/arm-io/intc','reg',bytes(expected))
     return len(tree)
+
+
+def identify_clocks(tree):
+    """Check clock inputs only. This does not establish hardware readiness."""
+    running = [(path,props) for path,props in tree.items()
+               if path.startswith('/device-tree/cpus/') and props.get('state')==b'running\0']
+    if len(running)!=1:
+        raise ValueError('Expected one running CPU in the c2q test tree')
+    path,props = running[0]
+    hz = {}
+    missing = []
+    for field in ('timebase-frequency','bus-frequency','clock-frequency'):
+        raw = props.get(field)
+        if raw is None:
+            missing.append(field)
+        elif len(raw) not in (4,8) or not int.from_bytes(raw,'little'):
+            raise ValueError('Invalid CPU clock input '+field)
+        else:
+            hz[field] = int.from_bytes(raw,'little')
+    return dict(cpu=path,hz=hz,missing=missing)

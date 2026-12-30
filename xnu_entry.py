@@ -93,10 +93,27 @@ def build(src, upstream, out, ctx):
         compile_arm(*kernel,'-c','registers.c','-o','registers.o')
         compile_arm(*kernel,'-c',src/'osfmk/arm/arm_init.c','-o','arm_init.o')
         compile_arm(*kernel,'-c',arm/'arm_vm_init.c','-o','arm_vm_init.o')
+        compile_arm(*kernel,'-c',Path(__file__).resolve().parent/'early/platform_layout.c',
+                    '-o','platform_layout.o')
+        for path,name in ((arm/'cpu.c','cpu.o'),(arm/'machine_routines.c','routines.o'),
+                          (src/'osfmk/device/subrs.c','strings.o')):
+            compile_arm(*kernel,'-c',path,'-o',name)
+        pe = ['-DPEXPERT_KERNEL_PRIVATE','-DXNU_NATIVE_PAN=0','-DXNU_BOOT_PROGRESS=0','-O2']
+        compile_arm(*pe,'-c',src/'pexpert/arm/pe_init.c','-o','pe.o')
+        # Later iterator code uses allocator type builtins absent from stock Clang.
+        # Retain internal variables for the observer without changing SecureDTInit.
+        tree = (src/'pexpert/gen/device_tree.c').read_text()
+        marker = 'DTInitialized = (DTRootNode != 0);\n}'
+        if tree.count(marker)!=1:
+            raise ValueError('Unexpected device_tree.c')
+        (work/'dt_init.c').write_text(tree[:tree.index(marker)+len(marker)] +
+            '\n__attribute__((used)) static const void *retain[] = {&DTSize,&DTEnd,&DTInitialized};\n')
+        compile_arm(*pe,'-c','dt_init.c','-o','dt_init.o')
         print('XNU: generated',len(defs),'constants, assembled ARM64 start.o')
         data = (work/'start.o').read_bytes()
         for mib in (512,6144,8192,12288,14336):
             print('XNU entry:',mib,'MiB',simulate(data,mib))
         print('XNU entry: 12 GiB offset bases',simulate(data,12288,base=0x180200000))
-        for name in ('assym.s','start.o','machine.o','registers.o','arm_init.o','arm_vm_init.o'):
+        for name in ('assym.s','start.o','machine.o','registers.o','arm_init.o','arm_vm_init.o',
+                     'cpu.o','routines.o','strings.o','pe.o','dt_init.o'):
             (work/name).replace(out/name)
