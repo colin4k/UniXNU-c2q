@@ -24,4 +24,22 @@ int main(void) {
     assert(!reserve_map(&q,dt,71));
     while(q.count<32) assert(block(&q,0,1));
     assert(!block(&q,0,1));
+
+    struct arena r={0};
+    assert(!add_bank(&r,UINT64_MAX,1));
+    assert(add_bank(&r,0x10000,0x5000));
+    assert(add_bank(&r,0x1000,0x2000));
+    assert(!add_bank(&r,0x2000,0xf000));
+    assert(block(&r.pool,0x2fff,0xe001));
+    assert(!alloc_pages(&r,5,4096,&a));
+    assert(alloc_pages(&r,1,4096,&a) && a==0x1000);
+    assert(!add_bank(&r,0x20000,4096));
+    assert(!alloc_pages(&r,10,4096,&a));
+    assert(alloc_pages(&r,2,8192,&a) && a==0x12000);
+    assert(alloc_pages(&r,1,4096,&a) && a==0x14000);
+    assert(!alloc_pages(&r,1,4096,&a));
+    struct arena full={0};
+    for(unsigned i=0;i<MAX_BANKS;i++) assert(add_bank(&full,i*4096,4096));
+    assert(!add_bank(&full,MAX_BANKS*4096,4096));
+    assert(!alloc_pages(&full,2,4096,&a));
 }

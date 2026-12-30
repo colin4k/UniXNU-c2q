@@ -44,3 +44,30 @@ int take(struct pool *p, uint64_t pages, uint64_t align, uint64_t *out) {
         a=next;
     }
 }
+
+int add_bank(struct arena *r, uint64_t base, uint64_t size) {
+    if (r->started || !size || base>UINT64_MAX-size || r->count>=MAX_BANKS) return 0;
+    unsigned i=0;
+    while (i<r->count && r->banks[i].hi<=base) i++;
+    if (i<r->count && r->banks[i].lo<base+size) return 0;
+    for (unsigned j=r->count; j>i; j--) r->banks[j]=r->banks[j-1];
+    r->banks[i]=(struct span){base,base+size};
+    r->count++;
+    return 1;
+}
+
+int alloc_pages(struct arena *r, uint64_t pages, uint64_t align, uint64_t *out) {
+    uint64_t cursor=r->pool.cursor, end=r->pool.end;
+    for (unsigned i=r->index; i<r->count; i++) {
+        if (!r->started || i!=r->index) r->pool.cursor=r->banks[i].lo;
+        r->pool.end=r->banks[i].hi;
+        if (take(&r->pool,pages,align,out)) {
+            r->index=i;
+            r->started=1;
+            return 1;
+        }
+    }
+    r->pool.cursor=cursor;
+    r->pool.end=end;
+    return 0;
+}

@@ -9,8 +9,10 @@ from pathlib import Path
 from check_map import check
 
 
-def boot(mib, efi=None, display=False, bios_dir=None, trap=False):
+def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False):
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
+    if split:
+        label = 'split'
     if trap:
         label = 'trap'
     command = ['qemu-system-aarch64','-machine','virt,acpi=off','-cpu','cortex-a72',
@@ -63,7 +65,9 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False):
         print('EL1 trap OK', hex(offset))
         return
     banks = [(int(a,16),int(b,16)) for a,b in re.findall(r'^BANK (\w+) (\w+)$',text,re.M)]
-    if not efi and "PAGES 0000000040200000 0000000040210000" not in text.splitlines():
+    second = 0x40400000 if split else 0x40210000
+    if not efi and (f"PAGES 0000000040200000 {second:016x}" not in text.splitlines()
+                    or "READBACK OK" not in text.splitlines()):
         raise ValueError("Unexpected page allocation: " + text[-400:])
     if end not in log or banks != [(0x40000000,mib<<20)]:
         raise ValueError((label,banks,text[-400:]))
@@ -84,6 +88,7 @@ if __name__ == '__main__':
     parser.add_argument('--bios-dir')
     args = parser.parse_args()
     boot(512, trap=True)
+    boot(512, split=True)
     for size in (512,768):
         boot(size)
         boot(size,args.efi,size==512,args.bios_dir)
