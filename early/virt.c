@@ -2,9 +2,9 @@
 #ifndef QEMU_VIRT_ONLY
 #error "No hardware UART backend"
 #endif
-#include "pages.h"
+#include "handoff.h"
 extern __attribute__((visibility("hidden"))) char _start[], image_end[];
-int mmu_probe(struct arena *, uintptr_t, uintptr_t);
+int mmu_probe(struct arena *, uintptr_t, uintptr_t, uint64_t *);
 static struct arena ram;
 static int invalid;
 static void put(char c) {
@@ -70,8 +70,16 @@ void survey(const uint8_t *fdt) {
     for (unsigned j=0;j<3;j++)
         for (unsigned i=0;i<512;i++) pages[j][i]=0;
     print("READBACK OK\n");
-    if (!mmu_probe(&ram,a,b)) { print("MMU INVALID\n"); return; }
-    print("MMU OK\n");
+    uint64_t pc;
+    if (!mmu_probe(&ram,a,b,&pc)) { print("MMU INVALID\n"); return; }
+    const struct args64 *args=(void *)(FIXTURE_BASE+8192);
+    print("MACHO pc="); hex(pc); print(" phys="); hex(args->phys); put('\n');
+    int result=handoff(pc);
+    if (result!=1) {
+        print(result==-1 ? "ARGS REJECTED\n" : "HANDOFF FAILED\n");
+        return;
+    }
+    print("MACHO RETURN OK\nMMU OK\n");
 #ifdef TEST_RO
     __asm__ volatile("str xzr, [%0]" :: "r"(0x80001000ULL) : "memory");
 #elif defined(TEST_GAP)

@@ -1,5 +1,7 @@
 # UniXNU-c2q · SM-N9860
 
+[Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
+
 QEMU virt 的直接入口现可验证 EL1 页表、权限异常与 4 GiB 以上的物理地址。复测见 [MMU 验证](EARLY.md#el1-地址转换与页面权限)。
 
 当前版本 0.3。见 [ARM64 早期入口与 EDK2 验证](EARLY.md)。参见 [诊断构建、EFI 模拟测试与内存冲突检查](DIAGNOSTICS.md) 和 [原厂固件分析](HARDWARE.md)。

@@ -24,13 +24,15 @@ def verify_abort(label, text):
         raise ValueError('Unexpected MMU exception: ' + text[-400:])
 
 
-def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None):
-    if sum(map(bool, (efi, trap, split, fault))) > 1 or (fault and fault not in FAULTS):
+def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None, badargs=False):
+    if sum(map(bool, (efi, trap, split, fault, badargs))) > 1 or (fault and fault not in FAULTS):
         raise ValueError('Invalid QEMU scenario')
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
+    if badargs:
+        label = "badargs"
     if fault:
         label = fault
-    high = mib == 6144 and not (efi or split or trap or fault)
+    high = mib == 6144 and not (efi or split or trap or fault or badargs)
     if high:
         label = 'high'
     if split:
@@ -50,6 +52,8 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
     end = b'VIRT END' if not efi else b'bytes=' if display else b'GOP unavailable'
     if trap or fault:
         end = b'FAULT END'
+    if badargs:
+        end = b'ARGS REJECTED'
     log = bytearray()
     until = time.monotonic()+45
     with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
@@ -63,6 +67,8 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
                 if not chunk:
                     break
                 log.extend(chunk)
+                if b"HANDOFF FAILED" in log or (badargs and b"VIRT END" in log):
+                    break
                 if b"FAULT END" in log and not (trap or fault):
                     break
                 if end in log and b'\n' in log[log.index(end):]:
@@ -88,8 +94,13 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
         return
     banks = [(int(a,16),int(b,16)) for a,b in re.findall(r'^BANK (\w+) (\w+)$',text,re.M)]
     second = {'split': 0x40400000, 'high': 0x180000000}.get(label, 0x40210000)
+    if not efi:
+        evidence = f"MACHO pc=0000000100000200 phys={second+12*4096:016x}\n"
+        expected = 'ARGS REJECTED\n' if badargs else 'MACHO RETURN OK\nMMU OK\n'
+        if evidence+expected not in text:
+            raise ValueError('Mach-O handoff mismatch: ' + text[-400:])
     if not efi and (f"PAGES 0000000040200000 {second:016x}" not in text.splitlines()
-                    or "READBACK OK" not in text.splitlines() or "MMU OK" not in text.splitlines()):
+                    or "READBACK OK" not in text.splitlines()):
         raise ValueError("Unexpected page allocation: " + text[-400:])
     if end not in log or banks != [(0x40000000,mib<<20)]:
         raise ValueError((label,banks,text[-400:]))
@@ -113,6 +124,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     boot(512, trap=True)
     boot(512, split=True)
+    boot(512, badargs=True)
     boot(6144)
     for case in FAULTS:
         boot(512, fault=case)

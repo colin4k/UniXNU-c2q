@@ -5,14 +5,19 @@ mkdir -p out/virt
 compile() {
     python3 -m ziglang cc -target aarch64-freestanding-none -DQEMU_VIRT_ONLY -mstrict-align -mgeneral-regs-only -Xclang -target-feature -Xclang -neon -Xclang -target-feature -Xclang -fp-armv8 -ffreestanding -fno-stack-protector -fno-builtin -fpie -Os "$@"
 }
-for f in entry.S fdt.c pages.c tables.c mmu.c virt.c; do
+compile -c early/payload.S -o out/virt/payload.o
+python3 -m ziglang objcopy -O binary -j .text out/virt/payload.o out/virt/payload.bin
+python3 early/pack_fixture.py
+compile -c out/virt/embed.S -o out/virt/embed.S.o
+for f in entry.S fdt.c pages.c tables.c mmu.c virt.c macho.c handoff.c; do
     compile -c early/$f -o out/virt/$f.o
 done
 link_image() {
     python3 -m ziglang ld.lld -T early/image.ld -o out/virt/$1.elf \
         out/virt/$2.o out/virt/fdt.c.o out/virt/$3.o out/virt/pages.c.o \
-        out/virt/tables.c.o out/virt/mmu.c.o
+        out/virt/tables.c.o out/virt/mmu.c.o out/virt/macho.c.o out/virt/${4:-handoff.c}.o out/virt/embed.S.o
     python3 -m ziglang objcopy -O binary out/virt/$1.elf out/virt/$1.bin
+    python3 early/pack_fixture.py --check out/virt/$1.bin
 }
 link_image virt entry.S virt.c
 compile -DTEST_TRAP -c early/entry.S -o out/virt/trap.o
@@ -22,3 +27,5 @@ for mode in split high ro gap xn; do
     compile -DTEST_$flag -c early/virt.c -o out/virt/$mode.o
     link_image "$mode" entry.S "$mode"
 done
+compile -DTEST_BADARGS -c early/handoff.c -o out/virt/badargs.o
+link_image badargs entry.S virt.c badargs
