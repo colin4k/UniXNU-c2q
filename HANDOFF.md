@@ -1,5 +1,7 @@
 # ARM64 Mach-O 入口交接实验
 
+[上游集成路径](UPSTREAM.md) 另有七页测试窗口，以下为三页基础实验。
+
 本实验在 QEMU virt 直接启动路径上运行仓库自带的 [ARM64 测试程序](early/payload.S)。它借用加载器的 EL1 栈，按 AAPCS64 返回。EFI 探针保持独立。没有加载 Apple 内核、iOS 固件或三星启动代码。
 
 ## 复测

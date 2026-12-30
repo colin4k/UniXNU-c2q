@@ -1,0 +1,38 @@
+[
+  {
+    "repo": "UniXNU/UniXNU",
+    "ref": "bd69c18a676cbd106c6b0ec2ca0903cbbac884a1",
+    "folder": "UniXNU",
+    "sha256": "2e6d5745d4a7277bdbd0dfde7792c3a7e24b512db853103e995e41785437873b"
+  },
+  {
+    "repo": "FFT-infra/UniXNU-sm8250-common",
+    "ref": "a67a9bf33e44b29c275d13225633ec3475c38461",
+    "folder": "UniXNU-sm8250-common",
+    "sha256": "937a43195e59f4a91702cfeaf7ddc7dd4512d2b304a8ccf417b3804508fcaab1"
+  },
+  {
+    "repo": "UniXNU/ArmCpu",
+    "ref": "42c850d574d20ad2f4e0eda483b2238875b57111",
+    "folder": "UniXNU/drivers/ArmCpu",
+    "sha256": "688a03c181b7bd4a2f31cc127c78fc2988d923b14bbe252972322bc61ca1b34d"
+  },
+  {
+    "repo": "UniXNU/ArmDTPlatform",
+    "ref": "e8bd8d5de395c6cbc00d762c1bef57dbd15a448d",
+    "folder": "UniXNU/drivers/ArmDTPlatform",
+    "sha256": "617702c090bde449cca0275609e8f6d56d013bee2bbff24c5a5e14c6f48502b6"
+  },
+  {
+    "repo": "UniXNU/SoftwareAES",
+    "ref": "f0a748968973a1eb865d431e358cf1be902dbb11",
+    "folder": "UniXNU/drivers/SoftwareAES",
+    "sha256": "a95b73881bccefd3bf77148f5d0724da6901bb91daf053ff9ca3b689858e4fee"
+  },
+  {
+    "repo": "UniXNU/XnuPrelink",
+    "ref": "dde468a0dc0b9b876c60a4697f8a761c9fd59ddf",
+    "folder": "UniXNU/kits/XnuPrelink",
+    "sha256": "381a2ef467febe6d5efbc994fe5f7cd2b6486a55737b94a029fc8a062c25d776"
+  }
+]

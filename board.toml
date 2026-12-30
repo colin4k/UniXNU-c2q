@@ -8,9 +8,15 @@ soc_source = "sm8250"
 os_profile = "ipados-17.7.11-21H461"
 description = "SM-N9860 CHC REV07C offline topology only"
 
-[components]
-include = ["ArmDTPlatform", "ArmCpu"]
-
 [device_tree]
 source = "device:dts/c2q.dts"
 include_dirs = ["soc:dts"]
+
+# Diagnostic profile only. Keep example=true until the phone handoff is measured.
+[arch]
+page_size = 4096
+
+[kernel]
+defconfig = "c2q_diag_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series"]

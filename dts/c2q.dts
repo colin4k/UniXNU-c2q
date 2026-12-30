@@ -51,11 +51,11 @@
     };
 };
 
-&cpu0 { enable-method = "psci"; };
-&cpu1 { enable-method = "psci"; };
-&cpu2 { enable-method = "psci"; };
-&cpu3 { enable-method = "psci"; };
-&cpu4 { enable-method = "psci"; };
-&cpu5 { enable-method = "psci"; };
-&cpu6 { enable-method = "psci"; };
-&cpu7 { enable-method = "psci"; };
+&cpu0 { enable-method = "psci"; unixnu,cluster-type = "E"; };
+&cpu1 { enable-method = "psci"; unixnu,cluster-type = "E"; };
+&cpu2 { enable-method = "psci"; unixnu,cluster-type = "E"; };
+&cpu3 { enable-method = "psci"; unixnu,cluster-type = "E"; };
+&cpu4 { enable-method = "psci"; unixnu,cluster-type = "P"; };
+&cpu5 { enable-method = "psci"; unixnu,cluster-type = "P"; };
+&cpu6 { enable-method = "psci"; unixnu,cluster-type = "P"; };
+&cpu7 { enable-method = "psci"; unixnu,cluster-type = "P"; };

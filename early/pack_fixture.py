@@ -26,17 +26,20 @@ def pack(code):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', type=Path)
+    parser.add_argument('--adt', action='store_true')
     args = parser.parse_args()
     out = Path('out/virt')
-    image = pack((out/'payload.bin').read_bytes())
+    image = Path('out/integration/mock.adt').read_bytes() if args.adt else pack((out/'payload.bin').read_bytes())
     if args.check:
         if args.check.read_bytes().count(image) != 1:
             raise SystemExit(f'{args.check}: embedded fixture mismatch')
         raise SystemExit(0)
-    (out/'fixture.macho').write_bytes(image)
+    if not args.adt:
+        (out/'fixture.macho').write_bytes(image)
     # Zig's assembler cache does not track .incbin inputs. Make the bytes
     # part of the source so a changed fixture always changes the cache key.
     rows = ['.byte '+','.join(map(str, image[i:i+32])) for i in range(0,len(image),32)]
-    (out/'embed.S').write_text('\n'.join([
+    key = 'adt' if args.adt else 'fixture'
+    (out/('adt.S' if args.adt else 'embed.S')).write_text('\n'.join([
         '.section .rodata.fixture,"a"', '.balign 8', '.global fixture_start,fixture_end',
-        '.hidden fixture_start,fixture_end', 'fixture_start:', *rows, 'fixture_end:', '']))
+        '.hidden fixture_start,fixture_end', 'fixture_start:', *rows, 'fixture_end:', '']).replace('fixture', key))

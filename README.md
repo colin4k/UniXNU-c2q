@@ -1,11 +1,13 @@
 # UniXNU-c2q · SM-N9860
 
+[UniXNU 上游配置和 ADT 交接](UPSTREAM.md) 已在 QEMU 验证。c2q 仍是实验配置，尚未构建 XNU。
+
 [Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
 
 QEMU virt 的直接入口现可验证 EL1 页表、权限异常与 4 GiB 以上的物理地址。复测见 [MMU 验证](EARLY.md#el1-地址转换与页面权限)。
 
 当前版本 0.3。见 [ARM64 早期入口与 EDK2 验证](EARLY.md)。参见 [诊断构建、EFI 模拟测试与内存冲突检查](DIAGNOSTICS.md) 和 [原厂固件分析](HARDWARE.md)。
-三星 Galaxy Note20 Ultra 5G（国行 CHC，kona / SM8250）早期硬件研究。当前版本提供离线设备树检查和独立 ARM64 UEFI 应用。尚未接入 UniXNU 构建系统，没有手机端 UEFI 固件、XNU 启动或 iOS 桌面验证。请勿将 EFI 文件写入 boot、recovery 或其他分区。
+三星 Galaxy Note20 Ultra 5G（国行 CHC，kona / SM8250）早期硬件研究。当前版本提供离线设备树检查和独立 ARM64 UEFI 应用。已接入 UniXNU 配置和设备树生成工具，没有手机端 UEFI 固件、XNU 启动或 iOS 桌面验证。请勿将 EFI 文件写入 boot、recovery 或其他分区。
 
 ## 构建和测试
 
@@ -36,10 +38,10 @@ python3 inspect_c2q.py recovery ../recovery.img out/recovery
 
 工具按实测分区容量检查上限，扫描未压缩 FDT v17，记录 SHA-256、偏移、长度和 dtc 状态。unchecked 仅通过头部筛选。零命中可能源自嵌套压缩。工具不会根据 board ID 自动选择或合并 overlay，容量匹配也不证明固件适用。
 
-## 下一次集成的前提
+## 真机集成仍需确认
 
 1. 对照 DTB 和 DTBO 中的板号，确定 DRAM、reserved-memory、显示和触摸节点。拒绝套用平板的物理地址。
-2. 与 [SM-T970 记录](https://unixnu.com/devices/gts7xlwifi) 和 [SM8250 common](https://github.com/FFT-infra/UniXNU-sm8250-common) 对照，核实三星镜像封装、调试输出和存储布局，再制作 c2q 板级描述。
+2. 与 [SM-T970 记录](https://unixnu.com/devices/gts7xlwifi) 和 [SM8250 common](https://github.com/FFT-infra/UniXNU-sm8250-common) 对照，核实三星镜像封装、调试输出和存储布局，再更新 c2q 板级描述。
 3. 在可用 UEFI 环境中先核对 GOP 和内存保留区，再评估 XNU。不得将本仓库视为通过真机测试的刷机包。
 
 请勿提交原厂固件、设备标识、分区备份或个人日志。

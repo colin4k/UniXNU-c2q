@@ -24,10 +24,14 @@ def verify_abort(label, text):
         raise ValueError('Unexpected MMU exception: ' + text[-400:])
 
 
-def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None, badargs=False):
-    if sum(map(bool, (efi, trap, split, fault, badargs))) > 1 or (fault and fault not in FAULTS):
+def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None, badargs=False, upstream=False):
+    if sum(map(bool, (efi, trap, split, fault, badargs, upstream))) > 1 or (fault and fault not in FAULTS):
         raise ValueError('Invalid QEMU scenario')
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
+    if upstream:
+        if mib!=512:
+            raise ValueError("The mock ADT requires 512 MiB")
+        label = "upstream"
     if badargs:
         label = "badargs"
     if fault:
@@ -97,6 +101,8 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
     if not efi:
         evidence = f"MACHO pc=0000000100000200 phys={second+12*4096:016x}\n"
         expected = 'ARGS REJECTED\n' if badargs else 'MACHO RETURN OK\nMMU OK\n'
+        if upstream:
+            expected = 'UNIXNU ADT OK\n'+expected
         if evidence+expected not in text:
             raise ValueError('Mach-O handoff mismatch: ' + text[-400:])
     if not efi and (f"PAGES 0000000040200000 {second:016x}" not in text.splitlines()
@@ -121,7 +127,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--efi', default=os.getenv('QEMU_EFI','/usr/share/qemu-efi-aarch64/QEMU_EFI.fd'))
     parser.add_argument('--bios-dir')
+    parser.add_argument('--upstream', action='store_true')
     args = parser.parse_args()
+    if args.upstream:
+        boot(512, upstream=True)
     boot(512, trap=True)
     boot(512, split=True)
     boot(512, badargs=True)

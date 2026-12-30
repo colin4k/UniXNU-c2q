@@ -75,7 +75,8 @@ void survey(const uint8_t *fdt) {
     const struct args64 *args=(void *)(FIXTURE_BASE+8192);
     print("MACHO pc="); hex(pc); print(" phys="); hex(args->phys); put('\n');
     int result=handoff(pc);
-    if (result!=1) {
+    if (result==2) print("UNIXNU ADT OK\n");
+    else if (result!=1) {
         print(result==-1 ? "ARGS REJECTED\n" : "HANDOFF FAILED\n");
         return;
     }
