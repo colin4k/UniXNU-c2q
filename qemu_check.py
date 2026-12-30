@@ -24,10 +24,14 @@ def verify_abort(label, text):
         raise ValueError('Unexpected MMU exception: ' + text[-400:])
 
 
-def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None, badargs=False, upstream=False, xnu=False):
-    if sum(map(bool, (efi, trap, split, fault, badargs, upstream, xnu))) > 1 or (fault and fault not in FAULTS):
+def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None, badargs=False, upstream=False, xnu=False, cold=None):
+    if sum(map(bool, (efi, trap, split, fault, badargs, upstream, xnu, cold))) > 1 or (fault and fault not in FAULTS):
         raise ValueError('Invalid QEMU scenario')
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
+    if cold is not None:
+        if cold not in ('cold','coldfault') or mib!=512:
+            raise ValueError('Unknown XNU cold scenario')
+        label = cold
     if upstream or xnu:
         if mib!=512:
             raise ValueError("The mock ADT requires 512 MiB")
@@ -51,6 +55,8 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
         command.extend(['-bios',efi,'-kernel','out/c2q.efi'])
         if display:
             command.extend(['-device','ramfb'])
+    elif cold:
+        command.extend(['-kernel',f'out/virt/{label}.elf'])
     else:
         command.extend(['-kernel',f'out/virt/{label}.bin'])
     end = b'VIRT END' if not efi else b'bytes=' if display else b'GOP unavailable'
@@ -58,6 +64,8 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
         end = b'FAULT END'
     if badargs:
         end = b'ARGS REJECTED'
+    if cold:
+        end = b'COLD END'
     log = bytearray()
     until = time.monotonic()+45
     with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
@@ -86,6 +94,11 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
                     child.kill()
             Path(f'out/{label}-{mib}.log').write_bytes(log)
     text = log.decode(errors='replace').replace('\r','')
+    if cold:
+        from xnu_cold import verify
+        verify(text,cold=='coldfault')
+        print(label, 'XNU MMU, arm_init prefix, ADT and translation checks OK')
+        return
     if trap:
         m = re.fullmatch(r'FAULT slot=0*4 esr=0*f20000c2 offset=([a-f0-9]{16}) far_raw=[a-f0-9]{16}\nFAULT END\n', text)
         if not m:
@@ -131,7 +144,11 @@ if __name__ == '__main__':
     parser.add_argument('--bios-dir')
     parser.add_argument('--upstream', action='store_true')
     parser.add_argument('--xnu', action='store_true')
+    parser.add_argument('--cold',action='store_true',help='include XNU cold entry and intentional fault')
     args = parser.parse_args()
+    if args.cold:
+        boot(512,cold='cold')
+        boot(512,cold='coldfault')
     if args.xnu:
         boot(512, xnu=True)
     if args.upstream or args.xnu:

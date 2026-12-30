@@ -63,11 +63,11 @@ def metadata(data):
     return sections, symbols
 
 
-def inspect_object(data, symbol):
+def inspect_object(data, symbol, *, private=False):
     """Read the expected defined external symbol and its owning section."""
     sections, symbols = metadata(data)
     for name,typ,idx,value in symbols:
-        if name!=symbol or typ!=0xf or not 1<=idx<=len(sections):
+        if name!=symbol or typ!=(0x1f if private else 0xf) or not 1<=idx<=len(sections):
             continue
         key, _, addr, n, at, _, _, relocs = sections[idx-1]
         if not addr<=value<addr+n or at+n>len(data):
@@ -160,7 +160,7 @@ def build(source, status, ctx, entry_upstream=None):
             (folder/'assym.s').replace(out/'assym.s')
         for obj in folder.glob('*.o'):
             obj.replace(out/obj.name)
-    print('Built',len(SOURCES)+int(bool(entry_upstream)),'XNU assembly objects. No linked kernel.')
+    print('Built',len(SOURCES)+2*int(bool(entry_upstream)),'XNU assembly objects. No linked kernel.')
 
 
 def embed_move():

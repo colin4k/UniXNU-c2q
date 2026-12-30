@@ -8,7 +8,7 @@ POOL = 28 * PAGE
 VIRT = 0xfffffff000000000
 
 
-def relocate(data, base, text, pool):
+def relocate(data, base, text, pool, *, cold=False):
     """Resolve only the PAGE21/PAGEOFF12 records on the first CPU's tested path."""
     sections, syms = metadata(data)
     key, raw, entry, count = inspect_object(data,'__start')
@@ -26,23 +26,39 @@ def relocate(data, base, text, pool):
                '_excepstack_top':base+0x32000, '_intstack_top':base+0x36000,
                '_arm_init':base+0x38780, '__mh_execute_header':base}
     expected = {(n,k) for n in targets for k in (3,4) if k==3 or n!='_bootstrap_pagetables'}
+    end = stop
+    if cold:
+        # Include common_start through the cold return. The warm branch is never entered.
+        end = symbols['arm_init_tramp']-20
+        if not stop<end<len(raw) or raw[end-4:end]!=struct.pack('<I',0xd65f03c0):
+            raise ValueError('Unexpected cold return')
+        extra = {'_sysreg_restore':base+0xa000, '_set_mmu_ttb':base+0x8000,
+                 '_ExceptionVectorsBase':base+0xb000, '_cpu_ttep':base+0xa008}
+        expected.update((n,k) for n in extra if n!='_set_mmu_ttb' for k in (3,4))
+        expected.add(('_set_mmu_ttb',2))
+        targets.update(extra)
     code = bytearray(raw)
     _,_,addr,_,_,_,table,n = sections[0]
     if addr or n!=count or table+8*n>len(data):
         raise ValueError('Invalid relocation table')
     for i in range(n):
         off,info = struct.unpack_from('<II',data,table+8*i)
-        if not first<=off<stop:
+        if not first<=off<end:
             continue
         index, kind = info&0xffffff, info>>28
-        if off%4 or index>=len(syms) or ((info>>24)&15)!=(13 if kind==3 else 12):
+        if off%4 or index>=len(syms) or ((info>>24)&15)!=(13 if kind in (2,3) else 12):
             raise ValueError('Invalid ARM64 relocation')
         name = syms[index][0]
         if (name,kind) not in expected:
             raise ValueError('Unexpected entry relocation '+name)
         expected.remove((name,kind))
         op, = struct.unpack_from('<I',code,off)
-        if kind==3 and (op&0xffffffe0)==0x90000000:
+        if kind==2 and op==0x94000000:
+            delta = targets[name]-(text+off)
+            if delta%4 or not -(1<<27)<=delta<(1<<27):
+                raise ValueError('BRANCH26 range')
+            op |= (delta//4)&0x3ffffff
+        elif kind==3 and (op&0xffffffe0)==0x90000000:
             pages = (targets[name]>>12) - ((text+off)>>12)
             if not -(1<<20)<=pages<(1<<20):
                 raise ValueError('PAGE21 range')

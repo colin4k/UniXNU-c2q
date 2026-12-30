@@ -74,21 +74,29 @@ def build(src, upstream, out, ctx):
             subprocess.run([sys.executable,'-m','ziglang','cc',*flags,*options,
                             *(f'-I{src/d}' for d in dirs),*args],cwd=work,check=True)
         arm = src/'osfmk/arm64'
-        compile_arm('-DMACH_KERNEL_PRIVATE','-DMACH_KERNEL','-DXNU_NATIVE_PAN=0',
-                    '-DXNU_BOOT_PROGRESS=0','-O2','-S',arm/'genassym.c','-o','gen.s')
+        kernel = ['-DMACH_KERNEL_PRIVATE','-DMACH_KERNEL','-DXNU_NATIVE_PAN=0',
+                  '-DXNU_BOOT_PROGRESS=0','-O2']
+        compile_arm(*kernel,'-S',arm/'genassym.c','-o','gen.s')
         defs = definitions((work/'gen.s').read_text())
-        required = dict(BOOT, PGBYTES=4096, PGSHIFT=12, BOOTSTRAP_TABLE_BYTES=POOL)
+        required = dict(BOOT, SR_RESTORE_TCR_EL1=0, PGBYTES=4096, PGSHIFT=12, BOOTSTRAP_TABLE_BYTES=POOL)
         if len(defs)!=138 or any(defs.get(k)!=v for k,v in required.items()):
             raise ValueError('Unexpected ARM64 genassym output')
         (work/'assym.s').write_text(''.join(f'#define {k}{suffix} {v}\n'
                     for k,v in defs.items() for suffix in ('','_NUM')))
         (work/'entry.S').write_text('#include <arm64/start.s>\n'
             '#if ARM_PGSHIFT != 12 || !XNU_NATIVE_ARCH_TIMER\n#error Unexpected profile\n#endif\n')
-        compile_arm('-DXNU_NATIVE_ARCH_TIMER=1','-c','entry.S','-o','start.o')
+        compile_arm('-DASSEMBLER','-DXNU_NATIVE_ARCH_TIMER=1','-c','entry.S','-o','start.o')
+        compile_arm('-DASSEMBLER','-x','assembler-with-cpp','-c',
+                    arm/'machine_routines_asm.s','-o','machine.o')
+        (work/'registers.c').write_text('#include <arm64/proc_reg.h>\n'
+            'const unsigned long long boot_constants[] = {TCR_EL1_BOOT, SCTLR_EL1_DEFAULT};\n')
+        compile_arm(*kernel,'-c','registers.c','-o','registers.o')
+        compile_arm(*kernel,'-c',src/'osfmk/arm/arm_init.c','-o','arm_init.o')
+        compile_arm(*kernel,'-c',arm/'arm_vm_init.c','-o','arm_vm_init.o')
         print('XNU: generated',len(defs),'constants, assembled ARM64 start.o')
         data = (work/'start.o').read_bytes()
         for mib in (512,6144,8192,12288,14336):
             print('XNU entry:',mib,'MiB',simulate(data,mib))
         print('XNU entry: 12 GiB offset bases',simulate(data,12288,base=0x180200000))
-        for name in ('assym.s','start.o'):
+        for name in ('assym.s','start.o','machine.o','registers.o','arm_init.o','arm_vm_init.o'):
             (work/name).replace(out/name)

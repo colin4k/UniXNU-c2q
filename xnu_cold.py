@@ -1,0 +1,150 @@
+"""Package the pinned XNU cold path and our diagnostic endpoint as a QEMU-only ELF."""
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+from xnu_bootstrap import PAGE, POOL, VIRT, relocate
+from xnu_objects import inspect_object, metadata
+
+ROOT = Path(__file__).resolve().parent
+OBJS = ROOT/'out/xnu-objects'
+OUT = ROOT/'out/virt'
+RAM = 0x40000000
+SIZE = 512 << 20
+
+
+def read_constants(data):
+    key, section, offset, relocs = inspect_object(data,'_boot_constants')
+    if key!=b'__const' or offset or relocs or len(section)!=16:
+        raise ValueError('Unexpected boot constant section')
+    tcr,sctlr = struct.unpack('<QQ',section)
+    if (tcr,sctlr)!=(0x22a51a251a,0x3454593d):
+        raise ValueError('Unexpected pinned ARM64 control registers')
+    return tcr,sctlr
+
+
+def helper(data):
+    key, section, off, _ = inspect_object(data,'_set_mmu_ttb')
+    sections,syms = metadata(data)
+    end = next(v for n,t,i,v in syms if n=='_set_aux_control' and t==15 and i==1)
+    if key!=b'__text' or end-off!=16 or off%4:
+        raise ValueError('Unexpected TTBR0 helper layout')
+    table,n = sections[0][-2:]
+    if table+8*n>len(data) or any(off<=struct.unpack_from('<I',data,table+i*8)[0]<end
+                                  for i in range(n)):
+        raise ValueError('TTBR0 helper has relocations')
+    body = section[off:end]
+    if body!=struct.pack('<4I',0xd5033b9f,0xd5182000,0xd5033fdf,0xd65f03c0):
+        raise ValueError('Unexpected TTBR0 helper')
+    return body
+
+
+def vm_setup(data):
+    """Match the C table allocation to genassym and the pinned TBI configuration."""
+    _,syms = metadata(data)
+    addresses = {name:(idx,v) for name,typ,idx,v in syms if typ==15}
+    section,first = addresses['_bootstrap_pagetables']
+    if first%PAGE or addresses['_avail_end']!=(section,first+POOL):
+        raise ValueError('Inconsistent bootstrap pool in arm_vm_init.o')
+    key,text,start,_ = inspect_object(data,'_arm_set_kernel_tbi')
+    if (key!=b'__text' or addresses['_arm_vm_init']!=(1,start+4) or
+            text[start:start+4]!=struct.pack('<I',0xd65f03c0)):
+        raise ValueError('Expected the pinned no-op arm_set_kernel_tbi')
+    return text[start:start+4]
+
+
+def init_prefix(data):
+    """Stop at the first call in the pinned private-external _arm_init symbol."""
+    key, section, off, _ = inspect_object(data,'_arm_init',private=True)
+    sections,syms = metadata(data)
+    table,n = sections[0][-2:]
+    if key!=b'__text' or table+8*n>len(data) or off%4:
+        raise ValueError('Invalid arm_init layout')
+    records = []
+    for i in range(n):
+        site,info = struct.unpack_from('<II',data,table+i*8)
+        if off<=site<=off+40:
+            idx = info&0xffffff
+            if idx>=len(syms):
+                raise ValueError('Invalid arm_init symbol index')
+            records.append((site-off,info>>24,syms[idx][0]))
+    if records!=[(40,0x2d,'_arm_set_kernel_tbi')] or section[off+40:off+44]!=struct.pack('<I',0x94000000):
+        raise ValueError('Unexpected first arm_init call')
+    # cold.S resolves the BL to the compiler-generated arm_set_kernel_tbi.
+    return section[off:off+40]
+
+
+def arguments(tree):
+    if len(tree)!=13680:
+        raise ValueError('Expected the pinned 512 MiB mock tree')
+    args = bytearray(1152)
+    struct.pack_into('<HH4xQQQQ',args,0,2,2,VIRT,RAM,SIZE,RAM+0x40000)
+    struct.pack_into('<QI',args,96,VIRT+0xc000,len(tree))
+    struct.pack_into('<QQ',args,1136,0x42,SIZE)
+    return bytes(args)
+
+
+def expected_values(tree, fault):
+    # The serial record includes two address translations, one failed
+    # translation and the observed state at the first C call boundary.
+    total = 0
+    for byte in tree:
+        total = (total*33+byte)&0xffffffffffffffff
+    tcr,sctlr = read_constants((OBJS/'registers.o').read_bytes())
+    return dict(args=VIRT+0x9000,init=VIRT+0x38780,sctlr=sctlr,tcr=tcr,
+                ttbr0=RAM+0x10000,ttbr1=RAM+0x11000,mair=0x0c0804ff00bb44ff,
+                vbar=VIRT+0xb000,sp=VIRT+0x36000-192,
+                args_pa=RAM+0x9000,init_pa=RAM+0x38000,virt=VIRT,phys=RAM,size=SIZE,
+                tree=VIRT+0xc000,length=len(tree),first=int.from_bytes(tree[:8],'little'),
+                last=int.from_bytes(tree[-8:],'little'),compared=len(tree),outside=13,
+                esr=0x96000006 if fault else 0,far=VIRT+SIZE if fault else 0,
+                elr=VIRT+0x38900 if fault else 0,checksum=total,call_return=VIRT+0x387ac)
+
+
+def verify(text, fault):
+    tree = (ROOT/'out/integration/mock.adt').read_bytes()
+    expected = expected_values(tree,fault)
+    lines = text.splitlines()
+    if (len(lines)!=len(expected)+1 or lines[-1]!='COLD END' or
+            any(not re.fullmatch('[a-f0-9]{16}',line) for line in lines[:-1])):
+        raise ValueError('Incomplete cold boot record: '+text[-250:])
+    for name,line in zip(expected,lines):
+        value = int(line,16)
+        if name in ('args_pa','init_pa'):
+            value &= 0x0000fffffffff001  # PA page and PAR_EL1.F
+        if name=='outside':
+            value &= 0x7f  # PAR_EL1.F plus the translation fault status
+        if value!=expected[name]:
+            raise ValueError(f'Unexpected {name} in cold boot record: {line}')
+
+
+def build():
+    OUT.mkdir(parents=True,exist_ok=True)
+    text,entry,_,targets = relocate((OBJS/'start.o').read_bytes(),RAM,RAM+0x4000,
+                                    RAM+0x10000,cold=True)
+    tcr,_ = read_constants((OBJS/'registers.o').read_bytes())
+    tree = (ROOT/'out/integration/mock.adt').read_bytes()
+    fragments = {'start':text, 'tree':tree, 'args':arguments(tree),
+                 'ttb':helper((OBJS/'machine.o').read_bytes())}
+    fragments['tbi'] = vm_setup((OBJS/'arm_vm_init.o').read_bytes())
+    fragments['init'] = init_prefix((OBJS/'arm_init.o').read_bytes())
+    if targets['_arm_init']!=RAM+0x38780 or len(text)>4*PAGE:
+        raise ValueError('Unexpected startup addresses')
+    for key,data in fragments.items():
+        (OUT/(key+'.inc')).write_text(''.join('.byte '+','.join(map(str,data[i:i+32]))+'\n'
+                                                for i in range(0,len(data),32)))
+    # Keep the ELF headers out of QEMU's address space and all code in virt RAM.
+    (OUT/'cold.ld').write_text(f'ENTRY(_start)\nSECTIONS {{ . = {RAM:#x}; .text : {{ *(.text) }} }}\n')
+    zig = [sys.executable,'-m','ziglang']
+    for label in ('cold','coldfault'):
+        flags = ['-DTEST_COLD_FAULT'] if label=='coldfault' else []
+        subprocess.run([*zig,'cc','-target','aarch64-freestanding-none','-g0','-DQEMU_VIRT_ONLY',
+                        f'-DENTRY_OFFSET={entry}',f'-DTCR_BOOT={tcr}',f'-DKVA={VIRT}',f'-DRAM={RAM}',
+                        *flags,'-I',OUT,'-c',ROOT/'early/cold.S','-o',OUT/(label+'.o')],check=True)
+        subprocess.run([*zig,'ld.lld','-T',OUT/'cold.ld','-e','_start',OUT/(label+'.o'),
+                        '-o',OUT/(label+'.elf')],check=True)
+
+
+if __name__=='__main__':
+    build()
