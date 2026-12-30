@@ -1,0 +1,69 @@
+{
+  "boot": {
+    "avb_footer_present": true,
+    "header_version": 2,
+    "page": 4096,
+    "segments": {
+      "dtb": {
+        "fdt_offsets": [
+          0,
+          528520,
+          1057036,
+          1580102
+        ],
+        "offset": 53964800,
+        "sha256": "2260e4d358ab6d5804347fb03e4831a9d84bb0f8a727da76eb8275c9808d41aa",
+        "size": 1580275
+      },
+      "kernel": {
+        "flags": 10,
+        "image_size": 72134656,
+        "offset": 4096,
+        "sha256": "8d930131d88a6844a2fee703f3681abb08b324ee342ff92a4b484229b3243662",
+        "size": 53231628,
+        "text_offset": 524288
+      },
+      "ramdisk": {
+        "offset": 53239808,
+        "sha256": "3a101af363dda735196e14b3d17850d095b37eb3df9b2cae7e2cf10da8c93b94",
+        "size": 724393
+      }
+    }
+  },
+  "recovery": {
+    "avb_footer_present": true,
+    "header_version": 2,
+    "page": 4096,
+    "segments": {
+      "dtb": {
+        "fdt_offsets": [
+          0,
+          528520,
+          1057036,
+          1580102
+        ],
+        "offset": 70471680,
+        "sha256": "2260e4d358ab6d5804347fb03e4831a9d84bb0f8a727da76eb8275c9808d41aa",
+        "size": 1580275
+      },
+      "kernel": {
+        "flags": 10,
+        "image_size": 72134656,
+        "offset": 4096,
+        "sha256": "8d930131d88a6844a2fee703f3681abb08b324ee342ff92a4b484229b3243662",
+        "size": 53231628,
+        "text_offset": 524288
+      },
+      "ramdisk": {
+        "offset": 53239808,
+        "sha256": "eed55182766de8c798b25db78820525551f2f88325f141062b9e496759ed4df0",
+        "size": 14135087
+      },
+      "recovery_dtbo": {
+        "offset": 67375104,
+        "sha256": "5af93153d33ef7843247e0c9ffa82d346663f9d2167fbe1a3259057b2c5b37df",
+        "size": 3095161
+      }
+    }
+  }
+}

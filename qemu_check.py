@@ -1,0 +1,70 @@
+"""Boot freestanding and EFI probes separately on QEMU virt, without disks or network."""
+import argparse
+import os
+import re
+import subprocess
+import time
+import selectors
+from pathlib import Path
+from check_map import check
+
+
+def boot(mib, efi=None, display=False, bios_dir=None):
+    label = 'virt' if not efi else 'ramfb' if display else 'headless'
+    command = ['qemu-system-aarch64','-machine','virt,acpi=off','-cpu','cortex-a72',
+               '-m',str(mib),'-nic','none','-nographic','-monitor','none','-no-reboot']
+    if bios_dir:
+        command.extend(['-L',bios_dir])
+    if efi:
+        command.extend(['-bios',efi,'-kernel','out/c2q.efi'])
+        if display:
+            command.extend(['-device','ramfb'])
+    else:
+        command.extend(['-kernel','out/virt/virt.bin'])
+    end = b'VIRT END' if not efi else b'bytes=' if display else b'GOP unavailable'
+    log = bytearray()
+    until = time.monotonic()+45
+    with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                          stdin=subprocess.DEVNULL) as child, selectors.DefaultSelector() as sel:
+        try:
+            sel.register(child.stdout,selectors.EVENT_READ)
+            while time.monotonic()<until and len(log)<131072:
+                if not sel.select(1):
+                    continue
+                chunk = os.read(child.stdout.fileno(),4096)
+                if not chunk:
+                    break
+                log.extend(chunk)
+                if end in log and b'\n' in log[log.index(end):]:
+                    break
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+            Path(f'out/{label}-{mib}.log').write_bytes(log)
+    text = log.decode(errors='replace').replace('\r','')
+    banks = [(int(a,16),int(b,16)) for a,b in re.findall(r'^BANK (\w+) (\w+)$',text,re.M)]
+    if end not in log or banks != [(0x40000000,mib<<20)]:
+        raise ValueError((label,banks,text[-400:]))
+    if efi:
+        summary = check(text,{'fixed':[], 'unresolved':[]})
+        if not 0 < summary['conventional_pages'] <= mib*256 or 'FDT END' not in text:
+            raise ValueError('Invalid EFI map')
+        if display:
+            match = re.search(r'(\d+)x(\d+) pitch_px=(\d+) format=([01])\nbase=0x([a-f0-9]+) bytes=(\d+)',text)
+            if not match or int(match[3])<int(match[1]) or int(match[6])<4*int(match[3])*int(match[2]):
+                raise ValueError('Invalid GOP geometry')
+    print(label, mib, 'MiB OK')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--efi', default=os.getenv('QEMU_EFI','/usr/share/qemu-efi-aarch64/QEMU_EFI.fd'))
+    parser.add_argument('--bios-dir')
+    args = parser.parse_args()
+    for size in (512,768):
+        boot(size)
+        boot(size,args.efi,size==512,args.bios_dir)

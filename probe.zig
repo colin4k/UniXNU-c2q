@@ -71,8 +71,36 @@ fn memory() u.Status {
 
 pub fn main() u.Status {
     if (u.system_table.con_out == null) return .Unsupported;
-    say("c2q / memory + GOP 0.2\r\n");
+    say("c2q / memory + GOP 0.3\r\n");
     const status = memory();
+    deviceTree();
     const gop = display();
     return if (status != .Success) status else gop;
+}
+
+extern fn banks(fdt: [*]const u8, available: usize, emit: ?*const fn (u64, u64) callconv(.C) void) callconv(.C) c_int;
+
+fn bank(base: u64, size: u64) callconv(.C) void {
+    var buf: [80]u8 = undefined;
+    say(std.fmt.bufPrint(&buf, "BANK {x} {x}\r\n", .{ base, size }) catch return);
+}
+
+fn deviceTree() void {
+    const guid = u.Guid{ .time_low = 0xb1b621d5, .time_mid = 0xf19c, .time_high_and_version = 0x41a5, .clock_seq_high_and_reserved = 0x83, .clock_seq_low = 0xb, .node = .{ 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 } };
+    const st = u.system_table;
+    if (st.number_of_table_entries != 0) {
+        for (st.configuration_table[0..st.number_of_table_entries]) |item| {
+            if (!std.meta.eql(item.vendor_guid, guid)) continue;
+            const ptr: [*]const u8 = @ptrCast(item.vendor_table);
+            const count = banks(ptr, 8 * 1024 * 1024, null);
+            if (count <= 0) {
+                say("FDT memory unavailable\r\n");
+                return;
+            }
+            _ = banks(ptr, 8 * 1024 * 1024, bank);
+            say("FDT END\r\n");
+            return;
+        }
+    }
+    say("FDT not supplied\r\n");
 }

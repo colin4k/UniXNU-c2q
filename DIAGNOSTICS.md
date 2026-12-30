@@ -1,4 +1,4 @@
-# c2q 0.2 · 离线诊断
+# c2q 0.3 · 离线诊断
 
 当前交付两个独立产物。c2q.efi 在已经初始化的 ARM64 UEFI 中运行，c2q-diagnostic.dtb 供主机核对拓扑。程序不加载该 DTB。两者均不能写入手机分区。无需解锁设备。
 
@@ -19,7 +19,7 @@ board.toml 采用 [SM-T970](https://github.com/rui12366B/UniXNU-gts7xlwifi/blob/
 
 ## EFI 和内存核对
 
-程序仅向 ConOut 输出文本。使用 64 KiB 固定缓冲和固件报告的描述符步长读取一次 GetMemoryMap，按 4 KiB EFI 页输出半开区间。MEM 列为十进制 EFI 类型、十六进制起点、终点和属性。END 汇总非运行时的 ConventionalMemory，数值是快照中的描述符计数结果，不能作为 DRAM 总容量或加载窗口。缓冲不足时返回错误和需要的字节数。缺失 GOP 也保留内存输出。屏幕可能滚动，需要具备完整文本捕获能力的 UEFI 控制台。
+程序仅向 ConOut 输出文本。若固件发布 FDT，还会输出 BANK 行，分别为物理起点及字节长度（十六进制）。使用 64 KiB 固定缓冲和固件报告的描述符步长读取一次 GetMemoryMap，按 4 KiB EFI 页输出半开区间。MEM 列为十进制 EFI 类型、十六进制起点、终点和属性。END 汇总非运行时的 ConventionalMemory，数值是快照中的描述符计数结果，不能作为 DRAM 总容量或加载窗口。缓冲不足时返回错误和需要的字节数。缺失 GOP 也保留内存输出。屏幕可能滚动，需要具备完整文本捕获能力的 UEFI 控制台。
 
 ~~~sh
 python check_map.py console.log
