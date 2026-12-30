@@ -1,0 +1,12 @@
+out/
+__pycache__/
+.venv/
+*.img
+*.lz4
+*.tar*
+*.dtb
+*.dts
+*.efi
+*.bundle
+*.zip
+.DS_Store
