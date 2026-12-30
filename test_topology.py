@@ -42,3 +42,30 @@ class Checks(unittest.TestCase):
         reference['/soc/i2c@994000/touchscreen@48']['reg']='00000049'
         with self.assertRaises(ValueError):
             verify(blob, reference)
+
+@unittest.skipUnless(Path('out/c2q-diagnostic.dtb').exists(), 'build board first')
+class CoreTests(unittest.TestCase):
+    def test_drift(self):
+        from board_scan import nodes
+        from core_topology import core, GIC
+        tree = nodes(Path('out/c2q-diagnostic.dtb').read_bytes())
+        reference = json.loads(Path('rev07c-core.json').read_text())
+        self.assertEqual(core(tree), reference)
+        for path, prop in [('/timer','clock-frequency'), (GIC,'reg'), ('/timer','interrupts')]:
+            changed = dict(tree)
+            old = tree[path][prop]
+            changed[path] = dict(tree[path])
+            changed[path][prop] = old[:-1] + bytes([old[-1] ^ 1])
+            if prop == 'interrupts':
+                with self.assertRaises(ValueError):
+                    core(changed)
+            else:
+                self.assertNotEqual(core(changed), reference)
+
+    def test_conduit(self):
+        from board_scan import nodes
+        from core_topology import core
+        tree = nodes(Path('out/c2q-diagnostic.dtb').read_bytes())
+        tree['/psci']['method'] = b'hvc\0'
+        with self.assertRaises(ValueError):
+            core(tree)

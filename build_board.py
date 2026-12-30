@@ -7,6 +7,7 @@ import subprocess
 import tomllib
 import urllib.request
 from board_scan import nodes
+from core_topology import core
 
 ROOT = Path(__file__).resolve().parent
 PIN = 'a67a9bf33e44b29c275d13225633ec3475c38461'
@@ -16,6 +17,8 @@ SHA = '28da88eb2a7e1442dad7d0fbad8f293f203c472618b6871e32d75ea427495621'
 
 def verify(blob, reference):
     t = nodes(blob)
+    if core(t) != json.loads((ROOT/"rev07c-core.json").read_text()):
+        raise ValueError("REV07C core topology mismatch")
     if 'unixnu,diagnostic-only' not in t['/'] or any(p.startswith('/memory') for p in t):
         raise ValueError('Missing diagnostic guard or unexpected memory bank')
     if sum(p.startswith('/cpus/cpu@') for p in t) != 8:

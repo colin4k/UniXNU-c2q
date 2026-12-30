@@ -71,3 +71,13 @@ fragment@157 是唯一匹配项。1080×2316 是 Android 覆盖尺寸，未参�
 - 合并覆盖层后，qseecom_region 从 20 MiB 变为 28 MiB，qseecom_ta_region 从 16 MiB 变为 48 MiB。只读基础树会低估这两项合计 40 MiB。
 
 这些请求描述原厂系统的分配约束。没有运行时证据时，不应把整个窗口标成已占用，或把请求大小直接从可用 RAM 扣除。EFI 检查仍将这些节点列为 unresolved。
+
+## SM8250 CPU、GIC 与定时器
+
+使用已合并的 REV07C 候选树生成 [平台参数](rev07c-core.json)。运行 `python3 core_topology.py out/fw > out/core.json` 后用 `diff -u rev07c-core.json out/core.json` 核对。构建诊断 DTB 时也会独立解析并比较这些值。
+
+- 8 个 CPU 的 reg 从 0x0 到 0x700，间隔 0x100。每个 CPU 声明 PSCI，调用方式为 SMC。
+- GICv3 分发器窗口始于 0x17a00000，长度 64 KiB。再分发器窗口始于 0x17a60000，长度 1 MiB。
+- 原厂 /soc/timer 声明 19200000 Hz。诊断树将无 MMIO 的定时器放在 /timer，显式指向 GIC。保留 PPI 索引 13、14、11、12 的原始顺序和标志 0xff08。通用树每条中断使用四个单元，第四项填零，原厂树每条使用三个单元。
+
+这些是静态参数。尚未在手机上读取 CNTFRQ_EL0、调用 PSCI 或验证中断投递。诊断 DTB 仍不含可供分配的 RAM。
