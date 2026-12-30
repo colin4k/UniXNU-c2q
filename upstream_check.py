@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 OUT = ROOT/'out/integration'
 
 
-def integrate(upstream, soc, xnu=False):
+def integrate(upstream, soc, xnu=False, entry=False):
     sys.path.insert(0, str(upstream/'scripts'))
     from unixnu import cli, config, devicetree as dt
     from unixnu.util import Error
@@ -57,12 +57,12 @@ def integrate(upstream, soc, xnu=False):
         print(f'ADT: {count} nodes, verified CPUs, PSCI, timer and GIC')
         (OUT/'mock.adt').write_bytes(adt)
         print(components,len(status['patch_order']),len(adt))
-        if xnu:
+        if xnu or entry:
             import diagnostic_sources
             import xnu_objects
             spec = json.loads((ROOT/'xnu-source.json').read_text())
             diagnostic_sources.prepare(spec,ROOT/'out/upstream',work)
-            xnu_objects.build(work/'xnu',status,ctx)
+            xnu_objects.build(work/'xnu',status,ctx,upstream if entry else None)
 
 
 if __name__=='__main__':
@@ -70,5 +70,6 @@ if __name__=='__main__':
     parser.add_argument('--upstream',type=Path,default=ROOT/'out/upstream/UniXNU')
     parser.add_argument('--soc',type=Path,default=ROOT/'out/upstream/UniXNU-sm8250-common')
     parser.add_argument('--xnu',action='store_true')
+    parser.add_argument('--entry',action='store_true')
     args = parser.parse_args()
-    integrate(args.upstream.resolve(),args.soc.resolve(),args.xnu)
+    integrate(args.upstream.resolve(),args.soc.resolve(),args.xnu,args.entry)

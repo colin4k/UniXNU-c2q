@@ -36,6 +36,7 @@ def prepare(spec, cache, dest):
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', action='store_true', help='patch and compile selected ARM64 objects')
+    parser.add_argument('--entry', action='store_true', help='include XNU ARM64 startup code and mapping checks')
     args = parser.parse_args()
     cache = ROOT/'out/upstream'
     cache.mkdir(parents=True,exist_ok=True)
@@ -45,4 +46,4 @@ if __name__=='__main__':
             prepare(item,cache,source)
         subprocess.run([sys.executable,ROOT/'upstream_check.py','--upstream',source/'UniXNU',
                         '--soc',source/'UniXNU-sm8250-common',
-                        *(['--xnu'] if args.xnu else [])], check=True)
+                        *(['--entry'] if args.entry else ['--xnu'] if args.xnu else [])], check=True)

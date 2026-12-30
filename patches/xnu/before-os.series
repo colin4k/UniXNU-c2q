@@ -1,3 +1,4 @@
+c2q-bootstrap-capacity.patch
 # The OS boot-progress patch expects this conditional PMGR call site in bsd_init.c.
 # The c2q diagnostic defconfig leaves the PMGR driver off.
 arch:../../../patches/xnu/sheng-platform-power.patch

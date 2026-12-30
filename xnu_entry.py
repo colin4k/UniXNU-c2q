@@ -1,0 +1,94 @@
+"""Build the pinned XNU ARM64 entry object in a private Linux build directory."""
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+BOOT = {'BA_VIRT_BASE':8, 'BA_PHYS_BASE':16, 'BA_MEM_SIZE':24,
+        'BA_TOP_OF_KERNEL_DATA':32, 'BA_BOOT_FLAGS':1136}
+
+
+def definitions(assembly):
+    # Clang may render a single ASCII digit as its character code in .byte.
+    lines = assembly.splitlines()
+    result = {}
+    for i, line in enumerate(lines):
+        if not line.startswith('DEFINITION__define__'):
+            continue
+        label = re.fullmatch(r'DEFINITION__define__(\w+):', line)
+        value = re.fullmatch(r'\s*\.(?:ascii\s+"([#$]?-?\d+)"|byte\s+(\d+))\s*',
+                             lines[i+1] if i+1<len(lines) else '')
+        if not label or not value or label[1] in result:
+            raise ValueError('Invalid generated definition '+line)
+        number = value[1].lstrip('#$') if value[1] else chr(int(value[2]))
+        if not re.fullmatch('-?[0-9]+',number):
+            raise ValueError('Invalid generated constant '+line)
+        result[label[1]] = int(number)
+    return result
+
+
+def configure(src, work):
+    tools = src/'SETUP/config'
+    host = work/'SETUP/config'
+    host.mkdir(parents=True)
+    def run(*args):
+        subprocess.run(args, cwd=host, check=True)
+    run('bison','-y','-d','-o','parser.c',tools/'parser.y')
+    run('flex','--header-file=lexer.yy.h','-o','lexer.yy.c',tools/'lexer.l')
+    run('cc','-I.',f'-I{tools}','-DYY_NO_INPUT','parser.c','lexer.yy.c',
+        *sorted(tools.glob('*.c')),'-o','config')
+    env = dict(os.environ, OBJROOT=str(work), SRCROOT=str(src), SOURCE=str(src/'osfmk'))
+    subprocess.run(['tcsh','-f',tools/'doconf','-cpu','ARM64','-soc','bcm2837',
+                    '-platform','iPhoneOS','-d',work,'-m',src/'config','-s',src/'osfmk/conf',
+                    '-config','DEVELOPMENT'],check=True,cwd=work,env=env)
+    flags = next(x for x in (work/'Makefile').read_text().splitlines()
+                 if x.startswith('export CONFIG_DEFINES = '))
+    return shlex.split(flags.split('=',1)[1])
+
+
+def build(src, upstream, out, ctx):
+    from xnu_bootstrap import simulate, POOL
+    if ctx.config.get('XNU_NATIVE_ARCH_TIMER') is not True or ctx.config.get('XNU_ARM64_16K_PAGES'):
+        raise ValueError('Expected c2q 4K native timer profile')
+    with tempfile.TemporaryDirectory(dir=out) as td:
+        work = Path(td)
+        options = configure(src,work)
+        (work/'san').mkdir()
+        for folder in ('memory','coverage'):
+            for header in (src/'san'/folder).glob('*.h'):
+                shutil.copyfile(header,work/'san'/header.name)
+        shutil.copyfile(upstream/'scripts/linux/TargetConditionals.h',work/'TargetConditionals.h')
+        dirs = ['osfmk','pexpert','bsd','libkern','iokit','EXTERNAL_HEADERS','.','osfmk/libsa','security']
+        # makedefs/MakeInc.def and UniXNU's iPhoneOS 4K configuration.
+        flags = '''-target aarch64-ios.17.0-none -ffreestanding -nostdinc -fblocks -DAPPLE
+            -DKERNEL -DKERNEL_PRIVATE -DXNU_KERNEL_PRIVATE -DPRIVATE -D__MACHO__=1
+            -Dvolatile=__volatile -DXNU_KERN_EVENT_DATA_IS_VLA -DCURRENT_MACHINE_CONFIG_LC=bcm2837
+            -DARM64_BOARD_CONFIG_BCM2837 -Darm64 -DARM64 -D__ARM64__ -DLP64 -DPAGE_SIZE_FIXED
+            -DVM_KERNEL_LINK_ADDRESS=0xfffffff007004000 -UARM_LARGE_MEMORY -momit-leaf-frame-pointer
+            -fno-strict-aliasing -D__API__=v4 -mkernel -include meta_features.h -I. -g0'''.split()
+        def compile_arm(*args):
+            subprocess.run([sys.executable,'-m','ziglang','cc',*flags,*options,
+                            *(f'-I{src/d}' for d in dirs),*args],cwd=work,check=True)
+        arm = src/'osfmk/arm64'
+        compile_arm('-DMACH_KERNEL_PRIVATE','-DMACH_KERNEL','-DXNU_NATIVE_PAN=0',
+                    '-DXNU_BOOT_PROGRESS=0','-O2','-S',arm/'genassym.c','-o','gen.s')
+        defs = definitions((work/'gen.s').read_text())
+        required = dict(BOOT, PGBYTES=4096, PGSHIFT=12, BOOTSTRAP_TABLE_BYTES=POOL)
+        if len(defs)!=138 or any(defs.get(k)!=v for k,v in required.items()):
+            raise ValueError('Unexpected ARM64 genassym output')
+        (work/'assym.s').write_text(''.join(f'#define {k}{suffix} {v}\n'
+                    for k,v in defs.items() for suffix in ('','_NUM')))
+        (work/'entry.S').write_text('#include <arm64/start.s>\n'
+            '#if ARM_PGSHIFT != 12 || !XNU_NATIVE_ARCH_TIMER\n#error Unexpected profile\n#endif\n')
+        compile_arm('-DXNU_NATIVE_ARCH_TIMER=1','-c','entry.S','-o','start.o')
+        print('XNU: generated',len(defs),'constants, assembled ARM64 start.o')
+        data = (work/'start.o').read_bytes()
+        for mib in (512,6144,8192,12288,14336):
+            print('XNU entry:',mib,'MiB',simulate(data,mib))
+        print('XNU entry: 12 GiB offset bases',simulate(data,12288,base=0x180200000))
+        for name in ('assym.s','start.o'):
+            (work/name).replace(out/name)

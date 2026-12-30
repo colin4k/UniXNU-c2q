@@ -15,18 +15,24 @@ SOURCES = {
 }
 
 
-def inspect_object(data, symbol):
-    """Read the expected defined external symbol and its owning section."""
+def metadata(data):
+    """Read ARM64 section and symbol metadata from a locally built object."""
+    if len(data)<32:
+        raise ValueError("Truncated object")
     magic, cpu, _, kind, count, size, _, _ = struct.unpack_from('<8I', data)
     if (magic,cpu,kind)!=(0xfeedfacf,0x100000c,1) or size>len(data)-32:
         raise ValueError('Expected ARM64 MH_OBJECT')
     pos = 32
     sections, symtab, target = [], None, None
     for _ in range(count):
+        if pos+8>32+size:
+            raise ValueError('Truncated load command')
         cmd, n = struct.unpack_from('<II',data,pos)
         if n<8 or pos+n>32+size:
             raise ValueError('Load command bounds')
         if cmd==0x19:
+            if n<72:
+                raise ValueError('Short segment')
             total, = struct.unpack_from('<I',data,pos+64)
             if n!=72+80*total:
                 raise ValueError('Bad section count')
@@ -45,11 +51,23 @@ def inspect_object(data, symbol):
     off, num, strings, length = symtab
     if off+16*num>len(data) or strings+length>len(data):
         raise ValueError('Symbol table bounds')
+    symbols = []
     for i in range(num):
         name, typ, idx, _, value = struct.unpack_from('<IBBHQ',data,off+16*i)
-        if typ!=0xf or not 1<=idx<=len(sections) or name>=length:
-            continue
-        if not data.startswith(symbol.encode()+b'\0',strings+name,strings+length):
+        if name>=length:
+            raise ValueError('String index bounds')
+        end = data.find(b'\0',strings+name,strings+length)
+        if end<0:
+            raise ValueError('Unterminated symbol')
+        symbols.append((data[strings+name:end].decode(),typ,idx,value))
+    return sections, symbols
+
+
+def inspect_object(data, symbol):
+    """Read the expected defined external symbol and its owning section."""
+    sections, symbols = metadata(data)
+    for name,typ,idx,value in symbols:
+        if name!=symbol or typ!=0xf or not 1<=idx<=len(sections):
             continue
         key, _, addr, n, at, _, _, relocs = sections[idx-1]
         if not addr<=value<addr+n or at+n>len(data):
@@ -105,12 +123,13 @@ def exercise(obj, name):
         raise ValueError('Unexpected result: '+name)
 
 
-def build(source, status, ctx):
+def build(source, status, ctx, entry_upstream=None):
     spec = json.loads((ROOT/'xnu-source.json').read_text())
     if status['board']['os']['xnu_revision']!=spec['ref'] or ctx.config.get('XNU_SHENG_PMGR') is not False:
         raise ValueError('Unexpected XNU revision or PMGR policy')
     plan = [Path(p) for p in status['patch_order']]
-    if len(plan)!=62 or [p.name for p in plan[-4:-2]]!=['sheng-platform-power.patch','zzz-boot-progress.patch']:
+    if len(plan)!=63 or [p.name for p in plan[-5:-2]]!=[
+            'c2q-bootstrap-capacity.patch','sheng-platform-power.patch','zzz-boot-progress.patch']:
         raise ValueError('Unexpected patch order')
     subprocess.run(['git','init','-q'],cwd=source,check=True)
     for i,path in enumerate(plan,1):
@@ -135,9 +154,13 @@ def build(source, status, ctx):
             if name in ('bcopy','bzero','memcmp_zero','strnlen','strncmp'):
                 exercise(info,name)
                 print(symbol,'emulation OK')
+        if entry_upstream:
+            import xnu_entry
+            xnu_entry.build(source,entry_upstream,folder,ctx)
+            (folder/'assym.s').replace(out/'assym.s')
         for obj in folder.glob('*.o'):
             obj.replace(out/obj.name)
-    print('Built',len(SOURCES),'XNU objects. No linked kernel.')
+    print('Built',len(SOURCES)+int(bool(entry_upstream)),'XNU assembly objects. No linked kernel.')
 
 
 def embed_move():
