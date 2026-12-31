@@ -127,6 +127,7 @@ def compile_queue(src,work,compile_arm,kernel):
         part(traditional,'static ast_t\nsched_traditional_processor_csw_check(', 'static boolean_t\nsched_traditional_processor_queue_has_priority('),
         *worker_unit(src,thread),
         *waitq_unit(wait,sched,arm,calls,(src/'osfmk/kern/timer.c').read_text()),
+        (ROOT/'early/vm_probe.c').read_text(),
         (ROOT/'early/context.c').read_text(),
         (ROOT/'early/waitq_probe.c').read_text(),
         (ROOT/'early/deadline.c').read_text(),

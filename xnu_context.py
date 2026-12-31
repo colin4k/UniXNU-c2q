@@ -2,8 +2,9 @@
 import hashlib
 
 DEADLINES = ('ctxcancel','ctxlate','ctxtieevent','ctxtietimeout')
+VM_CASES = ('ctxpages','ctxheap','ctxvmstack')
 CASES = ('ctxpair','ctxirq','ctxwaking','ctxfifo','ctxprio','ctxslice','ctxwake','ctxequal',
-         'ctxevent','ctxone','ctxidle',*DEADLINES,'ctxpool')
+         'ctxevent','ctxone','ctxidle',*DEADLINES,'ctxpool',*VM_CASES)
 # No external relocations are expected before the first return.
 FRAGMENTS = {
     'machine_load_context': (148,'a9cb549399cc7ad32eaa02a66a20dac77e4d7b08e1d593d0337877bd3a419ef6'),
@@ -29,6 +30,20 @@ def expected(case,hz):
         raise ValueError('Unknown thread context scenario')
     fields = dict(list(clocks('missinghz').items())[:10])
     mode = CASES.index(case)
+    if case in VM_CASES:
+        workers = case == 'ctxvmstack'
+        fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
+                      checks_a=9 if workers else 1,checks_b=8 if workers else 0)
+        if case == 'ctxpages':
+            fields.update(data_frames=30,write_fault=15,zero_reuse=1,maps=3,unmaps=3,guards=0)
+        elif case == 'ctxheap':
+            fields.update(rolled_back=1,scattered_pages=3,reused_pages=2,maps=9,unmaps=9,guards=16)
+        else:
+            fields.update(checks_c=8,created=16,live_stacks=16,maps=32,unmaps=32,guards=64)
+        # Every unmap and guard is accessed. One extra store targets an RO leaf.
+        fields.update(free_bitmap=0xffffffff,root_fault=5,
+                      data_aborts=fields['unmaps']+fields['guards']+int(case=='ctxpages'))
+        return fields
     if case in DEADLINES:
         event_first = case in ('ctxcancel','ctxtieevent')
         # Encode the programmed deadlines of delivered IRQs as milliseconds.

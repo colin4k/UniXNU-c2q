@@ -1,7 +1,6 @@
 // Appended only to the single-CPU switch experiment. These objects use the
 // pinned XNU layouts. The harness supplies the scheduling events.
-struct slot {
-    struct thread thread;
+struct stack_area {
     uint64_t bottom[2];
     unsigned char stack[5120] __attribute__((aligned(16)));
     union {
@@ -9,15 +8,23 @@ struct slot {
         struct thread_kernel_state saved;
     };
 };
+struct slot {
+    struct thread thread;
+    struct stack_area *area;
+};
+static struct stack_area static_areas[3];
+_Static_assert(sizeof(struct stack_area) > PROBE_PAGE &&
+               sizeof(struct stack_area) <= 2*PROBE_PAGE, "two-page stack allocation");
 enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_SLICE, CTX_WAKE, CTX_EQUAL,
                 CTX_EVENT, CTX_ONE, CTX_IDLE, CTX_CANCEL, CTX_LATE,
-                CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL };
+                CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK };
 static enum scenario scenario;
 static struct slot slots[3];
 static unsigned nthreads;
 static thread_t previous;
 #define READY_QUEUE (test_proc.runq)
 static unsigned queue_levels;
+static int pool_case(void) { return scenario == CTX_POOL || scenario == CTX_VMSTACK; }
 static int traditional_check(void) { return scenario == CTX_WAKE || scenario == CTX_EQUAL; }
 static int wait_case(void) { return scenario >= CTX_EVENT && scenario <= CTX_TIE_TIMEOUT; }
 static int deadline_case(void) { return scenario >= CTX_CANCEL && scenario <= CTX_TIE_TIMEOUT; }
@@ -49,7 +56,7 @@ extern char spin_a[], spin_a_end[], spin_b[], spin_b_end[], spin_c[], spin_c_end
 #define GUARD 0x5abeaf771ee10000ULL
 #define MARK(i,n) (0xABC0000000000000ULL | ((uint64_t)((i)+1)<<48) | ((uint64_t)(n)<<8))
 _Static_assert(sizeof(arm_kernel_context_t)==192, "kernel context size");
-_Static_assert(__builtin_offsetof(struct slot,context)==__builtin_offsetof(struct slot,stack)+5120,
+_Static_assert(__builtin_offsetof(struct stack_area,context)==__builtin_offsetof(struct stack_area,stack)+5120,
                "stack must end at context");
 
 static void identity(void)
@@ -62,7 +69,7 @@ static void identity(void)
     check(REG(TPIDRRO_EL0) == t->machine.cthread_self && REG(CONTEXTIDR_EL1) == t->thread_id);
     check(!ml_get_interrupts_enabled());
     for (unsigned i=0;i<nthreads;i++)
-        check(slots[i].bottom[0] == GUARD+i && slots[i].bottom[1] == ~(GUARD+i));
+        check(slots[i].area->bottom[0] == GUARD+i && slots[i].area->bottom[1] == ~(GUARD+i));
 }
 
 // Validate the XNU bitmap against the runnable set, independently of list order.
@@ -100,21 +107,30 @@ static void make_ready(thread_t t)
 static void initialize_slot(unsigned i, unsigned generation)
 {
     struct slot *s = &slots[i];
-    arm_kernel_context_t *k = &s->context;
-    s->bottom[0] = GUARD+i;
-    s->bottom[1] = ~(GUARD+i);
-    if (scenario == CTX_POOL && i) {
+    if (scenario == CTX_VMSTACK && i) {
+        check(!s->area);
+        s->area = probe_alloc(sizeof(*s->area));
+        check(s->area != NULL);
+        const volatile unsigned char *bytes = (const volatile unsigned char *)s->area;
+        for (unsigned j=0;j<sizeof(*s->area);j++) check(!bytes[j]);
+    } else {
+        s->area = &static_areas[i];
+    }
+    arm_kernel_context_t *k = &s->area->context;
+    s->area->bottom[0] = GUARD+i;
+    s->area->bottom[1] = ~(GUARD+i);
+    if (pool_case() && i) {
         init_thread_from_template(&s->thread);
         check(s->thread.state == (TH_WAIT | TH_UNINT) && s->thread.wait_result == THREAD_WAITING);
         check(s->thread.thread_magic == THREAD_MAGIC && !s->thread.kernel_stack);
-        machine_stack_attach(&s->thread,(vm_offset_t)s->stack);
+        machine_stack_attach(&s->thread,(vm_offset_t)s->area->stack);
         check(s->thread.machine.kstackptr == (void *)k && k->ss.sp == (uintptr_t)k);
         check(k->ss.lr == (uintptr_t)ctx_entry && !k->ss.pc_was_in_userspace);
         s->thread.started = true;
         s->thread.wait_result = THREAD_AWAKENED;
     } else {
         s->thread.machine.kstackptr = k;
-        s->thread.kernel_stack = (uintptr_t)s->stack;
+        s->thread.kernel_stack = (uintptr_t)s->area->stack;
     }
     s->thread.machine.CpuDatap = local_cpu;
     s->thread.machine.cthread_self = 0xc201+i+generation*16;
@@ -152,9 +168,10 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_POOL);
+    check(which <= CTX_VMSTACK);
     scenario = which;
-    nthreads = scenario == CTX_POOL ? 1 : scenario >= CTX_FIFO ? 3 : 2;
+    if (scenario >= CTX_PAGES) probe_init();
+    nthreads = scenario >= CTX_POOL ? 1 : scenario >= CTX_FIFO ? 3 : 2;
     if (wait_case()) waitq_init(&channel,WQT_QUEUE,SYNC_POLICY_FIFO);
     preempt_pri_init();
     run_queue_init(&READY_QUEUE);
@@ -179,15 +196,16 @@ void ctx_sample(thread_t last, uint64_t *regs, unsigned depth)
     identity();
     struct slot *s = &slots[active];
     check(last == previous);
-    check((uintptr_t)regs+160+depth == (uintptr_t)&s->context);
+    if (scenario == CTX_VMSTACK && active) probe_stack(s->area,(uintptr_t)regs);
+    check((uintptr_t)regs+160+depth == (uintptr_t)&s->area->context);
     if (depth) {
         // An AST can suspend this thread inside the C call chain.
-        check(s->context.ss.sp >= (uintptr_t)s->stack && !(s->context.ss.sp & 15));
-        check(s->context.ss.sp < (uintptr_t)regs+160);
+        check(s->area->context.ss.sp >= (uintptr_t)s->area->stack && !(s->area->context.ss.sp & 15));
+        check(s->area->context.ss.sp < (uintptr_t)regs+160);
     } else {
-        check(s->context.ss.sp == (uintptr_t)regs+160);
+        check(s->area->context.ss.sp == (uintptr_t)regs+160);
     }
-    check(!s->context.ss.pc_was_in_userspace);
+    check(!s->area->context.ss.pc_was_in_userspace);
     uint64_t tag = MARK(active,visits[active]);
     for (unsigned j=0;j<19;j++) {
         check(regs[j] == tag+j);
@@ -231,7 +249,8 @@ static void priority_event(thread_t old)
 
 unsigned ctx_complete(void)
 {
-    if (scenario == CTX_POOL) return switches == 24;
+    if (scenario == CTX_PAGES || scenario == CTX_HEAP) return true;
+    if (pool_case()) return switches == 24;
     if (wait_case()) return switches == (scenario == CTX_EVENT ? 4 : 5);
     return switches == (scenario == CTX_PRIORITY ? 7 : scenario == CTX_FIFO ? 60 : 64);
 }
@@ -245,7 +264,7 @@ thread_t ctx_next(unsigned from_irq)
     check(old->state == ((active == 2 && idle_case()) ? TH_IDLE : TH_RUN));
     if (scenario == CTX_PRIORITY) priority_event(old);
     thread_t next;
-    if (scenario == CTX_POOL) {
+    if (pool_case()) {
         check(!from_irq);
         next = pool_dispatch(old);
     } else if (wait_case()) {
@@ -378,7 +397,7 @@ void ctx_interrupt(uint64_t id, const uint64_t *frame)
 {
     identity();
     scratch(frame);
-    check((uintptr_t)frame+176 == (uintptr_t)&slots[active].context);
+    check((uintptr_t)frame+176 == (uintptr_t)&slots[active].area->context);
     check((frame[21] & 0x8f)==5); // EL1h, IRQ unmasked in interrupted code
     check(frame[20] >= (uintptr_t)(active == 2 ? spin_c : active ? spin_b : spin_a));
     check(frame[20] < (uintptr_t)(active == 2 ? spin_c_end : active ? spin_b_end : spin_a_end));
@@ -463,7 +482,7 @@ unsigned ctx_returned(const uint64_t *frame)
 {
     identity();
     scratch(frame);
-    check((uintptr_t)frame+176 == (uintptr_t)&slots[active].context);
+    check((uintptr_t)frame+176 == (uintptr_t)&slots[active].area->context);
     returns++;
     return !ctx_stop;
 }
@@ -505,6 +524,16 @@ void ctx_report(void)
     results[13] = preemptions;
     results[14] = visits[0];
     results[15] = visits[1];
+    if (scenario >= CTX_PAGES) {
+        if (scenario == CTX_PAGES) probe_pages();
+        if (scenario == CTX_HEAP) probe_heap();
+        if (scenario == CTX_VMSTACK) {
+            pool_report();
+            results[18] = probe_samples;
+        }
+        probe_finish();
+        return;
+    }
     if (scenario == CTX_POOL) {
         pool_report();
         return;

@@ -1,6 +1,6 @@
 // The pool is bounded by the two non-boot slots. Only XNU's inline bitmap
 // path is used. No zone map, page wiring, task, IPC or BSD initialization.
-vm_offset_t kernel_stack_size = sizeof(slots[0].stack) + sizeof(struct thread_kernel_state);
+vm_offset_t kernel_stack_size = sizeof(static_areas[0].stack) + sizeof(struct thread_kernel_state);
 static struct zone_page_metadata pool_meta;
 static struct zone_stats pool_stats;
 static unsigned created, reclaimed, exhausted, rejected;
@@ -30,8 +30,10 @@ static void reap_workers(void)
         check(t != current_thread() && t->state == TH_TERMINATE);
         check(waitq_wait_possible(t) && !t->wait_timer_active && !t->wait_timer_armed);
         thread_assert_runq_null(t);
-        check(machine_stack_detach(t) == (vm_offset_t)s->stack);
+        check(machine_stack_detach(t) == (vm_offset_t)s->area->stack);
         check(!t->kernel_stack && !t->machine.kstackptr);
+        if (scenario == CTX_VMSTACK) check(probe_free(s->area));
+        else __builtin_memset(s->area,0,sizeof(*s->area));
         __builtin_memset(s,0,sizeof(*s));
         check(zone_meta_mark_free(&pool_meta,i-1));
         ++reclaimed;
@@ -69,6 +71,7 @@ static void pool_report(void)
     reap_workers();
     identity();
     check(retired == created && nthreads == 1 && !READY_QUEUE.count);
+    check(created == 16 && reclaimed == 16 && visits[2] == 8);
     results[16] = visits[2];
     results[17] = created;
     results[18] = retired;

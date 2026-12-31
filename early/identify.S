@@ -25,7 +25,9 @@ timer_done:
     ldp x22,x23,[x25,#160]
     ldp x24,x27,[x25,#176]
     ldr x28,[x25,#192]
-#ifdef TEST_TIMER
+#ifdef TEST_VM
+    b identity
+#elif defined(TEST_TIMER)
     b serial
 #else
     b report

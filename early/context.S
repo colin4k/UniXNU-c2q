@@ -36,6 +36,41 @@ Switch_context:
 swap_threads:
 #include "Switch_context.inc"
 
+// Recover only from the two deliberate data accesses below. No exception
+// frame or stack writes are needed. The leaf call owns x0-x4 and LR.
+.global probe_read_fault, probe_write_fault
+probe_read_fault:
+#ifdef TEST_VM
+    ldr xzr,[x0]
+    b timer_failed
+probe_write_fault:
+    str xzr,[x0]
+    b timer_failed
+probe_abort:
+    mrs x1,esr_el1
+    lsr w2,w1,#26
+    cmp w2,#0x25                  // data abort from current EL
+    b.ne timer_failed
+    tst x1,#0x780                 // FnV, EA, CM, S1PTW
+    b.ne timer_failed
+    mrs x2,far_el1
+    cmp x2,x0
+    b.ne timer_failed
+    mrs x2,elr_el1
+    adr x3,probe_read_fault
+    adr x4,probe_write_fault
+    tst x1,#64
+    csel x3,x3,x4,eq
+    cmp x2,x3
+    b.ne timer_failed
+    and x0,x1,#127                // WnR and DFSC, checked by caller
+    msr elr_el1,x30
+    eret
+#else
+probe_write_fault:
+    b timer_failed
+#endif
+
 // Capture the live callee-saved register set without using a C prologue.
 .macro sample depth
     sub sp,sp,#160
@@ -107,9 +142,13 @@ yield_loop:
 #endif
 ctx_done:
     bl ctx_report
+#ifdef TEST_VM
+    b timer_done
+#else
     adr x19,results
     mov x25,#0x080b0000
     b finished_irq
+#endif
 
 .macro save_scratch
     stp x0,x1,[sp,#-176]!

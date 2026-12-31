@@ -17,6 +17,12 @@ def record(case,hz):
         return header + [13,5,0,3,1,2,123131,12,1,1,0,48,0,0x1b1b]
     if case=='ctxtietimeout':
         return header + [14,5,0,3,1,2,123131,22,0,2,1,48,0,0x1b1b]
+    if case=='ctxpages':
+        return header + [16,0,0,1,0,30,15,1,3,3,0,0xffffffff,5,4]
+    if case=='ctxheap':
+        return header + [17,0,0,1,0,1,3,2,9,9,16,0xffffffff,5,25]
+    if case=='ctxvmstack':
+        return header + [18,24,0,9,8,8,16,16,32,32,64,0xffffffff,5,96]
     if case=='ctxpool':
         return header + [15,24,0,9,8,8,16,16,16,8,16,3,0,0]
     if case=='ctxevent':
@@ -129,6 +135,17 @@ class ThreadContext(unittest.TestCase):
             words[index] = value
             with self.subTest(index=index),self.assertRaisesRegex(ValueError,field):
                 verify(serial(words),'ctxpool',62500000)
+
+    def test_vm_evidence(self):
+        for case,index,value,field in [
+                ('ctxpages',17,7,'write_fault'),('ctxpages',18,0,'zero_reuse'),
+                ('ctxheap',16,0,'rolled_back'),('ctxheap',22,0xfffffffc,'free_bitmap'),
+                ('ctxvmstack',18,8,'live_stacks'),('ctxvmstack',20,30,'unmaps'),
+                ('ctxvmstack',23,7,'root_fault'),('ctxvmstack',24,64,'data_aborts')]:
+            words = record(case,19200000)
+            words[index] = value
+            with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),case,19200000)
 
     @unittest.skipUnless((OBJS/'cswitch.o').exists(),'run diagnostic_sources.py --entry')
     def test_object_integrity(self):

@@ -203,7 +203,7 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 
 ## ARM64 线程切换实验
 
-构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。16 个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
+构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。19 个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
 
 | 用例 | 运行过程 | 每次启动的判据 |
 | --- | --- | --- |
@@ -223,6 +223,9 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 | ctxtieevent | 同为 4 ms，先插入等待定时器，后插入事件 | 事件先处理，取消等待定时器，只恢复一次 |
 | ctxtietimeout | 同为 4 ms，先插入事件，后插入等待定时器 | 超时先处理，同次中断中的事件未命中，只恢复一次 |
 | ctxpool | A 连续八轮分配 B 和 C，切回 A 后回收 | 共 24 次切换、16 次创建和回收、8 次池满、16 次拒绝重复释放 |
+| ctxpages | 用同一虚拟地址依次映射可写页、另一只读页和清零后的原页 | 30 个数据页耗尽，3 次映射和解除，4 次预期异常 |
+| ctxheap | 申请两页时耗尽页框，回滚后再分配非连续页框 | 回滚 1 页，复用空洞，9 次映射和解除，25 次预期异常 |
+| ctxvmstack | A 使用静态栈，B 和 C 每轮使用动态栈 | 24 次切换，16 次动态栈现场检查，32 次映射和解除，96 次预期异常 |
 
 ### 执行了哪些 XNU 代码
 
@@ -232,7 +235,7 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 
 ### 运行队列如何选择线程
 
-[构建脚本](xnu_queue.py) 从固定版本的 kern/sched_prim.c 提取 run_queue_init、run_queue_enqueue、run_queue_peek、run_queue_dequeue、run_queue_remove 和紧急优先级位图逻辑。队列归属的设置、清理和断言来自 kern/thread.c。16 个场景统一使用处理器私有运行队列，通过 kern/sched_traditional.c 的 sched_traditional_processor_enqueue 入队。前六个场景中，当前线程仍可运行时，把它放入对应优先级的队尾，再从最高非空优先级的队首取出线程。每次选择前后，探针按线程状态核对队列归属、计数、最高优先级、紧急线程数和优先级位图，并验证取出的线程与预读的队首相符。
+[构建脚本](xnu_queue.py) 从固定版本的 kern/sched_prim.c 提取 run_queue_init、run_queue_enqueue、run_queue_peek、run_queue_dequeue、run_queue_remove 和紧急优先级位图逻辑。队列归属的设置、清理和断言来自 kern/thread.c。其中 17 个场景执行线程切换，使用处理器私有运行队列，通过 kern/sched_traditional.c 的 sched_traditional_processor_enqueue 入队。前六个场景中，当前线程仍可运行时，把它放入对应优先级的队尾，再从最高非空优先级的队首取出线程。每次选择前后，探针按线程状态核对队列归属、计数、最高优先级、紧急线程数和优先级位图，并验证取出的线程与预读的队首相符。
 
 在 ctxprio 中，A、B、C 初始优先级分别为 31、20、70，覆盖位图的两个 64 位字。数值越大越优先。
 
@@ -293,7 +296,7 @@ ctxwake 和 ctxequal 使用 XNU 的 sched_traditional_processor_csw_check 判断
 
 ### 工作线程的创建与回收
 
-[工作线程池](early/worker_pool.c) 在 A 运行后按需分配两个槽位。每个槽位容纳一个线程对象、栈和保存现场。以下函数从固定版本源码提取。
+[工作线程池](early/worker_pool.c) 在 A 运行后按需分配两个槽位。每个槽位保存一个线程对象和指向栈区的指针。ctxpool 使用静态栈区，ctxvmstack 按需分配栈区。以下函数从固定版本源码提取。
 
 | 阶段 | 执行的 XNU 路径 | 核对内容 |
 | --- | --- | --- |
@@ -301,9 +304,23 @@ ctxwake 和 ctxequal 使用 XNU 的 sched_traditional_processor_csw_check 判断
 | 初始化 | thread.c 中的 thread_template、init_thread_from_template，arm64/pcb.c 中的 machine_stack_attach | 初始等待状态、栈指针、返回入口、线程编号和寄存器标记 |
 | 退出与回收 | machine_stack_detach、zone_meta_mark_free | A 恢复后才解除 B、C 的栈关联，清零槽位并标记空闲。再次标记同一槽位必须返回失败 |
 
-测试将 thread_continue 的入口指向探针，采用本地线程编号和 TH_TERMINATE 状态标记。每代线程都实际装入寄存器并执行切换。测试复用预留空间，未启动 zone_map、物理页分配、完整 zalloc_ext 或 thread_create_internal，也未创建 BSD 和 IPC 对象。
+测试将 thread_continue 的入口指向探针，采用本地线程编号和 TH_TERMINATE 状态标记。每代线程都实际装入寄存器并执行切换。ctxpool 复用预留空间，未启动 zone_map、物理页分配、完整 zalloc_ext 或 thread_create_internal，也未创建 BSD 和 IPC 对象。
 
 另在四份临时副本中分别跳过取消、把第二次等待改成旧事件、反转同截止时间用例的入队顺序、漏释放一个槽位。四个副本均返回 0xbad。
+
+### 动态页映射与线程栈
+
+三个场景均在 QEMU virt 的 512 MiB 内存中运行。进入恒等映射后保留 MMU，屏蔽 IRQ，跳过 GIC 初始化。实验结束时才关闭 MMU 输出串口记录。可查看 `out/ctxvmstack-19200000-512.log`。这些地址只适用于本测试镜像。
+
+[内存探针](early/vm_probe.c) 检查 TTBR1、地址宽度、4 KiB 粒度和内存属性，在物理地址 `0x40200000` 起的 128 KiB 中用 XNU 内联位图分配 32 个页框。其中两页存放 L2 和 L3 页表，另外 30 页可供分配。新页表挂在空闲的 L1 表项，虚拟窗口从 `0xfffffff100000000` 开始。映射和撤销后执行屏障与 TLB 失效，通过 AT S1E1R、AT S1E1W 和 PAR_EL1 检查结果。最后撤销 L1 表项，要求一级翻译失败且空闲位图为 `0xffffffff`。
+
+- **页复用**。拒绝重复映射、释放在用页和重复释放。用同一 VA 切换物理页，核对恒等别名的数据。只读页写入必须触发三级权限异常，原值保持不变。耗尽页框后单独归还脏页，再次取出并核对清零结果。
+- **按页分配**。在 64 页虚拟窗口内按首次适配分配连续区间，前后保留未映射页。仅有一页可用时申请两页，核对中途撤销和位图恢复。再用不连续的物理页组成连续的三页区间，逐页验证写入。释放后用两页申请复用该地址。
+- **动态线程栈**。每轮为 B 和 C 各分配两页，容纳边界标记、5 KiB 栈和保存现场。执行 machine_stack_attach 和 Switch_context 后，在线程内读取实际 SP 并验证其写权限。返回 A 后才执行 machine_stack_detach 和释放。保护页位于两页分配区外，栈自身下界另由标记检查。
+
+[异常入口](early/context.S) 只允许两个指定访存指令触发的同级数据异常返回。核对 ELR、FAR、读写方向和故障码，其他情况进入失败路径。每次解除映射后读取原地址，每次分配和回收时访问上下保护页。ctxvmstack 共捕获 32 次撤销后访问和 64 次保护页访问。主机逐字段核对串口记录。另在四个临时镜像中分别跳过页清零、跳过 TLB 失效、偏移保护页读取地址、取消保护页写入，均得到 `0xbad`。
+
+页表操作、按页分配和异常恢复由测试程序提供。尚未执行 XNU 的 pmap、vm_page_bootstrap、内核堆或缺页调入，也未验证多核 TLB 同步、完整中断环境或 SM-N9860 的物理内存布局。
 
 ### 双线程定时器如何触发切换
 
@@ -317,7 +334,7 @@ IRQ 入口额外保存 x0 至 x18、x30、ELR_EL1 和 SPSR_EL1。在两个不同
 
 ctxslice 单独使用处理器的 RUNNING_TIMER_QUANTUM 槽。测试回调每次将绝对截止时间推进 2 ms，第六次到期后清空时间片槽。XNU 的 running_timers_expire 和 timer_resync_deadlines 负责检查到期和重新设置定时器。每次回调都请求 AST_PREEMPT、AST_QUANTUM 和 AST_URGENT，累计原因应为 0x777777。前三次中断完成一轮抢占后，A 恢复之前暂停的调用栈，重新启用定时器并经 eret 继续循环。第二轮结束后，三个线程各完成一次主动交接，让所有暂停的中断处理路径返回。
 
-本地在两种频率下将 16 个场景各重复十次，共启动 320 次，完成 4,200 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
+本地在两种频率下将 19 个场景各重复十次，共启动 380 次，完成 4,680 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
 
 ### 实验边界
 

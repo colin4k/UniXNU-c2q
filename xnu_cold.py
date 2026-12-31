@@ -197,6 +197,8 @@ SECTIONS {
             flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER',
                      '-DTEST_QUEUE','-DTEST_CONTEXT']
             flags.append(f'-DCTX_MODE={ctx.CASES.index(name)}')
+            if name in ctx.VM_CASES:
+                flags.append('-DTEST_VM')
             if name in ctx.DEADLINES:
                 flags.append('-DTEST_DEADLINES')
             if name=='ctxidle' or name in ctx.DEADLINES:

@@ -7,7 +7,13 @@
 .balign 2048
 irq_vectors:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+#ifdef TEST_VM
+    .if (\n == 0) || (\n == 4)
+    b probe_abort
+    .elseif \n == 5
+#else
     .if \n == 5
+#endif
     b timer_irq
     .else
     b timer_failed
@@ -31,6 +37,7 @@ get_dec:
     b timer_failed
 
 timer_identity:
+#ifndef TEST_VM
     dsb sy
     mrs x0,sctlr_el1
     bic x0,x0,#1
@@ -38,6 +45,7 @@ timer_identity:
     bic x0,x0,#4096
     msr sctlr_el1,x0
     isb
+#endif
     msr spsel,#1
     adr x0,timer_stack_top
     mov sp,x0
@@ -55,6 +63,10 @@ timer_identity:
     msr tpidr_el1,x0
     isb
     mrs x21,cntfrq_el0
+#ifdef TEST_VM
+    // Keep the bootstrap aliases live. GIC and UART have no MMIO mappings.
+    b queue_main
+#endif
     str x21,[x19,#80]
     mov x0,#500
     udiv x22,x21,x0           // 2 ms in guest ticks
@@ -255,7 +267,11 @@ timer_failed:
     mov x0,#0xbad
     mrs x1,esr_el1
     mrs x2,elr_el1
+#ifdef TEST_VM
+    b identity
+#else
     b serial
+#endif
 .section .bss.timer,"aw",%nobits
 .balign 16
 timer_thread:
