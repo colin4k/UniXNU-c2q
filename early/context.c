@@ -19,7 +19,8 @@ enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_
                 CTX_EVENT, CTX_ONE, CTX_IDLE, CTX_CANCEL, CTX_LATE,
                 CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK,
                 CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK, CTX_PMAP, CTX_PVALIAS, CTX_PMAPSTACK,
-                CTX_VMBOOT, CTX_ZONE, CTX_MAP, CTX_FAULT, CTX_HASH, CTX_REFAULT, CTX_KTASK, CTX_KTASKVM };
+                CTX_VMBOOT, CTX_ZONE, CTX_MAP, CTX_FAULT, CTX_HASH, CTX_REFAULT, CTX_KTASK, CTX_KTASKVM,
+                CTX_KTHREAD, CTX_KTHREADVM };
 _Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
 static struct slot slots[3];
@@ -27,7 +28,10 @@ static unsigned nthreads;
 static thread_t previous;
 #define READY_QUEUE (test_proc.runq)
 static unsigned queue_levels;
-static int dynamic_stack(void) { return scenario == CTX_VMSTACK || scenario == CTX_RESSTACK || scenario == CTX_PMAPSTACK; }
+extern void taskboot_call(uintptr_t,uint64_t *,uintptr_t,uintptr_t);
+static void *worker_base;
+static bool kernel_workers(void) { return scenario == CTX_KTHREAD || scenario == CTX_KTHREADVM; }
+static int dynamic_stack(void) { return scenario == CTX_VMSTACK || scenario == CTX_RESSTACK || scenario == CTX_PMAPSTACK || kernel_workers(); }
 static int pool_case(void) { return scenario == CTX_POOL || dynamic_stack(); }
 static int resident_only(void) { return scenario == CTX_RESIDENT || scenario == CTX_RESLOW; }
 static int traditional_check(void) { return scenario == CTX_WAKE || scenario == CTX_EQUAL; }
@@ -124,7 +128,11 @@ static void initialize_slot(unsigned i, unsigned generation)
     arm_kernel_context_t *k = &s->area->context;
     s->area->bottom[0] = GUARD+i;
     s->area->bottom[1] = ~(GUARD+i);
-    if (pool_case() && i) {
+    if (kernel_workers() && i) {
+        kthread_call(WORKER_CREATE,&s->thread,i,(uintptr_t)s->area->stack);
+        check(s->thread.machine.kstackptr == (void *)k && k->ss.sp == (uintptr_t)k);
+        check(k->ss.lr == (uintptr_t)ctx_entry && !k->ss.pc_was_in_userspace);
+    } else if (pool_case() && i) {
         init_thread_from_template(&s->thread);
         check(s->thread.state == (TH_WAIT | TH_UNINT) && s->thread.wait_result == THREAD_WAITING);
         check(s->thread.thread_magic == THREAD_MAGIC && !s->thread.kernel_stack);
@@ -139,12 +147,14 @@ static void initialize_slot(unsigned i, unsigned generation)
     }
     s->thread.machine.CpuDatap = local_cpu;
     s->thread.machine.cthread_self = 0xc201+i+generation*16;
-    s->thread.thread_id = 0xa1+i+generation*16;
-    s->thread.state = TH_RUN;
-    s->thread.thread_magic = THREAD_MAGIC;
-    // C crosses the 64-bit bitmap boundary. B enters the queue before C.
-    const int priorities[] = {31,20,70};
-    s->thread.sched_pri = scenario == CTX_PRIORITY ? priorities[i] : BASEPRI_DEFAULT;
+    if (!kernel_workers() || !i) {
+        s->thread.thread_id = 0xa1+i+generation*16;
+        s->thread.state = TH_RUN;
+        s->thread.thread_magic = THREAD_MAGIC;
+        // C crosses the 64-bit bitmap boundary. B enters the queue before C.
+        const int priorities[] = {31,20,70};
+        s->thread.sched_pri = scenario == CTX_PRIORITY ? priorities[i] : BASEPRI_DEFAULT;
+    }
     if (traditional_check()) {
         s->thread.sched_pri = i == 2 ? 20 : 47;
         if (scenario == CTX_WAKE && i == 1) {
@@ -167,13 +177,13 @@ static void initialize_slot(unsigned i, unsigned generation)
     k->ss.sp = (uintptr_t)k;
     for (unsigned j=0;j<8;j++) k->ns.d[j] = MARK(i,visits[i])+11+j;
     k->ns.fpcr = (i+1)<<22;
-    if (i && s->thread.state == TH_RUN) make_ready(&s->thread);
+    if (i && !kernel_workers() && s->thread.state == TH_RUN) make_ready(&s->thread);
 }
 
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_KTASKVM);
+    check(which <= CTX_KTHREADVM);
     scenario = which;
     native_pmap = scenario >= CTX_PMAP;
     if (scenario == CTX_RESSTACK || native_pmap) {
@@ -206,6 +216,7 @@ void ctx_sample(thread_t last, uint64_t *regs, unsigned depth)
     identity();
     struct slot *s = &slots[active];
     check(last == previous);
+    if (kernel_workers() && active) kthread_call(WORKER_RUNNING,current_thread(),active,0);
     if (dynamic_stack() && active) probe_stack(s->area,(uintptr_t)regs);
     check((uintptr_t)regs+160+depth == (uintptr_t)&s->area->context);
     if (depth) {
@@ -523,7 +534,7 @@ static unsigned serviced;
 
 static bool refault_case(void)
 {
-    return scenario == CTX_REFAULT || scenario == CTX_KTASKVM;
+    return scenario == CTX_REFAULT || scenario == CTX_KTASKVM || scenario == CTX_KTHREADVM;
 }
 
 extern uint64_t probe_demand_load(uintptr_t);
@@ -533,6 +544,10 @@ void resolve_probe_load(uintptr_t addr)
 {
     check(addr == DEMAND_VA && !leaves[DEMAND_SLOT]);
     check((scenario == CTX_FAULT && !serviced) || (refault_case() && serviced < 2));
+    if (scenario == CTX_KTHREADVM) {
+        check(active == serviced+1);
+        kthread_call(WORKER_FAULT,current_thread(),active,addr);
+    }
     ++serviced;
     ++abort_count;
     if (serviced == 1) {
@@ -547,7 +562,7 @@ void resolve_probe_load(uintptr_t addr)
     ++installs;
 }
 
-static void check_demand_load(uint64_t *report)
+static void first_demand_load(void)
 {
     probe_fault(DEMAND_VA,false,7);
     check(probe_demand_load(DEMAND_VA) == 0 && serviced == 1);
@@ -555,8 +570,14 @@ static void check_demand_load(uint64_t *report)
     for (unsigned i=0;i<PROBE_PAGE/8;i++) check(!page[i]);
     *(volatile uint64_t *)demand_pa = 0x1234;
     check(probe_demand_load(DEMAND_VA) == 0x1234 && serviced == 1);
+    if (refault_case()) check(probe_unmap(DEMAND_SLOT) == demand_pa);
+}
+
+static void finish_demand_load(uint64_t *report)
+{
+    volatile uint64_t *page = (void *)DEMAND_VA;
     if (refault_case()) {
-        check(probe_unmap(DEMAND_SLOT) == demand_pa);
+        check(serviced == 1 && !leaves[DEMAND_SLOT]);
         check(probe_demand_load(DEMAND_VA) == 0x1234 && serviced == 2);
         check((leaves[DEMAND_SLOT] & PROBE_MASK) == demand_pa);
     }
@@ -568,6 +589,12 @@ static void check_demand_load(uint64_t *report)
     vmboot_call(DEMAND_VA,report,VM_FAULT_RELEASE);
     check(put_frame(demand_pa));
     report[3] = installs;
+}
+
+static void check_demand_load(uint64_t *report)
+{
+    first_demand_load();
+    finish_demand_load(report);
 }
 
 void ctx_report(void)
@@ -596,20 +623,19 @@ void ctx_report(void)
     if (scenario >= CTX_PAGES) {
         if (scenario == CTX_PAGES) probe_pages();
         if (scenario == CTX_HEAP) probe_heap();
-        if (scenario >= CTX_VMBOOT) {
+        if (scenario >= CTX_VMBOOT && !kernel_workers()) {
             uint64_t evidence[4] = {DEMAND_VA};
             bool task_case = scenario == CTX_KTASK || scenario == CTX_KTASKVM;
             unsigned region_pages = task_case ? 8 : 4;
             void *base = probe_alloc(region_pages*PROBE_PAGE);
             check(base != NULL);
             if (task_case) {
-                extern void taskboot_call(uintptr_t,uint64_t *,uintptr_t);
                 vmboot_call((uintptr_t)base,evidence,VM_TASK_SETUP);
-                taskboot_call((uintptr_t)base,evidence,refault_case() ? DEMAND_VA : 0);
+                taskboot_call((uintptr_t)base,evidence,refault_case() ? DEMAND_VA : 0,0);
                 if (refault_case()) {
                     check(evidence[0] == 1 && evidence[1] == 2);
                     check_demand_load(evidence);
-                    taskboot_call(0,NULL,0);
+                    taskboot_call(0,NULL,0,0);
                 }
             } else if (scenario == CTX_HASH) {
                 uint64_t io[HASH_PAGES], pages[HASH_PAGES];
@@ -637,7 +663,17 @@ void ctx_report(void)
             pool_report();
             results[18] = probe_samples;
         }
+        uint64_t worker_report[4];
+        if (kernel_workers()) {
+            kthread_call(WORKER_DONE,NULL,0,(uintptr_t)worker_report);
+            check(probe_samples == 16 && awakened == 16 && serviced == (refault_case() ? 2 : 0));
+            taskboot_call(0,NULL,0,0);
+            check(probe_free(worker_base) && guard_checks == 68 && installs == 40+serviced);
+        }
         probe_finish();
+        if (kernel_workers()) {
+            for (unsigned i=0;i<4;i++) results[18+i] = worker_report[i];
+        }
         return;
     }
     if (scenario == CTX_POOL) {

@@ -21,6 +21,10 @@ def record(case,hz):
         return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
     if case=='ctxrefault':
         return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    if case=='ctxkthread':
+        return header + [33,24,0,9,8,32,42,16,16,4,8,0xffffffff,5,108]
+    if case=='ctxkthreadvm':
+        return header + [34,24,0,9,8,32,43,16,16,4,8,0xffffffff,5,113]
     if case=='ctxktask':
         return header + [31,0,0,1,0,32,10,1,2,81,95,0xffffffff,5,12]
     if case=='ctxktaskvm':
@@ -185,6 +189,22 @@ class ThreadContext(unittest.TestCase):
             words[index] = value
             with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
                 verify(serial(words),case,19200000)
+
+    def test_worker_ownership(self):
+        for case in ('ctxkthread','ctxkthreadvm'):
+            for index,value,field in [(12,23,'switches'),(18,15,'bound'),(19,14,'reaped'),
+                                      (20,3,'peak_refs'),(21,0,'clamped'),(22,0,'free_bitmap')]:
+                words = record(case,19200000)
+                words[index] = value
+                with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                    verify(serial(words),case,19200000)
+
+    def test_worker_fault_record(self):
+        for index,field in [(17,'grabs'),(24,'data_aborts')]:
+            words = record('ctxkthreadvm',62500000)
+            words[index] = record('ctxkthread',62500000)[index]
+            with self.subTest(index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),'ctxkthreadvm',62500000)
 
     def test_kernel_task_evidence(self):
         for case,index,value,field in [

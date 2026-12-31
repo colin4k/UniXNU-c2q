@@ -53,7 +53,7 @@ def deadline_unit(arm,calls,sched,timer):
         '#define thread_go xnu_thread_go',
         part(sched,'void\nthread_go(', '/*\n *\tRoutine:\tthread_mark_wait_locked'),
         '#undef thread_go',
-        part(sched,'__private_extern__ kern_return_t\nclear_wait_internal(', '/*\n *\tclear_wait:'),
+        part(sched,'__private_extern__ kern_return_t\nclear_wait_internal(', '/*\n *\tthread_wakeup_prim:'),
     ]
 
 
@@ -168,6 +168,7 @@ def compile_queue(src,work,compile_arm,kernel):
         (ROOT/'early/pmap_probe.h').read_text(),
         (ROOT/'early/hash_api.h').read_text(),
         (ROOT/'early/vm_probe.c').read_text(),
+        (ROOT/'early/kthread_api.h').read_text(),
         (ROOT/'early/context.c').read_text(),
         (ROOT/'early/waitq_probe.c').read_text(),
         (ROOT/'early/deadline.c').read_text(),
@@ -177,11 +178,13 @@ def compile_queue(src,work,compile_arm,kernel):
     (work/'resident.c').write_text(resident_unit(src))
     import xnu_pmap
     import xnu_task
+    (work/'kthread.c').write_text(xnu_task.threads(src))
     (work/'taskboot.c').write_text(xnu_task.unit(src))
     (work/'proclayout.c').write_text(xnu_task.bsd(src))
     (work/'pmap.c').write_text(xnu_pmap.unit(src))
     (work/'vmboot.c').write_text(xnu_pmap.boot_unit(src))
     for name,path,language in [('vmboot',work/'vmboot.c','c'),
+                               ('kthread',work/'kthread.c','c'),
                                ('taskboot',work/'taskboot.c','c'),
                                ('proclayout',work/'proclayout.c','c'),
                                ('pmap',work/'pmap.c','c'),

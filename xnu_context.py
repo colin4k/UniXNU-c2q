@@ -2,7 +2,8 @@
 import hashlib
 
 DEADLINES = ('ctxcancel','ctxlate','ctxtieevent','ctxtietimeout')
-BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault','ctxhash','ctxrefault','ctxktask','ctxktaskvm')
+KWORKERS = ('ctxkthread','ctxkthreadvm')
+BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault','ctxhash','ctxrefault','ctxktask','ctxktaskvm',*KWORKERS)
 PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack',*BOOT)
 RESIDENT = ('ctxresident','ctxreslow','ctxresstack',*PMAP)
 VM_CASES = ('ctxpages','ctxheap','ctxvmstack',*RESIDENT)
@@ -34,9 +35,15 @@ def expected(case,hz):
     fields = dict(list(clocks('missinghz').items())[:10])
     mode = CASES.index(case)
     if case in VM_CASES:
-        workers = case in ('ctxvmstack','ctxresstack','ctxpmapstack')
+        workers = case in ('ctxvmstack','ctxresstack','ctxpmapstack',*KWORKERS)
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
+        if case in KWORKERS:
+            fault = case == 'ctxkthreadvm'
+            fields.update(available=32,grabs=43 if fault else 42,bound=16,reaped=16,
+                          peak_refs=4,clamped=8,free_bitmap=0xffffffff,root_fault=5,
+                          data_aborts=113 if fault else 108)
+            return fields
         if case in BOOT:
             grabs = {'ctxfault':7,'ctxhash':19,'ctxrefault':7,'ctxktask':10,'ctxktaskvm':11}
             aborts = {'ctxfault':11,'ctxrefault':13,'ctxktask':12,'ctxktaskvm':17}

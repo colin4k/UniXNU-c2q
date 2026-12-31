@@ -155,9 +155,10 @@ uintptr_t resident_dispatch(unsigned op, uintptr_t arg, uintptr_t bias)
     case RES_FINISH:
         require_vm(grab_count == release_stats.vm_page_pages_freed);
         // With one refill the global queue holds the reserve and every
-        // returned frame. The 34-grab stack run also performs a second refill.
-        require_vm(grab_count < 31 || grab_count == 34);
-        require_vm(vm_page_free_count == (grab_count == 34 ? 7 : 1+grab_count));
+        // returned frame. The stack cases refill again with two table pages
+        // and, in the kernel-worker cases, eight more task pages held.
+        require_vm(grab_count < 31 || grab_count == 34 || grab_count == 42 || grab_count == 43);
+        require_vm(vm_page_free_count == (grab_count < 31 ? 1+grab_count : grab_count == 34 ? 7 : 23));
         require_vm(local_free_pages != NULL);
         return grab_count;
     default: resident_failed();

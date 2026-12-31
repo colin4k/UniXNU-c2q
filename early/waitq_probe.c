@@ -21,6 +21,13 @@ void thread_setrun(thread_t t, sched_options_t options)
 void thread_go(thread_t t, wait_result_t result, bool handoff)
 {
     check(!channel_lock && locked_waiter == t && !handoff && t != current_thread());
+    if (kernel_workers()) {
+        check(!t->started && t->state == (TH_WAIT | TH_UNINT) && t->thread_magic == THREAD_MAGIC);
+        check(result == THREAD_AWAKENED && t->wait_result == THREAD_WAITING && t->kernel_stack);
+        xnu_thread_go(t,result,handoff);
+        check(t->state == TH_RUN && t->wait_result == result);
+        return;
+    }
     if (result == THREAD_TIMED_OUT) {
         check(deadline_case() && !wait_preempt && !t->wait_timer_armed && t->wait_timer_active == 1);
         ++expirations;

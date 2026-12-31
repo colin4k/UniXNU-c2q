@@ -24,6 +24,8 @@
 
 [驻留页哈希与内核任务](XNU.md#驻留页哈希与内核任务) 执行了 XNU 的 vm_page_insert、vm_page_lookup、vm_page_remove、task_init 和 task_create_internal。在 kernel_task 持有的映射表中撤销只读页的映射，再次读取可恢复原数据，两次缺页只清零一次。IPC、账本和部分分配服务仍由测试程序提供。完整 vm_fault_internal、内核持续运行和手机启动均未验证。
 
+[内核工作线程与跨线程缺页](XNU.md#内核工作线程与跨线程缺页) 在单核 QEMU 中通过 XNU 的 kernel_thread_start 和 kernel_thread_start_priority 创建工作线程。B 撤销页映射后，C 再次缺页仍能读回同一驻留页中的数据。每次运行核对 16 个线程的任务归属、优先级、栈和回收结果。线程存储与退出清理由测试程序管理。
+
 [Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
 
 QEMU virt 的直接入口现可验证 EL1 页表、权限异常与 4 GiB 以上的物理地址。复测见 [MMU 验证](EARLY.md#el1-地址转换与页面权限)。

@@ -5,6 +5,7 @@ static void finish_task(void)
     task_t t = kernel_task;
     task_check(t && t->active && t->map == kernel_map && !kernel_map->hdr.nentries);
     task_check(tasks_count == 1 && os_atomic_load(&t->ref_count.ref_count,relaxed) == TASK_REF_COUNT_INITIAL);
+    task_check(!t->thread_count && !t->active_thread_count && queue_empty(&t->threads));
     // Dispose the fixture only after recording all live-task invariants.
     queue_remove(&tasks,t,task_t,tasks);
     task_check(queue_empty(&tasks));
@@ -17,7 +18,7 @@ static void finish_task(void)
 
 // Run task_init once on the bootstrap CPU. The temporary map and the final
 // map are distinct VM objects sharing this experiment's single kernel pmap.
-void taskboot_dispatch(uintptr_t base, volatile uint64_t *report, uintptr_t demand)
+void taskboot_dispatch(uintptr_t base, volatile uint64_t *report, uintptr_t demand, uintptr_t worker_end)
 {
     if (!base) return finish_task();
     task_check(!kernel_task && !kernproc && !tasks_count && !kernel_map);
@@ -25,7 +26,7 @@ void taskboot_dispatch(uintptr_t base, volatile uint64_t *report, uintptr_t dema
     queue_init(&tasks);
     storage = base+4*4096;
     task_ledger_template = &ledger_marker;
-    uintptr_t end = demand ? demand+4096 : base+8*4096;
+    uintptr_t end = worker_end ? worker_end : (demand ? demand+4096 : base+8*4096);
     kernel_map = vm_map_create_options(fixture_pmap(),base,end,
                                        VM_MAP_CREATE_DISABLE_HOLELIST);
     task_init();
@@ -52,10 +53,10 @@ void taskboot_dispatch(uintptr_t base, volatile uint64_t *report, uintptr_t dema
     report[2] = t->priority;
     report[3] = t->max_priority;
     if (demand) {
-        task_check(demand >= base+8*4096 && !(demand & 4095));
+        task_check(demand+4096 <= end && demand >= base+8*4096 && !(demand & 4095));
         create_fault_map(demand,t->map);
         task_check(t->map->hdr.nentries == 1);
-    } else {
+    } else if (!worker_end) {
         finish_task();
     }
 }

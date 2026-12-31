@@ -72,6 +72,14 @@ pm_call:
     b timer_failed
 #endif
 
+.global kthread_call
+kthread_call:
+#ifdef TEST_KWORKER
+    b kthread_dispatch
+#else
+    b timer_failed
+#endif
+
 // BSD proc and Mach task layout checks use the same high execution alias.
 .global taskboot_call
 taskboot_call:
@@ -79,9 +87,9 @@ taskboot_call:
     ldr x5,=KVA
     mov x4,#RAM
     sub x5,x5,x4
-    adr x3,taskboot_dispatch
-    add x3,x3,x5
-    br x3
+    adr x6,taskboot_dispatch
+    add x6,x6,x5
+    br x6
 #else
     b timer_failed
 #endif

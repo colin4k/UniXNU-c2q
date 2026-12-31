@@ -43,3 +43,31 @@ def bsd(src):
         part(proc,'void\ntask_ref_hold_proc_task_struct(', 'void\ntask_release_proc_task_struct('),
         'unsigned proc_task_hold(proc_t p) { return os_atomic_load(&p->p_refcount,relaxed) & P_REF_TASK_HOLD; }',
     ])
+
+
+def threads(src):
+    """Kernel worker creation and activation, backed by two reserved slots."""
+    from xnu_queue import part
+    kern = src/'osfmk/kern'
+    thread = (kern/'thread.c').read_text()
+    bsd_kern = (kern/'bsd_kern.c').read_text()
+    return '\n'.join([
+        '#include <kern/thread.h>\n#include <kern/task.h>\n#include <kern/sched_prim.h>',
+        '#include <kern/ipc_tt.h>\n#include <vm/vm_map.h>\n#include <vm/vm_kern.h>',
+        part(thread,'static SECURITY_READ_ONLY_LATE(struct thread) thread_template =', '#define CTID_SIZE_BIT'),
+        part(thread,'static uint64_t         thread_unique_id =', '\n'),
+        part((kern/"policy_internal.h").read_text(),"#define TASK_RUSECPU_FLAGS_PERTHR_LIMIT", "\n"),
+        part(thread,'__options_decl(thread_create_internal_options_t,', 'void\nmain_thread_set_immovable_pinned('),
+        (EARLY/'kthread_api.h').read_text(),
+        (EARLY/'kthread_env.h').read_text(),
+        part(bsd_kern,'thread_ro_t\nget_thread_ro(thread_t th)', '__attribute__((always_inline))'),
+        part(bsd_kern,'task_t\nget_threadtask(thread_t th)', 'task_t\nget_threadtask_early('),
+        part((kern/'sched_traditional.c').read_text(),'static sched_mode_t\nsched_traditional_initial_thread_sched_mode(task_t parent_task)\n',
+             '/*\n *\tsched_traditional_processor_enqueue:'),
+        part((kern/'priority.c').read_text(),'void\nsched_set_thread_base_priority(', '/*\n *\tsched_set_kernel_thread_priority:'),
+        part(thread,'static inline void\ninit_thread_from_template(', '__startup_func\nthread_t\nthread_bootstrap('),
+        part(thread,'static kern_return_t\nthread_create_internal(', 'static kern_return_t\nthread_create_with_options_internal('),
+        part((kern/'thread_act.c').read_text(),'void\nthread_start(', '/*\n * Internal routine to mark a thread as waiting'),
+        part(thread,'kern_return_t\nkernel_thread_create(', '/* Separated into helper function'),
+        (EARLY/'kthread_probe.c').read_text(),
+    ])

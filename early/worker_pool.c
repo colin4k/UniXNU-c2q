@@ -1,5 +1,5 @@
 // The pool is bounded by the two non-boot slots. Only XNU's inline bitmap
-// path is used. No zone map, page wiring, task, IPC or BSD initialization.
+// path is used. Kernel-worker cases additionally create a parent task.
 vm_offset_t kernel_stack_size = sizeof(static_areas[0].stack) + sizeof(struct thread_kernel_state);
 static struct zone_page_metadata pool_meta;
 static struct zone_stats pool_stats;
@@ -32,6 +32,7 @@ static void reap_workers(void)
         thread_assert_runq_null(t);
         check(machine_stack_detach(t) == (vm_offset_t)s->area->stack);
         check(!t->kernel_stack && !t->machine.kstackptr);
+        if (kernel_workers()) kthread_call(WORKER_REAP,t,i,0);
         if (dynamic_stack()) check(probe_free(s->area));
         else __builtin_memset(s->area,0,sizeof(*s->area));
         __builtin_memset(s,0,sizeof(*s));
@@ -49,6 +50,15 @@ static thread_t pool_dispatch(thread_t old)
 {
     if (!active) {
         if (!switches) {
+            if (kernel_workers()) {
+                uint64_t evidence[4] = {DEMAND_VA};
+                worker_base = probe_alloc(8*PROBE_PAGE);
+                check(worker_base != NULL);
+                vmboot_call((uintptr_t)worker_base,evidence,VM_TASK_SETUP);
+                taskboot_call((uintptr_t)worker_base,evidence,refault_case() ? DEMAND_VA : 0,
+                              DEMAND_VA+PROBE_PAGE);
+                check(evidence[0] == 1 && evidence[1] == 2);
+            }
             pool_meta.zm_inline_bitmap = 1;
             pool_meta.zm_chunk_len = 1;
             pool_stats.zs_alloc_rr = 1;
@@ -59,6 +69,18 @@ static thread_t pool_dispatch(thread_t old)
         check(spawn_worker() && spawn_worker() && !spawn_worker());
         make_ready(old);
     } else {
+        // Leave the object resident across B -> C, with its PTE absent.
+        if (scenario == CTX_KTHREADVM && switches <= 2) {
+            check(active == switches);
+            if (active == 1) {
+                first_demand_load();
+            } else {
+                uint64_t evidence[4] = {0};
+                finish_demand_load(evidence);
+                check(evidence[0] == 2 && evidence[1] == 1);
+            }
+            identity();
+        }
         retire(old);
     }
     thread_t next = sched_traditional_choose_thread(&test_proc,NOPRI,AST_NONE);

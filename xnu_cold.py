@@ -197,7 +197,9 @@ SECTIONS {
             flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER',
                      '-DTEST_QUEUE','-DTEST_CONTEXT']
             flags.append(f'-DCTX_MODE={ctx.CASES.index(name)}')
-            if name in ('ctxktask','ctxktaskvm'):
+            if name in ctx.KWORKERS:
+                flags.append('-DTEST_KWORKER')
+            if name in ('ctxktask','ctxktaskvm',*ctx.KWORKERS):
                 flags.append('-DTEST_KTASK')
             if name in ctx.BOOT:
                 flags.append('-DTEST_VMBOOT')
@@ -235,6 +237,8 @@ SECTIONS {
             extra.append(OBJS/'pmap.elf.o')
         if '-DTEST_VMBOOT' in flags:
             extra.append(OBJS/'vmboot.elf.o')
+        if '-DTEST_KWORKER' in flags:
+            extra.append(OBJS/'kthread.elf.o')
         if '-DTEST_KTASK' in flags:
             extra.extend([OBJS/'taskboot.elf.o',OBJS/'proclayout.elf.o'])
         variant = source
