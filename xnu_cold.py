@@ -122,7 +122,8 @@ def verify(text, fault):
             raise ValueError(f'Unexpected {name} in cold boot record: {value:#x}')
 
 
-def build(platform=False,identify=False,timer=False):
+def build(platform=False,identify=False,timer=False,queue=False):
+    timer = timer or queue
     identify = identify or timer
     platform = platform or identify
     OUT.mkdir(parents=True,exist_ok=True)
@@ -176,6 +177,16 @@ SECTIONS {
             if name=='irqhold':
                 flags.append('-DTEST_HOLD')
             labels.append((name,lab.BASE,flags))
+    if queue:
+        import xnu_queue
+        source = source.replace('#include "queue.S"',(ROOT/'early/queue.S').read_text())
+        for name in xnu_queue.CASES:
+            flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER','-DTEST_QUEUE']
+            if name=='irqcancel':
+                flags.append('-DTEST_CANCEL')
+            if name=='irqrun':
+                flags.append('-DTEST_RUNNING')
+            labels.append((name,lab.BASE,flags))
     # Keep the ELF headers out of QEMU's address space and all code in virt RAM.
     (OUT/'cold.ld').write_text(f'ENTRY(_start)\nSECTIONS {{ . = {RAM:#x}; .text : {{ *(.text) }} }}\n')
     zig = [sys.executable,'-m','ziglang']
@@ -188,6 +199,8 @@ SECTIONS {
             inputs.update(tree=active,platform_args=lab.platform_args(active,identify=True))
             script = OUT/'identify.ld'
             extra = [OBJS/'dt_view.elf.o',OBJS/'id_view.elf.o']
+        if '-DTEST_QUEUE' in flags:
+            extra.extend([OBJS/'callouts.elf.o',OBJS/'heap.elf.o'])
         variant = source
         for key,data in inputs.items():
             rows = ['.byte '+','.join(map(str,data[i:i+32])) for i in range(0,len(data),32)]
@@ -210,5 +223,6 @@ if __name__=='__main__':
     parser.add_argument('--platform',action='store_true')
     parser.add_argument('--identify',action='store_true')
     parser.add_argument('--timer',action='store_true')
+    parser.add_argument('--queue',action='store_true')
     args = parser.parse_args()
-    build(args.platform,args.identify,args.timer)
+    build(args.platform,args.identify,args.timer,args.queue)

@@ -1,0 +1,71 @@
+"""Build a single-CPU timer callout experiment from pinned XNU sources."""
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+CASES = ('irqqueue','irqcancel','irqrun')
+
+
+def part(text,start,end):
+    first = text.index(start)
+    return text[first:text.index(end,first)]
+
+
+def compile_queue(src,work,compile_arm,kernel):
+    arm = (src/'osfmk/arm/arm_timer.c').read_text()
+    clock = (src/'osfmk/arm/rtclock.c').read_text()
+    calls = (src/'osfmk/kern/timer_call.c').read_text()
+    unit = [
+        arm[:arm.index('/*\n *      Event timer interrupt.')],
+        '#include <arm/rtclock.h>\n#include <arm/exception.h>',
+        (ROOT/'early/queue_env.h').read_text(),
+        part(calls,'static mpqueue_head_t*\nmpqueue_for_timer_call','static __inline__ void\ntimer_call_entry_enqueue_tail'),
+        part(calls,'static uint32_t timer_queue_expire_lock_skips;', 'extern int serverperfmode;'),
+        part(calls,'bool\nrunning_timers_expire(', 'void\nrunning_timer_cancel('),
+        part(calls,'uint64_t\nrunning_timers_deadline(', 'void\nrunning_timers_activate('),
+        part(arm,'void\ntimer_intr(', 'void\ntimer_queue_expire_local('),
+        part(clock,'void\nrtclock_intr(', 'static int\ndeadline_to_decrementer'),
+        (ROOT/'early/queue_probe.c').read_text(),
+    ]
+    (work/'callouts.c').write_text('\n'.join(unit))
+    for name,path,language in [('callouts',work/'callouts.c','c'),
+                               ('heap',src/'libkern/c++/priority_queue.cpp','c++')]:
+        flags = ['-std=c++17','-fno-rtti','-fno-exceptions'] if language=='c++' else []
+        compile_arm(*kernel,*flags,'-E','-P',path,'-o',name+'.i')
+        subprocess.run([sys.executable,'-m','ziglang','cc','-target','aarch64-freestanding-none',
+                        '-ffreestanding','-fno-builtin','-fno-stack-protector','-fblocks','-g0','-O2',
+                        '-mstrict-align','-mgeneral-regs-only','-fno-inline-functions','-ffunction-sections','-fdata-sections',
+                        '-Wno-parentheses-equality','-Wno-unused-value',*flags,'-x',language,'-c',name+'.i',
+                        '-o',name+'.elf.o'],cwd=work,check=True)
+
+
+def expected(case,hz):
+    from xnu_identify import expected as clocks
+    from xnu_timer import RATES
+    if case not in CASES or hz not in RATES:
+        raise ValueError('Unknown queue scenario')
+    fields = dict(list(clocks('missinghz').items())[:10])
+    mode,initial,order,first = {
+        'irqqueue': (0,3,312,31),
+        'irqcancel': (1,2,32,3),
+        'irqrun': (2,3,3142,31),
+    }[case]
+    next_deadline = hz//250 if mode==2 else hz//125
+    # First delivery occurs at or after 2 ms. setPop subtracts elapsed time.
+    fields.update(cntfrq=hz,mode=mode,initial=initial,remaining_first=1,remaining_last=0,
+                  deliveries=3 if mode==2 else 2,callbacks=len(str(order)),order=order,
+                  first_order=first,next_deadline=next_deadline,
+                  rearmed=range(10,next_deadline-hz//500+1),
+                  empty_deadline=(1<<64)-1,terminal_decrementer=0x7fffffff,
+                  pending_active=0,interrupts=0x1b1b1b if mode==2 else 0x1b1b)
+    return fields
+
+
+def verify(text,case,hz):
+    from xnu_cold import parse_record
+    fields = expected(case,hz)
+    for name,value in parse_record(text,fields):
+        limit = fields[name]
+        if (value not in limit if isinstance(limit,range) else value!=limit):
+            raise ValueError(f'{case} unexpected {name} {value:#x}')

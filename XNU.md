@@ -10,13 +10,13 @@
 python3 -m pip install ziglang==0.13.0 unicorn==2.1.4 pefile==2024.8.26
 python3 build_board.py
 python3 diagnostic_sources.py --entry
-python3 xnu_cold.py --platform --identify --timer
+python3 xnu_cold.py --platform --identify --timer --queue
 sh early/build.sh --xnu
 sh build.sh
-python3 qemu_check.py --xnu --cold --platform --identify --timer --bios-dir /usr/share/seabios
+python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --bios-dir /usr/share/seabios
 ~~~
 
-首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`、`--platform`、`--identify` 和 `--timer`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
+首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`、`--platform`、`--identify`、`--timer` 和 `--queue`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
 
 ## 补丁依赖
 
@@ -170,7 +170,36 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 | GICR | 0x17a60000 | 0x080a0000 |
 | 虚拟定时器中断标志 | 0xff08 | 0x04 |
 
-测试只访问 QEMU 的寄存器。尚未在手机上核实中断标志、GIC 状态、实际计数频率和电源管理。当前探针未执行第二阶段 PE_init_platform、IOKit 的 ArmCpu 驱动、rtclock_intr 或通用 timer_intr。后续需检查中断现场保存、CPU 时间状态和定时器队列之间的交接。
+测试只访问 QEMU 的寄存器。尚未在手机上核实中断标志、GIC 状态、实际计数频率和电源管理。上述四个基础场景由探针主动设置第二个截止时间。下面的队列场景由 XNU 计算并写入下一次倒计时。两组实验都没有执行第二阶段 PE_init_platform 或 IOKit 的 ArmCpu 驱动。
+
+## 定时器队列实验
+
+构建和运行时均加入 `--queue`，完整命令见本文开头。三个场景各使用 19.2 MHz 和 62.5 MHz 运行一次。QEMU 使用单核 Cortex-A72 和 `-icount shift=3,align=off,sleep=off`。按指令推进虚拟时间可避免主机暂停导致多个截止时间被一次中断合并。以下时间均相对入队前的计数器读数。
+
+| 事件 | 最早可执行时间 | 硬截止时间 | 来源 |
+| --- | ---: | ---: | --- |
+| 2 | 8 ms | 8 ms | 最先入队 |
+| 1 | 2 ms | 3 ms | 第二个入队，可与事件 3 一起处理 |
+| 3 | 2 ms | 2 ms | 最后入队，硬截止时间最早 |
+| 4 | 4 ms | 4 ms | 仅 irqrun 使用的处理器时间片定时器槽 |
+
+| 场景 | 第一次 IRQ | 第二次 IRQ | 第三次 IRQ | 验证内容 |
+| --- | --- | --- | --- | --- |
+| irqqueue | 3 → 1 | 2 | 无 | 按硬截止时间选择堆顶，并在同一次中断内处理已达到软截止时间的事件 |
+| irqcancel | 3 | 2 | 无 | 触发前通过 timer_call_entry_dequeue 移除事件 1，不执行其回调 |
+| irqrun | 3 → 1 | 4 | 2 | 即使普通队列下一项在 8 ms 到期，也先处理 4 ms 的处理器定时器 |
+
+### 执行路径
+
+[构建脚本](xnu_queue.py) 从已校验并应用补丁的源码中抽取 arm/rtclock.c、arm/arm_timer.c 和 kern/timer_call.c 的相关函数，另编译 libkern/c++/priority_queue.cpp。先用 Darwin 头文件预处理，再编译为 AArch64 裸机 ELF 目标文件。关闭自动内联便于对照执行地址。这里关闭了 MMU，必须使用严格对齐和通用寄存器选项，避免把相邻字段合并成未对齐的 128 位写入。
+
+[入口](early/queue.S) 保存轮询代码使用的寄存器，确认中断 27 并暂时关闭虚拟定时器。[观察代码](early/queue_probe.c) 调用 rtclock_intr，随后由 timer_intr 调用 timer_queue_expire 和 running_timers_expire。timer_resync_deadlines 选择两个来源中更早的截止时间，并通过 setPop 更新倒计时。入口完成中断应答，再打开定时器并返回。等待下一次中断时，测试程序不会重新写入倒计时。
+
+验证内容包括回调参数、出队后的链表状态、回调期间的锁状态、第一次中断后的队列长度与下一截止时间、最终队列和堆均为空、空队列截止时间为 UINT64_MAX，以及最终倒计时为 0x7fffffff。主机还逐项核对 25 个串口字段。日志示例为 `out/irqrun-19200000-512.log`。本地六种组合各重复十次，共 60 次启动、140 次中断、180 次回调。
+
+### 实验边界
+
+[单核测试环境](early/queue_env.h) 提供模拟的处理器对象和锁状态检查，要求 IRQ 已被屏蔽。测试关闭跟踪和调度统计，遇到未支持的重扫描、锁冲突和空闲定时器路径会停止。cpu_int_state 为空，走无保存现场的内核路径。事件 4 只使用时间片槽及测试回调，未切换线程。尚未验证公开取消接口、并发取消、跨核迁移、真实锁竞争或用户态抢占。上述数字只说明此测试环境下的执行顺序，不能用作真机延迟指标。
 
 ## 完整内核仍需的工作
 

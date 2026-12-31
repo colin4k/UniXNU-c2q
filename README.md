@@ -4,7 +4,9 @@
 
 [QEMU 冷启动实验](XNU.md#qemu-冷启动与地址切换) 已执行 XNU 的 common_start，启用 MMU 并经高位虚拟地址进入 arm_init 的函数开头。[平台初始化实验](XNU.md#平台初始化实验) 在此基础上验证了静态指针重定位、启动参数复制、cpu_data_init 和 SecureDTInit。[时钟识别实验](XNU.md#时钟识别实验) 用两组模拟频率执行 pe_identify_machine，并验证了缺值和异常输入下的停止条件。
 
-[GICv3 与虚拟定时器实验](XNU.md#gicv3-与虚拟定时器实验) 在 QEMU 以 19.2 MHz 和 62.5 MHz 两种计数频率运行 XNU 的 setPop，验证中断 27 的触发、屏蔽后恢复和再次触发。GIC 初始化及中断处理由测试程序完成。c2q 仍是实验配置，尚未链接或启动完整内核。
+[GICv3 与虚拟定时器实验](XNU.md#gicv3-与虚拟定时器实验) 在 QEMU 以 19.2 MHz 和 62.5 MHz 两种计数频率运行 XNU 的 setPop，验证中断 27 的触发、屏蔽后恢复和再次触发。GIC 初始化和中断入口由测试程序提供。
+
+[定时器队列实验](XNU.md#定时器队列实验) 将中断交给 XNU 的 rtclock_intr 和 timer_intr，验证到期回调、触发前移除事件和处理器定时器的截止时间选择。使用单核测试环境，未运行完整调度器或在手机上启动内核。
 
 [Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
 

@@ -116,6 +116,10 @@ timer_identity:
     str w26,[x25,#0x100]
 #endif
     dsb sy
+#ifdef TEST_QUEUE
+    b queue_main
+#include "queue.S"
+#else
     mov x27,#1
 arm_again:
     bl read_clock
@@ -197,6 +201,7 @@ wait_irq:
     b.eq finished_irq
     add x27,x27,#1
     b arm_again
+#endif
 finished_irq:
     ldr w0,[x25,#0x200]
     ldr w1,[x25,#0x300]
@@ -208,6 +213,9 @@ finished_irq:
 // Preserve all scratch registers touched by the handler. x19 is the stable
 // results pointer while IRQs are enabled. Record IAR, CTL and lateness twice.
 timer_irq:
+#ifdef TEST_QUEUE
+    b queue_irq
+#else
     stp x0,x1,[sp,#-64]!
     stp x2,x3,[sp,#16]
     stp x4,x5,[sp,#32]
@@ -241,6 +249,7 @@ timer_irq:
     ldp x8,x30,[sp,#48]
     ldp x0,x1,[sp],#64
     eret
+#endif
 timer_failed:
     msr daifset,#15
     mov x0,#0xbad

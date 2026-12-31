@@ -35,6 +35,9 @@ _strlcpy:
     b header+0x39800
 Assert:
 panic:
+#ifdef TEST_QUEUE
+    b timer_failed
+#endif
     // Never return to XNU after a failed assertion.
     mov x0,#0xdead
     b report

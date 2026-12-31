@@ -1,6 +1,7 @@
 """Boot freestanding and EFI probes separately on QEMU virt, without disks or network."""
 import argparse
 import xnu_timer
+import xnu_queue
 import os
 import re
 import subprocess
@@ -30,11 +31,12 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
     if sum(map(bool, (efi, trap, split, fault, badargs, upstream, xnu, cold))) > 1 or (fault and fault not in FAULTS):
         raise ValueError('Invalid QEMU scenario')
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
-    timer = cold in xnu_timer.CASES
+    queue = cold in xnu_queue.CASES
+    timer = queue or cold in xnu_timer.CASES
     if (timer and timer_hz not in xnu_timer.RATES) or (not timer and timer_hz is not None):
         raise ValueError('Invalid QEMU counter selection')
     if cold is not None:
-        if cold not in ('cold','coldfault','platform','platformempty',*SAMPLES,*xnu_timer.CASES) or mib!=512:
+        if cold not in ('cold','coldfault','platform','platformempty',*SAMPLES,*xnu_timer.CASES,*xnu_queue.CASES) or mib!=512:
             raise ValueError('Unknown XNU cold scenario')
         label = cold
     if upstream or xnu:
@@ -59,6 +61,9 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
     if timer:
         command[command.index('-machine')+1] += ',gic-version=3'
         command[command.index('-cpu')+1] += f',cntfrq={timer_hz}'
+        if queue:
+            # Host stalls must not collapse distinct guest deadlines into one IRQ.
+            command.extend(['-icount','shift=3,align=off,sleep=off'])
         xnu_timer.check_machine(command)
     if efi:
         command.extend(['-bios',efi,'-kernel','out/c2q.efi'])
@@ -105,6 +110,10 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
                     child.kill()
             Path(f'out/{label}-{mib}.log').write_bytes(log)
     text = log.decode(errors='replace').replace('\r','')
+    if queue:
+        xnu_queue.verify(text,cold,timer_hz)
+        print(label,'XNU timer interrupt, expiry order and rearm OK')
+        return
     if timer:
         xnu_timer.verify(text,cold,timer_hz)
         print(label,'XNU decrementer and two GICv3 timer IRQs OK')
@@ -172,7 +181,12 @@ if __name__ == '__main__':
     parser.add_argument('--platform',action='store_true',help='include static chain and empty table')
     parser.add_argument('--identify',action='store_true',help='include guarded XNU clock samples')
     parser.add_argument('--timer',action='store_true',help='exercise XNU native timer with GICv3')
+    parser.add_argument('--queue',action='store_true',help='exercise XNU callouts and running timers')
     args = parser.parse_args()
+    if args.queue:
+        for rate in xnu_timer.RATES:
+            for case in xnu_queue.CASES:
+                boot(512,cold=case,timer_hz=rate)
     if args.timer:
         for rate in xnu_timer.RATES:
             for case in xnu_timer.CASES:
