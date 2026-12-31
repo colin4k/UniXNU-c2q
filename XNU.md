@@ -10,13 +10,13 @@
 python3 -m pip install ziglang==0.13.0 unicorn==2.1.4 pefile==2024.8.26
 python3 build_board.py
 python3 diagnostic_sources.py --entry
-python3 xnu_cold.py --platform --identify
+python3 xnu_cold.py --platform --identify --timer
 sh early/build.sh --xnu
 sh build.sh
-python3 qemu_check.py --xnu --cold --platform --identify --bios-dir /usr/share/seabios
+python3 qemu_check.py --xnu --cold --platform --identify --timer --bios-dir /usr/share/seabios
 ~~~
 
-首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`、`--platform` 和 `--identify`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
+首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`、`--platform`、`--identify` 和 `--timer`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
 
 ## 补丁依赖
 
@@ -104,7 +104,7 @@ python3 qemu_check.py --xnu --cold --platform --identify --bios-dir /usr/share/s
 3. PE_init_platform 在 vm_initialized 为假时登记启动参数、设备树和视频字段。实验调用 XNU 的 ml_page_protection_type、strlcpy、strlen 和 memcpy，并核对 25 字节的像素格式字符串。这不验证真实显示输出。
 4. SecureDTInit 登记设备树根地址、长度 13,680 字节及结束地址 0xfffffff00800f570。随后 PE_init_platform 调用 pe_identify_machine 的位置连接至 [测试探针](early/platform.S)。这两个用例不执行该函数。登记设备树并不代表已经识别手机硬件。
 
-[platform_layout.c](early/platform_layout.c) 在编译时核对探针使用的 11 个结构偏移。主机检查每个用例的 25 个串口字段，包括返回地址 0xfffffff008039664。日志分别位于 out/platform-512.log 与 out/platformempty-512.log。自动测试另覆盖截断记录、错误字段、未对齐的重定位和错误的附加偏移。
+[platform_layout.c](early/platform_layout.c) 在编译时核对探针使用的 15 个结构偏移。主机检查每个用例的 25 个串口字段，包括返回地址 0xfffffff008039664。日志分别位于 out/platform-512.log 与 out/platformempty-512.log。自动测试另覆盖截断记录、错误字段、未对齐的重定位和错误的附加偏移。
 
 ### 再次构建时的检查
 
@@ -138,6 +138,39 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 ### 原厂固件的证据范围
 
 对 N9860ZCSDHYD1 的 kona 2.1 与 REV07C 候选设备树离线合并后，/soc/timer 的频率为 19,200,000 Hz。八个 CPU 节点的 qcom,freq-domain 指向 /soc/qcom,cpufreq-hw，按节点地址递增分为域 0 的四核、域 1 的三核和域 2 的一核。各节点均未提供 bus-frequency 或 clock-frequency。域编号不能推导出引导时的实际频率。上述检查已加入 [离线合并测试](test_rev07c.py)，仅在本地有匹配的 boot.img、dtbo.img 和 LIBFDT 时运行。
+
+## GICv3 与虚拟定时器实验
+
+在上方复测命令中，构建器的 `--timer` 会同时生成平台和时钟识别样本。运行器的 `--timer` 在常规测试之外执行下表四个场景。需要支持 `virt,gic-version=3` 和 `-cpu cortex-a72,cntfrq=...` 的 QEMU。本地使用 QEMU 10.0.13、单个虚拟 CPU 和 512 MiB RAM。
+
+| 计数器频率 | 请求的 2 ms 间隔 | irq | irqhold |
+| --- | ---: | --- | --- |
+| 19,200,000 Hz | 38,400 个周期 | 两次交付 | 首次挂起，解除屏蔽后交付，再次触发 |
+| 62,500,000 Hz | 125,000 个周期 | 两次交付 | 首次挂起，解除屏蔽后交付，再次触发 |
+
+两种频率都由 QEMU 设置。19.2 MHz 与原厂候选树的时基一致，62.5 MHz 用于检查实验是否错误地硬编码了 19.2 MHz。每次启动都从 CNTFRQ_EL0 读取频率。两种场景都使用未补频率的 mock.adt，保留八个 CPU 节点和 19.2 MHz 属性。测试探针检查到缺少总线和 CPU 频率后跳过 pe_identify_machine，直接转入定时器实验。这个跳转只存在于测试程序中。
+
+### 从截止时间到中断返回
+
+1. [构建器](xnu_timer.py) 从本地编译的 rtclock.o 和 routines.o 提取选定的 ARM64 指令，校验重定位和指令摘要。在一个页对齐的代码块内解析 setPop 与 mach_absolute_time 的调用。只执行 timebase_validation 为零的路径，未包含的调试路径用陷阱截停。
+2. [EL1 探针](early/timer.S) 从高位地址切回恒等映射，关闭地址转换和缓存，设置测试栈、向量表和 TPIDR_EL1 指向的模拟线程。线程关联先前初始化的 CPU 数据区。休眠偏移为零，读写倒计时的回调为空，选择架构定时器。
+3. 关闭定时器交付时，分别用 0 和 UINT64_MAX 调用 XNU 的 setPop，核对返回值及 cpu_decrementer 为 10 和 2,147,483,647。随后请求两次距当前时间 2 ms 的截止时间。setPop 经 current_thread、mach_absolute_time 和 ml_get_timebase 计算剩余周期，再由 ml_set_decrementer 写 CNTV_TVAL_EL0。剩余周期会扣除调用耗时。探针核对 rtcPop、CNTV_CVAL_EL0、ml_get_decrementer 的读数和先后两次 ml_get_hwclock 的时间范围。
+4. 测试程序初始化 QEMU 的 GICv3 分发器、再分发器和 Group 1 CPU 接口。irqhold 第一次仅屏蔽再分发器中的 PPI，CPU 的 IRQ 已放行。要求 GICR_ISPENDR0 第 27 位和 XNU 的 ml_get_timer_pending 同时为真，且交付次数仍为零，随后再启用该 PPI。
+5. IRQ 进入 EL1 向量表槽 5。探针检查定时器状态，读取 ICC_IAR1_EL1，停用定时器，写 ICC_EOIR1_EL1 并执行 eret。第一次返回后重新设定截止时间。第二次返回后确认中断既未挂起也未处于活动状态。
+
+主机核对 25 个串口字段，包括两次中断号 27、两次 CNTV_CTL_EL0 值 5、两次读回及交付数量。到达时间不得早于比较值，超时上限为一秒。日志文件名如 `out/irqhold-19200000-512.log`。本地四种组合各重复 10 次，共计 40 次启动、80 次交付。该结果用于验证控制流程，不可用于估算手机的中断延迟。
+
+### 与 SM-N9860 的差异
+
+[原厂候选树](rev07c-core.json) 的第三个定时器中断为 PPI 索引 11，加 16 后为 INTID 27，与 [ArmCpu 的中断处理分支](https://github.com/UniXNU/ArmCpu/blob/42c850d574d20ad2f4e0eda483b2238875b57111/ArmCpu.cpp#L1296) 一致。构建时对固定版本的源码做静态检查。每次实验启动前，主机另行导出相同 QEMU 配置的 FDT 并检查以下差异。
+
+| 项目 | 原厂 REV07C 候选树 | 本地 QEMU virt |
+| --- | --- | --- |
+| GICD | 0x17a00000 | 0x08000000 |
+| GICR | 0x17a60000 | 0x080a0000 |
+| 虚拟定时器中断标志 | 0xff08 | 0x04 |
+
+测试只访问 QEMU 的寄存器。尚未在手机上核实中断标志、GIC 状态、实际计数频率和电源管理。当前探针未执行第二阶段 PE_init_platform、IOKit 的 ArmCpu 驱动、rtclock_intr 或通用 timer_intr。后续需检查中断现场保存、CPU 时间状态和定时器队列之间的交接。
 
 ## 完整内核仍需的工作
 

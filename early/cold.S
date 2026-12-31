@@ -1,4 +1,4 @@
-// Isolated virt EL1 harness. Only the generated Mach-O fragments are XNU.
+// Isolated virt EL1 harness. The timer and identify probes include selected XNU routines.
 // The vectors and first-call probe are test code. The arm_init prefix is XNU.
 #ifndef QEMU_VIRT_ONLY
 #error "Only for QEMU virt"
@@ -133,6 +133,7 @@ identity:
     bic x25,x25,#4096
     msr sctlr_el1,x25
     isb
+serial:
     // x0 is free for UART polling after copying the first field.
     mov x20,x27
     mov x29,x28

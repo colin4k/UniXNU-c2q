@@ -51,7 +51,11 @@ def integrate(upstream, soc, xnu=False, entry=False):
         subprocess.run(['dtc','-I','dts','-O','dtb','-i',ROOT/'dts','-i',soc/'dts',
                         '-o',hybrid,mock],check=True)
         adt = dt.generate(hybrid,ctx.board)
-        count = verify_adt(adt, json.loads((ROOT/'rev07c-core.json').read_text()))
+        core = json.loads((ROOT/'rev07c-core.json').read_text())
+        count = verify_adt(adt,core)
+        if entry:
+            from xnu_timer import check_board
+            check_board(core,(upstream/'drivers/ArmCpu/ArmCpu.cpp').read_text())
         if count!=20 or not 4096 < len(adt) <= 16384:
             raise ValueError('Unexpected ADT size')
         print(f'ADT: {count} nodes, verified CPUs, PSCI, timer and GIC')

@@ -4,6 +4,10 @@
 #define AT(type, field, byte) _Static_assert(__builtin_offsetof(type, field)==byte, #field)
 AT(cpu_data_t, cpu_flags, 2);
 AT(cpu_data_t, cpu_signal, 0x40);
+AT(cpu_data_t, cpu_base_timebase, 0x50);
+AT(cpu_data_t, cpu_decrementer, 0x64);
+AT(cpu_data_t, cpu_get_decrementer_func, 0x68);
+AT(cpu_data_t, cpu_set_decrementer_func, 0x70);
 AT(cpu_data_t, rtcPop, 0x100);
 AT(cpu_data_t, rtclock_datap, 0x150);
 AT(cpu_data_t, cpu_sleep_token, 0x1cc);

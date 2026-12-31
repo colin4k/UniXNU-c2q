@@ -29,7 +29,7 @@ INDIRECT = ('__mh_execute_header','section$start$__TEXT$__thread_starts',
 
 def patch(op, kind, pc, target):
     """Resolve branch, ADRP, ADD and scaled load/store operands for this layout."""
-    if kind==0x2d and op==0x94000000:
+    if kind==0x2d and op in (0x94000000,0x14000000):
         delta = target-pc
         if delta%4==0 and -(1<<27)<=delta<(1<<27):
             return op | ((delta//4)&0x3ffffff)
@@ -48,8 +48,9 @@ def patch(op, kind, pc, target):
     raise ValueError(f'Unexpected relocation at {pc:#x}: {op:#x} {kind:#x}')
 
 
-def fragment(data,name,at,ranges,count):
+def fragment(data,name,at,ranges,count,*,addresses=None):
     """Preserve intra-function distances. Unused paths contain diagnostic traps."""
+    targets = ADDRESSES if addresses is None else addresses
     key,code,begin,_ = inspect_object(data,name,private=name=='_arm_init')
     sec,syms = metadata(data)
     table,n = sec[0][-2:]
@@ -74,10 +75,10 @@ def fragment(data,name,at,ranges,count):
         if idx>=len(syms) or offset%4 or offset in seen:
             raise ValueError('Invalid platform relocation')
         sym = syms[idx][0]
-        if kind in (0x5d,0x6c) and sym in INDIRECT:
+        if addresses is None and kind in (0x5d,0x6c) and sym in INDIRECT:
             target = GOT+8*INDIRECT.index(sym)
-        elif kind not in (0x5d,0x6c) and sym in ADDRESSES:
-            target = ADDRESSES[sym]
+        elif kind not in (0x5d,0x6c) and sym in targets:
+            target = targets[sym]
         else:
             raise ValueError('Unexpected symbol '+sym)
         if pending:

@@ -68,6 +68,7 @@ def verify_adt(blob, core):
     if devices!=[root+'/arm-io/intc']:
         raise ValueError('Unexpected enabled peripheral')
     expect('/arm-io/intc','compatible',b'arm,gic-v3\0')
+    expect('/arm-io/intc','redistributor-stride',struct.pack('<Q',0x20000))
     child,base,span = struct.unpack('<QQQ',tree[root+'/arm-io']['ranges'])
     expected = bytearray()
     for address,length in core['gic_windows']:

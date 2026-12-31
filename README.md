@@ -2,7 +2,9 @@
 
 [UniXNU 上游配置和 ADT 交接](UPSTREAM.md) 已在 QEMU 验证。[XNU 源码与 ARM64 验证](XNU.md) 覆盖补丁应用、启动参数布局、12 个汇编目标文件和 5 个函数的模拟执行。[ARM64 入口实验](XNU.md#arm64-入口与启动页表) 还在 Unicorn 中执行了 XNU 的启动汇编，验证了最大 12 GiB 测试窗口的启动页表。
 
-[QEMU 冷启动实验](XNU.md#qemu-冷启动与地址切换) 已执行 XNU 的 common_start，启用 MMU 并经高位虚拟地址进入 arm_init 的函数开头。[平台初始化实验](XNU.md#平台初始化实验) 在此基础上验证了静态指针重定位、启动参数复制、cpu_data_init 和 SecureDTInit。[时钟识别实验](XNU.md#时钟识别实验) 用两组模拟频率执行 pe_identify_machine，并验证了缺值和异常输入下的停止条件。c2q 仍是实验配置，尚未链接或启动完整内核。
+[QEMU 冷启动实验](XNU.md#qemu-冷启动与地址切换) 已执行 XNU 的 common_start，启用 MMU 并经高位虚拟地址进入 arm_init 的函数开头。[平台初始化实验](XNU.md#平台初始化实验) 在此基础上验证了静态指针重定位、启动参数复制、cpu_data_init 和 SecureDTInit。[时钟识别实验](XNU.md#时钟识别实验) 用两组模拟频率执行 pe_identify_machine，并验证了缺值和异常输入下的停止条件。
+
+[GICv3 与虚拟定时器实验](XNU.md#gicv3-与虚拟定时器实验) 在 QEMU 以 19.2 MHz 和 62.5 MHz 两种计数频率运行 XNU 的 setPop，验证中断 27 的触发、屏蔽后恢复和再次触发。GIC 初始化及中断处理由测试程序完成。c2q 仍是实验配置，尚未链接或启动完整内核。
 
 [Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
 

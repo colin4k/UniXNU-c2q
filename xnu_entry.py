@@ -96,6 +96,7 @@ def build(src, upstream, out, ctx):
         compile_arm(*kernel,'-c',Path(__file__).resolve().parent/'early/platform_layout.c',
                     '-o','platform_layout.o')
         for path,name in ((arm/'cpu.c','cpu.o'),(arm/'machine_routines.c','routines.o'),
+                          (src/'osfmk/arm/rtclock.c','rtclock.o'),
                           (src/'osfmk/device/subrs.c','strings.o')):
             compile_arm(*kernel,'-c',path,'-o',name)
         pe = ['-DPEXPERT_KERNEL_PRIVATE','-DXNU_NATIVE_PAN=0','-DXNU_BOOT_PROGRESS=0','-O2']
@@ -117,5 +118,5 @@ def build(src, upstream, out, ctx):
             print('XNU entry:',mib,'MiB',simulate(data,mib))
         print('XNU entry: 12 GiB offset bases',simulate(data,12288,base=0x180200000))
         for name in ('assym.s','start.o','machine.o','registers.o','arm_init.o','arm_vm_init.o',
-                     'cpu.o','routines.o','strings.o','pe.o','dt_init.o','dt_view.elf.o','id_view.elf.o'):
+                     'cpu.o','routines.o','rtclock.o','strings.o','pe.o','dt_init.o','dt_view.elf.o','id_view.elf.o'):
             (work/name).replace(out/name)

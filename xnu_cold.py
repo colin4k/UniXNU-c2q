@@ -122,7 +122,8 @@ def verify(text, fault):
             raise ValueError(f'Unexpected {name} in cold boot record: {value:#x}')
 
 
-def build(platform=False,identify=False):
+def build(platform=False,identify=False,timer=False):
+    identify = identify or timer
     platform = platform or identify
     OUT.mkdir(parents=True,exist_ok=True)
     text,entry,_,targets = relocate((OBJS/'start.o').read_bytes(),RAM,RAM+0x4000,
@@ -166,14 +167,24 @@ SECTIONS {
     ASSERT(. <= 0x40050000, "identify image overflow")
 }
 """)
+    if timer:
+        import xnu_timer as irq
+        source = source.replace('#include "timer.S"',(ROOT/'early/timer.S').read_text())
+        fragments.update(irq.routines(OBJS))
+        for name in irq.CASES:
+            flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER']
+            if name=='irqhold':
+                flags.append('-DTEST_HOLD')
+            labels.append((name,lab.BASE,flags))
     # Keep the ELF headers out of QEMU's address space and all code in virt RAM.
     (OUT/'cold.ld').write_text(f'ENTRY(_start)\nSECTIONS {{ . = {RAM:#x}; .text : {{ *(.text) }} }}\n')
     zig = [sys.executable,'-m','ziglang']
     for label,virt,flags in labels:
         inputs = fragments.copy()
         script,extra = OUT/'cold.ld',[]
-        if identify and label in ident.SAMPLES:
-            active = ident.clock_tree(tree,label)
+        if '-DTEST_IDENTIFY' in flags:
+            sample = 'missinghz' if '-DTEST_TIMER' in flags else label
+            active = ident.clock_tree(tree,sample)
             inputs.update(tree=active,platform_args=lab.platform_args(active,identify=True))
             script = OUT/'identify.ld'
             extra = [OBJS/'dt_view.elf.o',OBJS/'id_view.elf.o']
@@ -198,5 +209,6 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--platform',action='store_true')
     parser.add_argument('--identify',action='store_true')
+    parser.add_argument('--timer',action='store_true')
     args = parser.parse_args()
-    build(args.platform,args.identify)
+    build(args.platform,args.identify,args.timer)
