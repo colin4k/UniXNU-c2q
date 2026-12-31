@@ -77,6 +77,35 @@ def waitq_unit(wait,sched,arm,calls,timer):
     ]
 
 
+def resident_unit(src):
+    """Compile the pinned non-SPTM ARM allocator and resident bootstrap in isolation."""
+    pmap = (src/'osfmk/arm/pmap/pmap.c').read_text()
+    vm = (src/'osfmk/vm/vm_resident.c').read_text()
+    return '\n'.join([
+        '#include <kern/thread.h>\n#include <kern/task.h>\n#include <vm/pmap.h>',
+        '#include <vm/vm_map.h>\n#include <vm/vm_page.h>\n#include <vm/vm_kern.h>',
+        '#include <vm/vm_purgeable_internal.h>\n#include <vm/vm_protos.h>',
+        (ROOT/'early/resident.h').read_text(),
+        (ROOT/'early/resident_env.h').read_text(),
+        part(pmap,'static unsigned int avail_page_count = 0;', '/**\n * Checks to see if a given page'),
+        part(pmap,'static void\ninitialize_ram_ranges(', '/*\n *\tInitialize the pmap module.'),
+        part(vm,'char    vm_page_inactive_states[', '#if CONFIG_SECLUDED_MEMORY'),
+        part(vm,'vm_offset_t virtual_space_start;', '#if VM_TAG_SIZECLASSES'),
+        part(vm,'SECURITY_READ_ONLY_LATE(vm_page_t) vm_pages =', 'unsigned int    vm_page_free_wanted;'),
+        part(vm,'vm_page_queue_head_t    vm_page_queue_active ', 'unsigned int    vm_page_active_count;'),
+        part(vm,'#define COLOR_GROUPS_TO_STEAL', '/*\n * During single threaded early boot'),
+        part(vm,'static boolean_t fill = FALSE;', '/*\n * For x86 first 8 Gig'),
+        part(vm,'void\nvm_page_init(\n','/*\n *\tvm_page_grab_fictitious:'),
+        part(vm,'void\nvm_page_release_startup(\n','/*\n *\tvm_page_wait:'),
+        part(vm,'static void *\npmap_steal_memory_internal(', 'void *\npmap_steal_zone_memory('),
+        part(vm,'void vm_page_release_startup(vm_page_t mem);', '#endif  /* MACHINE_PAGES */'),
+        part(vm,'void\nvm_page_bootstrap(', '#ifndef MACHINE_PAGES'),
+        part(vm,'vm_page_t\nvm_page_grab(void)', '#if CONFIG_SECLUDED_MEMORY\nvm_page_t\nvm_page_grab_secluded(void)'),
+        part(vm,'void\nvm_page_release(\n', '/*\n * This version of vm_page_release()'),
+        (ROOT/'early/resident_probe.c').read_text(),
+    ])
+
+
 def compile_queue(src,work,compile_arm,kernel):
     arm = (src/'osfmk/arm/arm_timer.c').read_text()
     clock = (src/'osfmk/arm/rtclock.c').read_text()
@@ -127,6 +156,7 @@ def compile_queue(src,work,compile_arm,kernel):
         part(traditional,'static ast_t\nsched_traditional_processor_csw_check(', 'static boolean_t\nsched_traditional_processor_queue_has_priority('),
         *worker_unit(src,thread),
         *waitq_unit(wait,sched,arm,calls,(src/'osfmk/kern/timer.c').read_text()),
+        (ROOT/'early/resident.h').read_text(),
         (ROOT/'early/vm_probe.c').read_text(),
         (ROOT/'early/context.c').read_text(),
         (ROOT/'early/waitq_probe.c').read_text(),
@@ -134,7 +164,9 @@ def compile_queue(src,work,compile_arm,kernel):
         (ROOT/'early/worker_pool.c').read_text(),
     ]
     (work/'switchcalls.c').write_text('\n'.join(switch))
-    for name,path,language in [('callouts',work/'callouts.c','c'),
+    (work/'resident.c').write_text(resident_unit(src))
+    for name,path,language in [('resident',work/'resident.c','c'),
+                               ('callouts',work/'callouts.c','c'),
                                ('switchcalls',work/'switchcalls.c','c'),
                                ('heap',src/'libkern/c++/priority_queue.cpp','c++')]:
         flags = ['-std=c++17','-fno-rtti','-fno-exceptions'] if language=='c++' else []

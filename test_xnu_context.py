@@ -17,6 +17,12 @@ def record(case,hz):
         return header + [13,5,0,3,1,2,123131,12,1,1,0,48,0,0x1b1b]
     if case=='ctxtietimeout':
         return header + [14,5,0,3,1,2,123131,22,0,2,1,48,0,0x1b1b]
+    if case=='ctxresident':
+        return header + [19,0,0,1,0,2,64,32,32,0,32,32,1,2]
+    if case=='ctxreslow':
+        return header + [20,0,0,1,0,2,64,32,28,4,28,28,1,2]
+    if case=='ctxresstack':
+        return header + [21,24,0,9,8,32,34,16,32,32,64,0xffffffff,5,96]
     if case=='ctxpages':
         return header + [16,0,0,1,0,30,15,1,3,3,0,0xffffffff,5,4]
     if case=='ctxheap':
@@ -135,6 +141,18 @@ class ThreadContext(unittest.TestCase):
             words[index] = value
             with self.subTest(index=index),self.assertRaisesRegex(ValueError,field):
                 verify(serial(words),'ctxpool',62500000)
+
+    def test_resident_evidence(self):
+        for case,index,value,field in [
+                ('ctxresident',16,1,'stolen'),('ctxresident',17,32,'buckets'),
+                ('ctxresident',18,34,'descriptors'),('ctxreslow',19,32,'ordinary'),
+                ('ctxreslow',20,0,'low'),('ctxreslow',22,27,'releases'),
+                ('ctxreslow',23,0,'exhausted'),('ctxresstack',16,31,'available'),
+                ('ctxresstack',17,32,'grabs'),('ctxresstack',18,15,'live_stacks')]:
+            words = record(case,62500000)
+            words[index] = value
+            with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),case,62500000)
 
     def test_vm_evidence(self):
         for case,index,value,field in [

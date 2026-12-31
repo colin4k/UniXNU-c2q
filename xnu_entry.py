@@ -121,5 +121,5 @@ def build(src, upstream, out, ctx):
             print('XNU entry:',mib,'MiB',simulate(data,mib))
         print('XNU entry: 12 GiB offset bases',simulate(data,12288,base=0x180200000))
         for name in ('assym.s','start.o','machine.o','cswitch.o','registers.o','arm_init.o','arm_vm_init.o',
-                     'cpu.o','routines.o','rtclock.o','switchcalls.elf.o','callouts.elf.o','heap.elf.o','strings.o','pe.o','dt_init.o','dt_view.elf.o','id_view.elf.o'):
+                     'cpu.o','routines.o','rtclock.o','resident.elf.o','switchcalls.elf.o','callouts.elf.o','heap.elf.o','strings.o','pe.o','dt_init.o','dt_view.elf.o','id_view.elf.o'):
             (work/name).replace(out/name)

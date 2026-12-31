@@ -37,6 +37,10 @@ _strlcpy:
     b header+0x39800
 Assert:
 panic:
+#ifdef TEST_RESIDENT
+    adr x9,panic
+    tbnz x9,#63,resident_failed
+#endif
 #ifdef TEST_QUEUE
     b timer_failed
 #endif

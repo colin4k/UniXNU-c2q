@@ -197,6 +197,8 @@ SECTIONS {
             flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER',
                      '-DTEST_QUEUE','-DTEST_CONTEXT']
             flags.append(f'-DCTX_MODE={ctx.CASES.index(name)}')
+            if name in ctx.RESIDENT:
+                flags.append('-DTEST_RESIDENT')
             if name in ctx.VM_CASES:
                 flags.append('-DTEST_VM')
             if name in ctx.DEADLINES:
@@ -221,6 +223,8 @@ SECTIONS {
         if '-DTEST_QUEUE' in flags:
             unit = 'switchcalls.elf.o' if '-DTEST_CONTEXT' in flags else 'callouts.elf.o'
             extra.extend([OBJS/unit,OBJS/'heap.elf.o'])
+        if '-DTEST_RESIDENT' in flags:
+            extra.append(OBJS/'resident.elf.o')
         variant = source
         for key,data in inputs.items():
             rows = ['.byte '+','.join(map(str,data[i:i+32])) for i in range(0,len(data),32)]

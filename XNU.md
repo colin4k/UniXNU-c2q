@@ -203,7 +203,7 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 
 ## ARM64 线程切换实验
 
-构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。19 个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
+构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。22 个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
 
 | 用例 | 运行过程 | 每次启动的判据 |
 | --- | --- | --- |
@@ -226,6 +226,9 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 | ctxpages | 用同一虚拟地址依次映射可写页、另一只读页和清零后的原页 | 30 个数据页耗尽，3 次映射和解除，4 次预期异常 |
 | ctxheap | 申请两页时耗尽页框，回滚后再分配非连续页框 | 回滚 1 页，复用空洞，9 次映射和解除，25 次预期异常 |
 | ctxvmstack | A 使用静态栈，B 和 C 每轮使用动态栈 | 24 次切换，16 次动态栈现场检查，32 次映射和解除，96 次预期异常 |
+| ctxresident | 在 34 页内存中执行 XNU 常驻页初始化，取尽普通页再逆序归还 | 启动占用 2 页，32 页进入普通空闲队列，额外请求返回空 |
+| ctxreslow | 按物理页号升序初始化，单独保留低地址的 4 页 | 取出并归还 28 页，低地址队列保留 4 页 |
+| ctxresstack | 由 XNU 分配页表页和工作线程栈页 | 34 次取页与归还，16 次动态栈现场检查，结束时 32 页可用 |
 
 ### 执行了哪些 XNU 代码
 
@@ -235,7 +238,7 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 
 ### 运行队列如何选择线程
 
-[构建脚本](xnu_queue.py) 从固定版本的 kern/sched_prim.c 提取 run_queue_init、run_queue_enqueue、run_queue_peek、run_queue_dequeue、run_queue_remove 和紧急优先级位图逻辑。队列归属的设置、清理和断言来自 kern/thread.c。其中 17 个场景执行线程切换，使用处理器私有运行队列，通过 kern/sched_traditional.c 的 sched_traditional_processor_enqueue 入队。前六个场景中，当前线程仍可运行时，把它放入对应优先级的队尾，再从最高非空优先级的队首取出线程。每次选择前后，探针按线程状态核对队列归属、计数、最高优先级、紧急线程数和优先级位图，并验证取出的线程与预读的队首相符。
+[构建脚本](xnu_queue.py) 从固定版本的 kern/sched_prim.c 提取 run_queue_init、run_queue_enqueue、run_queue_peek、run_queue_dequeue、run_queue_remove 和紧急优先级位图逻辑。队列归属的设置、清理和断言来自 kern/thread.c。其中 18 个场景执行线程切换，使用处理器私有运行队列，通过 kern/sched_traditional.c 的 sched_traditional_processor_enqueue 入队。前六个场景中，当前线程仍可运行时，把它放入对应优先级的队尾，再从最高非空优先级的队首取出线程。每次选择前后，探针按线程状态核对队列归属、计数、最高优先级、紧急线程数和优先级位图，并验证取出的线程与预读的队首相符。
 
 在 ctxprio 中，A、B、C 初始优先级分别为 31、20、70，覆盖位图的两个 64 位字。数值越大越优先。
 
@@ -296,7 +299,7 @@ ctxwake 和 ctxequal 使用 XNU 的 sched_traditional_processor_csw_check 判断
 
 ### 工作线程的创建与回收
 
-[工作线程池](early/worker_pool.c) 在 A 运行后按需分配两个槽位。每个槽位保存一个线程对象和指向栈区的指针。ctxpool 使用静态栈区，ctxvmstack 按需分配栈区。以下函数从固定版本源码提取。
+[工作线程池](early/worker_pool.c) 在 A 运行后按需分配两个槽位。每个槽位保存一个线程对象和指向栈区的指针。ctxpool 使用静态栈区，ctxvmstack 和 ctxresstack 按需分配栈区。以下函数从固定版本源码提取。
 
 | 阶段 | 执行的 XNU 路径 | 核对内容 |
 | --- | --- | --- |
@@ -320,7 +323,28 @@ ctxwake 和 ctxequal 使用 XNU 的 sched_traditional_processor_csw_check 判断
 
 [异常入口](early/context.S) 只允许两个指定访存指令触发的同级数据异常返回。核对 ELR、FAR、读写方向和故障码，其他情况进入失败路径。每次解除映射后读取原地址，每次分配和回收时访问上下保护页。ctxvmstack 共捕获 32 次撤销后访问和 64 次保护页访问。主机逐字段核对串口记录。另在四个临时镜像中分别跳过页清零、跳过 TLB 失效、偏移保护页读取地址、取消保护页写入，均得到 `0xbad`。
 
-页表操作、按页分配和异常恢复由测试程序提供。尚未执行 XNU 的 pmap、vm_page_bootstrap、内核堆或缺页调入，也未验证多核 TLB 同步、完整中断环境或 SM-N9860 的物理内存布局。
+以上三个场景的页表操作、按页分配和异常恢复由测试程序提供。以下三个场景单独链接 XNU 的物理页管理代码，保留原场景作为对照。
+
+### XNU 物理页初始化与线程栈分配
+
+[构建脚本](xnu_queue.py) 从固定版本的 osfmk/arm/pmap/pmap.c 和 osfmk/vm/vm_resident.c 提取函数，使用 XNU 头文件独立编译为 resident.elf.o。仅三个新增镜像链接该对象。[汇编入口](early/context.S) 将调用切换到启动页表的内核高地址别名，使空闲队列头能由 XNU 的 vm_page_pack_ptr 表示。返回调度器时仍使用原来的恒等映射。整个过程保留 MMU，屏蔽 IRQ。
+
+**启动内存布局**。测试范围为 QEMU 物理地址 `[0x401fe000, 0x40220000)`，共 34 个 4 KiB 页。上限只用于约束此实验。初始化前先向前两页写入 0xa5，检查 XNU 能否重新初始化元数据。
+
+| 阶段 | 运行的 XNU 路径 | 检查内容 |
+| --- | --- | --- |
+| 启动分配 | initialize_ram_ranges、pmap_free_pages、pmap_next_page、pmap_steal_memory_internal | 起始 34 页，哈希桶及锁存储占 1 页，页描述符占 1 页，初始 wired 计数为 2 |
+| 常驻页初始化 | vm_page_bootstrap、vm_page_set_colors、pmap_startup、vm_page_init | 64 个哈希桶，4 组桶锁存储，32 个页描述符，物理页号从 `0x40200` 开始 |
+| 加入空闲队列 | vm_page_release_startup | 检查普通页的颜色、低地址页归属、队列正反向链接和压缩指针往返 |
+| 运行时分配 | vm_page_grab、vm_page_grab_options、vm_page_release | 在全局队列、CPU 本地缓存和已取出页之间逐页核对归属，捕获重复分配和漏归还 |
+
+[检查代码](early/resident_probe.c) 为普通分配设置 1 页保留阈值。首次取页会批量补充本地缓存，全局普通队列留下 1 页。缓存用尽后可取出这最后一页，再次调用返回空。ctxreslow 将低地址队列上限设为 4，普通申请不能拿走这 4 页。两种场景都逐次检查取页与归还后的全部队列。
+
+**线程联调**。ctxresstack 使用 vm_page_grab 选取页框。原位图仅用于交叉检查归属。两页用于 L2 和 L3 页表，另有 8 轮、每轮 2 个工作线程、每线程 2 个栈页，共 34 次申请。返回 A 后才分离工作线程栈、撤销映射并调用 vm_page_release。最后一次检查时全局队列有 7 页，本地缓存有 25 页，合计 32 页。串口记录在 `out/ctxresstack-19200000-512.log`，主机同时核对 24 次切换、32 次撤销映射、64 次保护页访问和 96 次预期数据异常。
+
+**实验边界**。[单核适配代码](early/resident_env.h) 用已有的启动映射承载两页元数据，逐页用 AT S1E1W 检查地址和写权限。完整 pmap_enter、启动子系统注册、真实锁竞争、任务和内存压力服务未接入。动态页表仍由测试代码维护。这里未运行完整 XNU、内核堆、缺页调入或多核 TLB 同步，也未验证 SM-N9860 的物理内存布局。
+
+额外测试在五份临时镜像中分别让物理页号跳步、清除 busy 位、破坏低地址标志、算错批量取页后的空闲数和跳过释放。五份镜像均返回 `0xbad`，同样构建的未修改镜像通过校验。
 
 ### 双线程定时器如何触发切换
 
@@ -334,7 +358,7 @@ IRQ 入口额外保存 x0 至 x18、x30、ELR_EL1 和 SPSR_EL1。在两个不同
 
 ctxslice 单独使用处理器的 RUNNING_TIMER_QUANTUM 槽。测试回调每次将绝对截止时间推进 2 ms，第六次到期后清空时间片槽。XNU 的 running_timers_expire 和 timer_resync_deadlines 负责检查到期和重新设置定时器。每次回调都请求 AST_PREEMPT、AST_QUANTUM 和 AST_URGENT，累计原因应为 0x777777。前三次中断完成一轮抢占后，A 恢复之前暂停的调用栈，重新启用定时器并经 eret 继续循环。第二轮结束后，三个线程各完成一次主动交接，让所有暂停的中断处理路径返回。
 
-本地在两种频率下将 19 个场景各重复十次，共启动 380 次，完成 4,680 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
+本地在两种频率下将 22 个场景各重复十次，共启动 440 次，完成 5,160 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
 
 ### 实验边界
 

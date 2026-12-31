@@ -12,6 +12,7 @@ static struct zone_stats frame_stats;
 static volatile uint64_t *root_slot, *leaves;
 static uintptr_t table_pa, leaf_pa;
 static uint32_t mapped;
+static bool resident_frames;
 static unsigned installs, removals, guard_checks, probe_samples;
 static unsigned char extent[PROBE_WINDOW];
 static unsigned abort_count;
@@ -50,7 +51,18 @@ static void probe_sync(void)
 static uintptr_t take_frame(void)
 {
     if (!frames.zm_bitmap) return 0;
-    unsigned i = zone_meta_find_and_clear_bit(NULL,&frame_stats,&frames,Z_NOWAIT);
+    unsigned i;
+    if (resident_frames) {
+        // In this mode only XNU selects frames. The bitmap audits ownership.
+        uintptr_t frame = resident_call(RES_TAKE,0);
+        check(frame-PROBE_PA < PROBE_COUNT*PROBE_PAGE && !(frame % PROBE_PAGE));
+        i = (frame-PROBE_PA)/PROBE_PAGE;
+        check(zone_meta_is_free(&frames,i));
+        frames.zm_bitmap &= ~(1u << i);
+        resident_call(RES_AUDIT,frames.zm_bitmap);
+    } else {
+        i = zone_meta_find_and_clear_bit(NULL,&frame_stats,&frames,Z_NOWAIT);
+    }
     check(i < PROBE_COUNT && !zone_meta_is_free(&frames,i));
     uintptr_t pa = PROBE_PA + i*PROBE_PAGE;
     __builtin_memset((void *)pa,0,PROBE_PAGE);
@@ -67,8 +79,13 @@ static bool frame_available_for_use(uintptr_t pa)
 
 static bool put_frame(uintptr_t pa)
 {
-    return frame_available_for_use(pa) &&
-           zone_meta_mark_free(&frames,(pa-PROBE_PA)/PROBE_PAGE);
+    if (!frame_available_for_use(pa)) return false;
+    if (!zone_meta_mark_free(&frames,(pa-PROBE_PA)/PROBE_PAGE)) return false;
+    if (resident_frames) {
+        resident_call(RES_PUT,pa);
+        resident_call(RES_AUDIT,frames.zm_bitmap);
+    }
+    return true;
 }
 
 static void probe_init(void)
@@ -266,6 +283,10 @@ static void probe_finish(void)
     uintptr_t l2 = table_pa, l3 = leaf_pa;
     table_pa = leaf_pa = 0;
     check(put_frame(l3) && put_frame(l2) && frames.zm_bitmap == 0xffffffffu);
+    if (resident_frames) {
+        results[16] = resident_call(RES_AUDIT,frames.zm_bitmap);
+        results[17] = resident_call(RES_FINISH,0);
+    }
     results[19] = installs;
     results[20] = removals;
     results[21] = guard_checks;

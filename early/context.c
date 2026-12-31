@@ -17,14 +17,17 @@ _Static_assert(sizeof(struct stack_area) > PROBE_PAGE &&
                sizeof(struct stack_area) <= 2*PROBE_PAGE, "two-page stack allocation");
 enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_SLICE, CTX_WAKE, CTX_EQUAL,
                 CTX_EVENT, CTX_ONE, CTX_IDLE, CTX_CANCEL, CTX_LATE,
-                CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK };
+                CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK,
+                CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK };
 static enum scenario scenario;
 static struct slot slots[3];
 static unsigned nthreads;
 static thread_t previous;
 #define READY_QUEUE (test_proc.runq)
 static unsigned queue_levels;
-static int pool_case(void) { return scenario == CTX_POOL || scenario == CTX_VMSTACK; }
+static int dynamic_stack(void) { return scenario == CTX_VMSTACK || scenario == CTX_RESSTACK; }
+static int pool_case(void) { return scenario == CTX_POOL || dynamic_stack(); }
+static int resident_only(void) { return scenario == CTX_RESIDENT || scenario == CTX_RESLOW; }
 static int traditional_check(void) { return scenario == CTX_WAKE || scenario == CTX_EQUAL; }
 static int wait_case(void) { return scenario >= CTX_EVENT && scenario <= CTX_TIE_TIMEOUT; }
 static int deadline_case(void) { return scenario >= CTX_CANCEL && scenario <= CTX_TIE_TIMEOUT; }
@@ -107,7 +110,7 @@ static void make_ready(thread_t t)
 static void initialize_slot(unsigned i, unsigned generation)
 {
     struct slot *s = &slots[i];
-    if (scenario == CTX_VMSTACK && i) {
+    if (dynamic_stack() && i) {
         check(!s->area);
         s->area = probe_alloc(sizeof(*s->area));
         check(s->area != NULL);
@@ -168,9 +171,13 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_VMSTACK);
+    check(which <= CTX_RESSTACK);
     scenario = which;
-    if (scenario >= CTX_PAGES) probe_init();
+    if (scenario == CTX_RESSTACK) {
+        resident_frames = true;
+        resident_call(RES_BOOT,0);
+    }
+    if (scenario >= CTX_PAGES && !resident_only()) probe_init();
     nthreads = scenario >= CTX_POOL ? 1 : scenario >= CTX_FIFO ? 3 : 2;
     if (wait_case()) waitq_init(&channel,WQT_QUEUE,SYNC_POLICY_FIFO);
     preempt_pri_init();
@@ -196,7 +203,7 @@ void ctx_sample(thread_t last, uint64_t *regs, unsigned depth)
     identity();
     struct slot *s = &slots[active];
     check(last == previous);
-    if (scenario == CTX_VMSTACK && active) probe_stack(s->area,(uintptr_t)regs);
+    if (dynamic_stack() && active) probe_stack(s->area,(uintptr_t)regs);
     check((uintptr_t)regs+160+depth == (uintptr_t)&s->area->context);
     if (depth) {
         // An AST can suspend this thread inside the C call chain.
@@ -249,7 +256,7 @@ static void priority_event(thread_t old)
 
 unsigned ctx_complete(void)
 {
-    if (scenario == CTX_PAGES || scenario == CTX_HEAP) return true;
+    if (resident_only() || scenario == CTX_PAGES || scenario == CTX_HEAP) return true;
     if (pool_case()) return switches == 24;
     if (wait_case()) return switches == (scenario == CTX_EVENT ? 4 : 5);
     return switches == (scenario == CTX_PRIORITY ? 7 : scenario == CTX_FIFO ? 60 : 64);
@@ -524,10 +531,15 @@ void ctx_report(void)
     results[13] = preemptions;
     results[14] = visits[0];
     results[15] = visits[1];
+    if (resident_only()) {
+        resident_call(RES_BOOT,scenario == CTX_RESLOW ? 4 : 0);
+        resident_call(RES_EXHAUST,(uintptr_t)results);
+        return;
+    }
     if (scenario >= CTX_PAGES) {
         if (scenario == CTX_PAGES) probe_pages();
         if (scenario == CTX_HEAP) probe_heap();
-        if (scenario == CTX_VMSTACK) {
+        if (dynamic_stack()) {
             pool_report();
             results[18] = probe_samples;
         }

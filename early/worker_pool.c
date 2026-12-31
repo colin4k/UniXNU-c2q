@@ -32,7 +32,7 @@ static void reap_workers(void)
         thread_assert_runq_null(t);
         check(machine_stack_detach(t) == (vm_offset_t)s->area->stack);
         check(!t->kernel_stack && !t->machine.kstackptr);
-        if (scenario == CTX_VMSTACK) check(probe_free(s->area));
+        if (dynamic_stack()) check(probe_free(s->area));
         else __builtin_memset(s->area,0,sizeof(*s->area));
         __builtin_memset(s,0,sizeof(*s));
         check(zone_meta_mark_free(&pool_meta,i-1));

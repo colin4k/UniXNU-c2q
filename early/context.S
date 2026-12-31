@@ -36,6 +36,29 @@ Switch_context:
 swap_threads:
 #include "Switch_context.inc"
 
+// XNU packs queue heads relative to the minimum kernel address. Run the
+// resident unit via the high alias and keep the saved LR on the caller alias.
+.global resident_call
+resident_call:
+#ifdef TEST_RESIDENT
+    ldr x2,=KVA
+    mov x4,#RAM
+    sub x2,x2,x4
+    adr x3,resident_dispatch
+    add x3,x3,x2
+    br x3
+.global resident_failed
+resident_failed:
+    adr x9,timer_failed
+    ldr x10,=KVA
+    sub x9,x9,x10
+    mov x10,#RAM
+    add x9,x9,x10
+    br x9
+#else
+    b timer_failed
+#endif
+
 // Recover only from the two deliberate data accesses below. No exception
 // frame or stack writes are needed. The leaf call owns x0-x4 and LR.
 .global probe_read_fault, probe_write_fault

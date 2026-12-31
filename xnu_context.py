@@ -2,7 +2,8 @@
 import hashlib
 
 DEADLINES = ('ctxcancel','ctxlate','ctxtieevent','ctxtietimeout')
-VM_CASES = ('ctxpages','ctxheap','ctxvmstack')
+RESIDENT = ('ctxresident','ctxreslow','ctxresstack')
+VM_CASES = ('ctxpages','ctxheap','ctxvmstack',*RESIDENT)
 CASES = ('ctxpair','ctxirq','ctxwaking','ctxfifo','ctxprio','ctxslice','ctxwake','ctxequal',
          'ctxevent','ctxone','ctxidle',*DEADLINES,'ctxpool',*VM_CASES)
 # No external relocations are expected before the first return.
@@ -31,13 +32,20 @@ def expected(case,hz):
     fields = dict(list(clocks('missinghz').items())[:10])
     mode = CASES.index(case)
     if case in VM_CASES:
-        workers = case == 'ctxvmstack'
+        workers = case in ('ctxvmstack','ctxresstack')
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
+        if case in ('ctxresident','ctxreslow'):
+            low = 4 if case == 'ctxreslow' else 0
+            fields.update(stolen=2,buckets=64,descriptors=32,ordinary=32-low,low=low,
+                          grabs=32-low,releases=32-low,exhausted=1,wired=2)
+            return fields
         if case == 'ctxpages':
             fields.update(data_frames=30,write_fault=15,zero_reuse=1,maps=3,unmaps=3,guards=0)
         elif case == 'ctxheap':
             fields.update(rolled_back=1,scattered_pages=3,reused_pages=2,maps=9,unmaps=9,guards=16)
+        elif case == 'ctxresstack':
+            fields.update(available=32,grabs=34,live_stacks=16,maps=32,unmaps=32,guards=64)
         else:
             fields.update(checks_c=8,created=16,live_stacks=16,maps=32,unmaps=32,guards=64)
         # Every unmap and guard is accessed. One extra store targets an RO leaf.
