@@ -23,6 +23,7 @@ static unsigned submap_inputs;
 #define zalloc_random_uniform32(min,max) (submap_inputs++ % (max))
 
 static struct { struct vm_object obj; } VM_PAGE_PACKED_ALIGNED special[4];
+const vm_object_t kernel_object_default = &special[0].obj;
 #define kernel_object_default (&special[0].obj)
 #define compressor_object (&special[1].obj)
 #define retired_pages_object (&special[2].obj)
@@ -44,7 +45,7 @@ static vm_size_t map_data_size, kentry_data_size, map_holes_data_size;
 // the resident VM experiment, with one page per supported element type.
 enum { OBJECTS, MAPS, ENTRIES, HOLES, COPIES, GROUPS };
 static struct zone registrations[GROUPS];
-static unsigned created, crammed, allocated;
+static unsigned created, crammed, allocated, released;
 static uintptr_t backing[GROUPS];
 #undef vm_map_zone
 #undef vm_map_entry_zone
@@ -81,14 +82,3 @@ static void bind_zone(zone_t z, uintptr_t address, vm_size_t length)
     z->z_elems_free = length / z->z_elem_size;
 }
 #define zone_cram_early bind_zone
-
-static void *early_element(zone_t z)
-{
-    unsigned kind = z-registrations;
-    boot_check(kind < GROUPS && backing[kind] && z->z_elems_free);
-    unsigned offset = 4096/z->z_elem_size - z->z_elems_free--;
-    ++allocated;
-    return (void *)(backing[kind] + offset*z->z_elem_size);
-}
-#undef zalloc_flags
-#define zalloc_flags(zone,flags) early_element(zone)

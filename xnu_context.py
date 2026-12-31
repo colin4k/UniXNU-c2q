@@ -2,7 +2,8 @@
 import hashlib
 
 DEADLINES = ('ctxcancel','ctxlate','ctxtieevent','ctxtietimeout')
-PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack','ctxvmboot')
+BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault')
+PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack',*BOOT)
 RESIDENT = ('ctxresident','ctxreslow','ctxresstack',*PMAP)
 VM_CASES = ('ctxpages','ctxheap','ctxvmstack',*RESIDENT)
 CASES = ('ctxpair','ctxirq','ctxwaking','ctxfifo','ctxprio','ctxslice','ctxwake','ctxequal',
@@ -36,9 +37,17 @@ def expected(case,hz):
         workers = case in ('ctxvmstack','ctxresstack','ctxpmapstack')
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
-        if case == 'ctxvmboot':
-            fields.update(available=32,grabs=6,zones=5,entries=2,early_regions=3,
-                          object_bytes=8192,free_bitmap=0xffffffff,root_fault=5,data_aborts=8)
+        if case in BOOT:
+            fields.update(available=32,grabs=7 if case=='ctxfault' else 6)
+            if case == 'ctxvmboot':
+                fields.update(zones=5,entries=2,early_regions=3,object_bytes=8192)
+            elif case == 'ctxzone':
+                fields.update(capacity=220,exhaustions=4,reuses=4,inline_zones=2)
+            elif case == 'ctxmap':
+                fields.update(links=12,unlinks=12,boundary_lookups=416,peak_holes=4)
+            elif case == 'ctxfault':
+                fields.update(serviced=1,zero_fills=1,write_syndrome=0x4f,installs=5)
+            fields.update(free_bitmap=0xffffffff,root_fault=5,data_aborts=11 if case=='ctxfault' else 8)
             return fields
         if case in ('ctxpmap','ctxpvalias'):
             alias = case == 'ctxpvalias'

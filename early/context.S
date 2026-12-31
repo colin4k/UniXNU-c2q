@@ -75,11 +75,11 @@ pm_call:
 .global vmboot_call
 vmboot_call:
 #ifdef TEST_VMBOOT
-    ldr x2,=KVA
+    ldr x5,=KVA
     mov x4,#RAM
-    sub x2,x2,x4
+    sub x5,x5,x4
     adr x3,vmboot_dispatch
-    add x3,x3,x2
+    add x3,x3,x5
     br x3
 .global memcpy
 .set memcpy,memmove
@@ -87,8 +87,16 @@ vmboot_call:
     b timer_failed
 #endif
 
-// Recover only from the two deliberate data accesses below. No exception
-// frame or stack writes are needed. The leaf call owns x0-x4 and LR.
+// Only three named probe instructions can recover. The demand-load
+// function uses the C calling convention and retries its own LDR once.
+.global probe_demand_load
+probe_demand_load:
+#ifdef TEST_VMBOOT
+    ldr x0,[x0]
+    ret
+#else
+    b timer_failed
+#endif
 .global probe_read_fault, probe_write_fault
 probe_read_fault:
 #ifdef TEST_VM
@@ -108,6 +116,24 @@ probe_abort:
     cmp x2,x0
     b.ne timer_failed
     mrs x2,elr_el1
+#ifdef TEST_VMBOOT
+    adr x3,probe_demand_load
+    cmp x2,x3
+    b.ne 9f
+    and w3,w1,#127
+    cmp w3,#7                    // EL1 read, L3 translation fault only
+    b.ne timer_failed
+    mrs x3,spsr_el1
+    stp x0,x30,[sp,#-32]!
+    stp x2,x3,[sp,#16]
+    bl resolve_probe_load
+    ldp x2,x3,[sp,#16]
+    ldp x0,x30,[sp],#32
+    msr spsr_el1,x3
+    msr elr_el1,x2
+    eret
+9:
+#endif
     adr x3,probe_read_fault
     adr x4,probe_write_fault
     tst x1,#64

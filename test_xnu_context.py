@@ -17,6 +17,12 @@ def record(case,hz):
         return header + [13,5,0,3,1,2,123131,12,1,1,0,48,0,0x1b1b]
     if case=='ctxtietimeout':
         return header + [14,5,0,3,1,2,123131,22,0,2,1,48,0,0x1b1b]
+    if case=='ctxzone':
+        return header + [26,0,0,1,0,32,6,220,4,4,2,0xffffffff,5,8]
+    if case=='ctxmap':
+        return header + [27,0,0,1,0,32,6,12,12,416,4,0xffffffff,5,8]
+    if case=='ctxfault':
+        return header + [28,0,0,1,0,32,7,1,1,79,5,0xffffffff,5,11]
     if case=='ctxvmboot':
         return header + [25,0,0,1,0,32,6,5,2,3,8192,0xffffffff,5,8]
     if case=='ctxpmap':
@@ -149,6 +155,26 @@ class ThreadContext(unittest.TestCase):
             words[index] = value
             with self.subTest(index=index),self.assertRaisesRegex(ValueError,field):
                 verify(serial(words),'ctxpool',62500000)
+
+    def test_zone_and_map_evidence(self):
+        for case,index,value,field in [
+                ('ctxzone',18,219,'capacity'),('ctxzone',19,0,'exhaustions'),
+                ('ctxzone',20,0,'reuses'),('ctxzone',21,4,'inline_zones'),
+                ('ctxmap',18,6,'links'),('ctxmap',19,6,'unlinks'),
+                ('ctxmap',20,208,'boundary_lookups'),('ctxmap',21,1,'peak_holes')]:
+            words = record(case,19200000)
+            words[index] = value
+            with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),case,19200000)
+
+    def test_demand_fault_evidence(self):
+        for index,value,field in [(17,6,'grabs'),(18,2,'serviced'),(19,0,'zero_fills'),
+                                  (20,7,'write_syndrome'),(21,4,'installs'),
+                                  (22,0xfffffffe,'free_bitmap'),(24,8,'data_aborts')]:
+            words = record('ctxfault',62500000)
+            words[index] = value
+            with self.subTest(index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),'ctxfault',62500000)
 
     def test_bootstrap_evidence(self):
         for index,value,field in [(18,4,'zones'),(19,0,'entries'),(20,2,'early_regions'),

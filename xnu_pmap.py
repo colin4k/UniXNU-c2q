@@ -35,25 +35,68 @@ def unit(src):
     ])
 
 
+def zone_unit(zone):
+    """Extract the uncached allocator, packed page queues and both bitmap paths."""
+    from xnu_queue import part
+    return [
+        part(zone,'__enum_closed_decl(zm_len_t,', '/*!\n * @typedef zone_magazine_t'),
+        (EARLY/'zone_env.h').read_text(),
+        part(zone,'#define zone_counter_sub(', '__abortlike\nstatic void\nzone_nofail_panic'),
+        part(zone,'__header_always_inline bool\nzone_pva_is_null(', '__header_always_inline zone_pva_t *\nzone_pageq_base'),
+        part(zone,'__header_always_inline void\nzone_queue_set_head(', '/* prevents a given metadata'),
+        part(zone,'static struct zone_page_metadata *\nzone_element_resolve(', '#if ZSECURITY_CONFIG(PGZ_OOB_ADJUST)'),
+        part(zone,'#define ZBA_PTR_MASK', 'static_assert(2ul * ZBA_GRANULE'),
+        part(zone,'#define zba_map_index(', '#if !ZALLOC_TEST'),
+        part(zone,'static uint32_t\nzba_bits_ref_order(', '/*!\n * @function zone_meta_bits_alloc_init'),
+        part(zone,'static void\nzone_meta_bits_merge(', '/*!\n * @function zone_bits_free'),
+        part(zone,'static bool\nzone_meta_is_free(', '#if VM_TAG_SIZECLASSES'),
+        part(zone,'__header_always_inline void\nzfree_drop(', 'static void\nzfree_cached_depot_recirculate'),
+        part(zone,'__header_always_inline vm_size_t\nzalloc_import(', 'static void\nzalloc_cached_import'),
+        (EARLY/'zone_probe.c').read_text(),
+    ]
+
+
 def boot_unit(src):
     """Boot VM zone clients with fixed early storage and no background workers."""
     from xnu_queue import part
     vm = src/'osfmk/vm'
     zalloc = (src/'osfmk/kern/zalloc.c').read_text()
+    fault = (vm/'vm_fault.c').read_text()
     obj = (vm/'vm_object.c').read_text()
     maps = (vm/'vm_map.c').read_text()
+    ll = (vm/'vm_map_store_ll.c').read_text()
+    rb = (vm/'vm_map_store_rb.c').read_text()
     return '\n'.join([
         '#include <kern/thread.h>\n#include <kern/task.h>\n#include <kern/zalloc_internal.h>',
         '#include <vm/vm_map.h>\n#include <vm/vm_page.h>\n#include <vm/vm_kern.h>',
         '#include <vm/vm_purgeable_internal.h>\n#include <vm/vm_object.h>\n#include <vm/vm_protos.h>',
+        '#include <sys/resource.h>',
+        (EARLY/'pmap_probe.h').read_text(),
         (EARLY/'vmboot_env.h').read_text(),
+        *zone_unit(zalloc),
         part(zalloc,'void\nzone_bootstrap(void)', '#define ZONE_GUARD_SIZE'),
         part(obj,'static const struct vm_object vm_object_template =', 'LCK_GRP_DECLARE(vm_object_lck_grp'),
         part(obj,'void\nvm_object_set_size(\n', 'TUNABLE(bool, workaround_41447923'),
         part(obj,'void\nvm_object_bootstrap(void)', '#if CONFIG_IOSCHED'),
         part(maps,'#define VM_MAP_ZONE_NAME', '/*\n * Asserts that a vm_map_copy'),
         part(maps,'void\nvm_map_init(void)', '__startup_func\nstatic void\nvm_map_steal_memory'),
-        part((vm/'vm_map_store_ll.c').read_text(), 'void\nvm_map_store_init_ll(',
-             'void\nvm_map_store_copy_reset_ll('),
+        (EARLY/'map_env.h').read_text(),
+        ll[ll.index('bool\nfirst_free_is_valid_ll('):],
+        rb[rb.index('RB_GENERATE('):],
+        part((vm/'vm_map_store.c').read_text(),'bool\nvm_map_store_has_RB_support(',
+             'void\nvm_map_store_copy_reset('),
+        part(maps,'kern_return_t\nvm_map_set_page_shift(', 'kern_return_t\nvm_map_query_volatile('),
+        part(maps,'vm_map_t\nvm_map_create_options(', '/*\n * Adjusts a submap'),
+        part(maps,'vm_map_t\nvm_map_create_external(', '__startup_func'),
+        part(maps,'#define vm_map_entry_create(map)', '#define vm_map_copy_entry_dispose('),
+        part(maps,'boolean_t\nvm_map_lookup_entry(', 'boolean_t\nvm_map_lookup_entry_or_next('),
+        (EARLY/'map_probe.c').read_text(),
+        (EARLY/'fault_env.h').read_text(),
+        part((vm/'vm_resident.c').read_text(),'void\nvm_page_zero_fill(', '/*\n *\tvm_page_part_copy:'),
+        part(fault,'static void\nvm_fault_cs_clear(', '/*\n * Enqueues the given page'),
+        part(fault,'static int\nvm_fault_zero_page(', '/*\n *\tRoutine:\tvm_fault_page'),
+        part(fault,'static kern_return_t\npmap_enter_options_check(',
+             '/*\n * Enter the given page into the pmap.\n * The vm map must be locked shared.'),
+        (EARLY/'fault_probe.c').read_text(),
         (EARLY/'vmboot_probe.c').read_text(),
     ])

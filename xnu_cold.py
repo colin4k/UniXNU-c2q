@@ -197,7 +197,7 @@ SECTIONS {
             flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER',
                      '-DTEST_QUEUE','-DTEST_CONTEXT']
             flags.append(f'-DCTX_MODE={ctx.CASES.index(name)}')
-            if name == 'ctxvmboot':
+            if name in ctx.BOOT:
                 flags.append('-DTEST_VMBOOT')
             if name in ctx.PMAP:
                 flags.append('-DTEST_PMAP')

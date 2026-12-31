@@ -18,7 +18,9 @@
 
 [XNU 物理页初始化与线程栈分配](XNU.md#xnu-物理页初始化与线程栈分配) 运行固定版本的 vm_page_bootstrap、pmap_startup、vm_page_grab 和 vm_page_release。34 页测试内存中的 2 页用于启动元数据，其余 32 页用于分配。工作线程和实验页表共申请并归还 34 页次。锁、启动映射及部分内核服务由单核测试环境提供。完整内核与 SM-N9860 真机启动仍未验证。
 
-[XNU 内核页表映射与反向映射](XNU.md#xnu-内核页表映射与反向映射) 在预建的页表上执行 pmap_enter 和 pmap_remove，验证只读写入异常、同一物理页的两个虚拟地址及动态栈回收。[Zone 与 VM 对象初始化](XNU.md#zone-与-vm-对象初始化) 在四页固定存储上运行 zone_bootstrap、vm_object_bootstrap 和 vm_map_init。Zone 注册与分配仍由测试代码提供。
+[XNU 内核页表映射与反向映射](XNU.md#xnu-内核页表映射与反向映射) 在预建的页表上执行 pmap_enter 和 pmap_remove，验证只读写入异常、同一物理页的两个虚拟地址及动态栈回收。[Zone 与 VM 对象初始化](XNU.md#zone-与-vm-对象初始化) 在四页固定存储上运行 zone_bootstrap、vm_object_bootstrap 和 vm_map_init。注册和供页由测试代码完成，元素分配和回收使用 XNU 的非缓存路径。
+
+[Zone 分配、映射查找与按需清零](XNU.md#zone-分配映射查找与按需清零) 验证了 220 个槽位的耗尽与复用、红黑树查找及地址空洞合并。一次 EL1 读缺页通过 vm_fault_zero_page 和 vm_fault_pmap_enter 建立只读映射后，CPU 重试原指令。异常入口和对象关联由单核测试程序提供。尚未运行完整 vm_fault、kernel_task 或手机内核。
 
 [Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
 

@@ -6,9 +6,11 @@ static void check_object(vm_object_t object, vm_object_size_t size)
     boot_check(vm_page_queue_empty(&object->memq));
 }
 
-void vmboot_dispatch(uintptr_t base, volatile uint64_t *report)
+void vmboot_dispatch(uintptr_t base, volatile uint64_t *report, enum vm_stage mode)
 {
     boot_check(!(base & 4095) && PAGE_SIZE == 4096);
+    if (mode == VM_FAULT_RESOLVE) return service_fault(base,report[0]);
+    if (mode == VM_FAULT_RELEASE) return dispose_fault_map(base,report);
     backing[OBJECTS] = base;
     map_data = base+4096;
     kentry_data = base+8192;
@@ -31,14 +33,19 @@ void vmboot_dispatch(uintptr_t base, volatile uint64_t *report)
     boot_check(created == GROUPS && crammed == 3);
     boot_check(vm_map_entry_zone->z_elems_rsv == 32);
     boot_check(vm_map_holes_zone->z_elems_rsv == 16384/sizeof(struct vm_map_links));
+    setup_pages();
+    if (mode == VM_ZONE_CHECK) return exercise_zones(report);
+    if (mode == VM_MAP_CHECK) return exercise_maps(base,report);
+    if (mode == VM_FAULT_SETUP) return create_fault_map(report[0]);
+    boot_check(mode == VM_BOOT_CHECK);
     vm_object_t obj = vm_object_allocate(4097);
     check_object(obj,8192);
     boot_check(obj->copy_strategy == MEMORY_OBJECT_COPY_SYMMETRIC);
 
     // Check list primitives independently of the full vm_map_create path.
-    vm_map_t map = early_element(vm_map_zone);
-    vm_map_entry_t first = early_element(vm_map_entry_zone);
-    vm_map_entry_t last = early_element(vm_map_entry_zone);
+    vm_map_t map = take_element(vm_map_zone,Z_NOFAIL);
+    vm_map_entry_t first = take_element(vm_map_entry_zone,Z_NOFAIL);
+    vm_map_entry_t last = take_element(vm_map_entry_zone,Z_NOFAIL);
     vm_map_entry_t head = vm_map_to_entry(map);
     map->hdr.page_shift = 12;
     vm_map_store_init_ll(&map->hdr);
@@ -59,4 +66,9 @@ void vmboot_dispatch(uintptr_t base, volatile uint64_t *report)
     boot_check(head->vme_next == last && last->vme_prev == head);
     vm_map_store_entry_unlink_ll(&map->hdr,last);
     boot_check(!map->hdr.nentries && head->vme_next == head && head->vme_prev == head);
+    release_element(vm_map_entry_zone,first);
+    release_element(vm_map_entry_zone,last);
+    release_element(vm_map_zone,map);
+    release_element(vm_object_zone,obj);
+    audit_empty();
 }

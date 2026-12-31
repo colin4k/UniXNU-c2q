@@ -97,7 +97,7 @@ const struct page_table_ops native_pt_ops = {
 #define pmap_get_cpu_data() (&cpu_fixture)
 #define pmap_flush_noncoherent_page(...) queue_failed()
 #define pmap_set_ptov_ap(...) queue_failed()
-#define pmap_cache_attributes(...) (queue_failed(),0)
+#define pmap_cache_attributes(pn) (pm_check(pa_valid((uintptr_t)(pn)<<12)), VM_WIMG_COPYBACK)
 #define pmap_tte_deallocate(...) queue_failed()
 #define pmap_ledger_credit(...) queue_failed()
 static size_t removed_bytes;

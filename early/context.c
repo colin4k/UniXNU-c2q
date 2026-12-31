@@ -18,7 +18,9 @@ _Static_assert(sizeof(struct stack_area) > PROBE_PAGE &&
 enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_SLICE, CTX_WAKE, CTX_EQUAL,
                 CTX_EVENT, CTX_ONE, CTX_IDLE, CTX_CANCEL, CTX_LATE,
                 CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK,
-                CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK, CTX_PMAP, CTX_PVALIAS, CTX_PMAPSTACK, CTX_VMBOOT };
+                CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK, CTX_PMAP, CTX_PVALIAS, CTX_PMAPSTACK,
+                CTX_VMBOOT, CTX_ZONE, CTX_MAP, CTX_FAULT };
+_Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
 static struct slot slots[3];
 static unsigned nthreads;
@@ -171,7 +173,7 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_VMBOOT);
+    check(which <= CTX_FAULT);
     scenario = which;
     native_pmap = scenario >= CTX_PMAP;
     if (scenario == CTX_RESSTACK || native_pmap) {
@@ -514,6 +516,46 @@ unsigned ctx_completed(const uint64_t *frame)
     return traditional_check() && !active;
 }
 
+enum { DEMAND_SLOT = 16 };
+#define DEMAND_VA (PROBE_VA+DEMAND_SLOT*PROBE_PAGE)
+static uintptr_t demand_pa;
+static unsigned serviced;
+extern uint64_t probe_demand_load(uintptr_t);
+
+// Called from the synchronous vector, only at the deliberate faulting LDR.
+void resolve_probe_load(uintptr_t addr)
+{
+    check(scenario == CTX_FAULT && addr == DEMAND_VA && !serviced);
+    ++serviced;
+    ++abort_count;
+    demand_pa = take_frame();
+    check(frame_available_for_use(demand_pa) && !leaves[DEMAND_SLOT]);
+    __builtin_memset((void *)demand_pa,0xa5,PROBE_PAGE);
+    uint64_t input[] = {demand_pa};
+    vmboot_call(addr,input,VM_FAULT_RESOLVE);
+    probe_translation(addr,demand_pa,false);
+    mapped |= 1u << ((demand_pa-PROBE_PA)/PROBE_PAGE);
+    ++installs;
+}
+
+static void check_demand_load(uint64_t *report)
+{
+    probe_fault(DEMAND_VA,false,7);
+    check(probe_demand_load(DEMAND_VA) == 0 && serviced == 1);
+    volatile uint64_t *page = (void *)DEMAND_VA;
+    for (unsigned i=0;i<PROBE_PAGE/8;i++) check(!page[i]);
+    *(volatile uint64_t *)demand_pa = 0x1234;
+    check(probe_demand_load(DEMAND_VA) == 0x1234 && serviced == 1);
+    report[0] = serviced;
+    report[2] = probe_write_fault(DEMAND_VA);
+    check(report[2] == (64|15) && page[0] == 0x1234);
+    ++abort_count;
+    check(probe_unmap(DEMAND_SLOT) == demand_pa);
+    vmboot_call(DEMAND_VA,report,VM_FAULT_RELEASE);
+    check(put_frame(demand_pa));
+    report[3] = installs;
+}
+
 void ctx_report(void)
 {
     identity();
@@ -540,13 +582,13 @@ void ctx_report(void)
     if (scenario >= CTX_PAGES) {
         if (scenario == CTX_PAGES) probe_pages();
         if (scenario == CTX_HEAP) probe_heap();
-        if (scenario == CTX_VMBOOT) {
-            extern void vmboot_call(uintptr_t,uint64_t *);
-            uint64_t evidence[4];
+        if (scenario >= CTX_VMBOOT) {
+            uint64_t evidence[4] = {DEMAND_VA};
             void *base = probe_alloc(4*PROBE_PAGE);
             check(base != NULL);
-            vmboot_call((uintptr_t)base,evidence);
-            check(probe_free(base) && installs == 4 && removals == 4 && guard_checks == 4);
+            vmboot_call((uintptr_t)base,evidence,(enum vm_stage)(scenario-CTX_VMBOOT));
+            if (scenario == CTX_FAULT) check_demand_load(evidence);
+            check(probe_free(base) && installs == 4+serviced && removals == installs && guard_checks == 4);
             probe_finish();
             for (unsigned i=18;i<=21;i++) results[i] = evidence[i-18];
             return;

@@ -90,3 +90,21 @@ void pm_dispatch(unsigned op, uintptr_t addr, uintptr_t arg, uintptr_t bias)
     }
     audit_heads();
 }
+
+// Called through the same high alias as the leaf operations.
+pmap_t fixture_pmap(void)
+{
+    pm_check(kernel_pmap->tte && !lock_depth && !pv_depth);
+    return kernel_pmap;
+}
+
+// vm_fault_pmap_enter has already installed this leaf outside pm_dispatch.
+void fixture_fault_mapped(uintptr_t va, uintptr_t pa)
+{
+    pm_check(pa_valid(pa) && pmap_vtophys(kernel_pmap,va) == pa);
+    pt_entry_t pte = *pmap_pte(kernel_pmap,va);
+    pm_check((pte & (ARM_PTE_AF|ARM_PTE_NX|ARM_PTE_PNX)) == (ARM_PTE_AF|ARM_PTE_NX|ARM_PTE_PNX));
+    ++enters;
+    ++new_mappings;
+    audit_heads();
+}
