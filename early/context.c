@@ -4,10 +4,14 @@ struct slot {
     struct thread thread;
     uint64_t bottom[2];
     unsigned char stack[5120] __attribute__((aligned(16)));
-    arm_kernel_context_t context;
+    union {
+        arm_kernel_context_t context;
+        struct thread_kernel_state saved;
+    };
 };
 enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_SLICE, CTX_WAKE, CTX_EQUAL,
-                CTX_EVENT, CTX_ONE, CTX_IDLE };
+                CTX_EVENT, CTX_ONE, CTX_IDLE, CTX_CANCEL, CTX_LATE,
+                CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL };
 static enum scenario scenario;
 static struct slot slots[3];
 static unsigned nthreads;
@@ -15,7 +19,15 @@ static thread_t previous;
 #define READY_QUEUE (test_proc.runq)
 static unsigned queue_levels;
 static int traditional_check(void) { return scenario == CTX_WAKE || scenario == CTX_EQUAL; }
-static int wait_case(void) { return scenario >= CTX_EVENT; }
+static int wait_case(void) { return scenario >= CTX_EVENT && scenario <= CTX_TIE_TIMEOUT; }
+static int deadline_case(void) { return scenario >= CTX_CANCEL && scenario <= CTX_TIE_TIMEOUT; }
+static int idle_case(void) { return scenario == CTX_IDLE || deadline_case(); }
+static thread_t pool_dispatch(thread_t);
+static void pool_report(void);
+static thread_t deadline_dispatch(thread_t);
+static void deadline_irq(uint64_t, const uint64_t *);
+static void deadline_report(void);
+static unsigned cancellations, expirations;
 static thread_t wait_dispatch(thread_t);
 static void idle_timer(unsigned);
 static void wait_report(void);
@@ -85,12 +97,64 @@ static void make_ready(thread_t t)
     check(sched_traditional_processor_enqueue(&test_proc,t,SCHED_TAILQ) == higher);
 }
 
+static void initialize_slot(unsigned i, unsigned generation)
+{
+    struct slot *s = &slots[i];
+    arm_kernel_context_t *k = &s->context;
+    s->bottom[0] = GUARD+i;
+    s->bottom[1] = ~(GUARD+i);
+    if (scenario == CTX_POOL && i) {
+        init_thread_from_template(&s->thread);
+        check(s->thread.state == (TH_WAIT | TH_UNINT) && s->thread.wait_result == THREAD_WAITING);
+        check(s->thread.thread_magic == THREAD_MAGIC && !s->thread.kernel_stack);
+        machine_stack_attach(&s->thread,(vm_offset_t)s->stack);
+        check(s->thread.machine.kstackptr == (void *)k && k->ss.sp == (uintptr_t)k);
+        check(k->ss.lr == (uintptr_t)ctx_entry && !k->ss.pc_was_in_userspace);
+        s->thread.started = true;
+        s->thread.wait_result = THREAD_AWAKENED;
+    } else {
+        s->thread.machine.kstackptr = k;
+        s->thread.kernel_stack = (uintptr_t)s->stack;
+    }
+    s->thread.machine.CpuDatap = local_cpu;
+    s->thread.machine.cthread_self = 0xc201+i+generation*16;
+    s->thread.thread_id = 0xa1+i+generation*16;
+    s->thread.state = TH_RUN;
+    s->thread.thread_magic = THREAD_MAGIC;
+    // C crosses the 64-bit bitmap boundary. B enters the queue before C.
+    const int priorities[] = {31,20,70};
+    s->thread.sched_pri = scenario == CTX_PRIORITY ? priorities[i] : BASEPRI_DEFAULT;
+    if (traditional_check()) {
+        s->thread.sched_pri = i == 2 ? 20 : 47;
+        if (scenario == CTX_WAKE && i == 1) {
+            s->thread.sched_pri = 70;
+            s->thread.state = TH_WAIT;
+        }
+    }
+    if (wait_case()) {
+        s->thread.started = true;
+        s->thread.options = THREAD_ABORTSAFE;
+        if (idle_case() && i == 2) {
+            s->thread.state = TH_IDLE;
+            test_proc.idle_thread = &s->thread;
+        }
+    }
+    s->thread.last_processor = &test_proc;
+    for (unsigned j=0;j<10;j++) k->ss.x[j] = MARK(i,visits[i])+j;
+    k->ss.fp = MARK(i,visits[i])+10;
+    k->ss.lr = (uintptr_t)ctx_entry;
+    k->ss.sp = (uintptr_t)k;
+    for (unsigned j=0;j<8;j++) k->ns.d[j] = MARK(i,visits[i])+11+j;
+    k->ns.fpcr = (i+1)<<22;
+    if (i && s->thread.state == TH_RUN) make_ready(&s->thread);
+}
+
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_IDLE);
+    check(which <= CTX_POOL);
     scenario = which;
-    nthreads = scenario >= CTX_FIFO ? 3 : 2;
+    nthreads = scenario == CTX_POOL ? 1 : scenario >= CTX_FIFO ? 3 : 2;
     if (wait_case()) waitq_init(&channel,WQT_QUEUE,SYNC_POLICY_FIFO);
     preempt_pri_init();
     run_queue_init(&READY_QUEUE);
@@ -99,43 +163,7 @@ thread_t ctx_init(uint64_t hz, unsigned which)
     local_cpu->cpu_pending_ast = AST_NONE;
     local_cpu->cpu_tpidr_el0 = 0x5240;
     for (unsigned i=0;i<nthreads;i++) {
-        struct slot *s = &slots[i];
-        arm_kernel_context_t *k = &s->context;
-        s->bottom[0] = GUARD+i;
-        s->bottom[1] = ~(GUARD+i);
-        s->thread.machine.CpuDatap = local_cpu;
-        s->thread.machine.kstackptr = k;
-        s->thread.machine.cthread_self = 0xc201+i;
-        s->thread.kernel_stack = (uintptr_t)s->stack;
-        s->thread.thread_id = 0xa1+i;
-        s->thread.state = TH_RUN;
-        s->thread.thread_magic = THREAD_MAGIC;
-        // C crosses the 64-bit bitmap boundary. B enters the queue before C.
-        const int priorities[] = {31,20,70};
-        s->thread.sched_pri = scenario == CTX_PRIORITY ? priorities[i] : BASEPRI_DEFAULT;
-        if (traditional_check()) {
-            s->thread.sched_pri = i == 2 ? 20 : 47;
-            if (scenario == CTX_WAKE && i == 1) {
-                s->thread.sched_pri = 70;
-                s->thread.state = TH_WAIT;
-            }
-        }
-        if (wait_case()) {
-            s->thread.started = true;
-            s->thread.options = THREAD_ABORTSAFE;
-            if (scenario == CTX_IDLE && i == 2) {
-                s->thread.state = TH_IDLE;
-                test_proc.idle_thread = &s->thread;
-            }
-        }
-        s->thread.last_processor = &test_proc;
-        for (unsigned j=0;j<10;j++) k->ss.x[j] = MARK(i,0)+j;
-        k->ss.fp = MARK(i,0)+10;
-        k->ss.lr = (uintptr_t)ctx_entry;
-        k->ss.sp = (uintptr_t)k;
-        for (unsigned j=0;j<8;j++) k->ns.d[j] = MARK(i,0)+11+j;
-        k->ns.fpcr = (i+1)<<22;
-        if (i && s->thread.state == TH_RUN) make_ready(&s->thread);
+        initialize_slot(i,0);
     }
     test_proc.active_thread = &slots[0].thread;
     test_proc.current_pri = test_proc.active_thread->sched_pri;
@@ -203,6 +231,7 @@ static void priority_event(thread_t old)
 
 unsigned ctx_complete(void)
 {
+    if (scenario == CTX_POOL) return switches == 24;
     if (wait_case()) return switches == (scenario == CTX_EVENT ? 4 : 5);
     return switches == (scenario == CTX_PRIORITY ? 7 : scenario == CTX_FIFO ? 60 : 64);
 }
@@ -213,12 +242,15 @@ thread_t ctx_next(unsigned from_irq)
     audit_ready();
     thread_t old = current_thread();
     check(!ctx_complete());
-    check(old->state == ((active == 2 && scenario == CTX_IDLE) ? TH_IDLE : TH_RUN));
+    check(old->state == ((active == 2 && idle_case()) ? TH_IDLE : TH_RUN));
     if (scenario == CTX_PRIORITY) priority_event(old);
     thread_t next;
-    if (wait_case()) {
+    if (scenario == CTX_POOL) {
         check(!from_irq);
-        next = wait_dispatch(old);
+        next = pool_dispatch(old);
+    } else if (wait_case()) {
+        check(!from_irq);
+        next = deadline_case() ? deadline_dispatch(old) : wait_dispatch(old);
     } else if (traditional_check()) {
         if (!from_irq) {
             check(active == 1 && ctx_stop);
@@ -274,8 +306,9 @@ static void slice_expired(void *arg, void *cookie)
 void ctx_arm(void)
 {
     identity();
-    if (scenario == CTX_IDLE) {
+    if (idle_case()) {
         check(active == 2 && switches == 2 && !READY_QUEUE.count);
+        if (deadline_case()) return;
         queue_start(rate,0);
         return;
     }
@@ -363,6 +396,10 @@ void ctx_interrupt(uint64_t id, const uint64_t *frame)
         }
         return;
     }
+    if (deadline_case()) {
+        deadline_irq(id,frame);
+        return;
+    }
     queue_dispatch(id);
     if (scenario == CTX_IDLE) {
         check(active == 2 && ast_peek(AST_PREEMPTION) == AST_NONE);
@@ -437,6 +474,10 @@ unsigned ctx_completed(const uint64_t *frame)
     identity();
     scratch(frame);
     check(frame[0] == 1 && ctx_stop);
+    if (deadline_case()) {
+        check(active == 2 && READY_QUEUE.count == 1);
+        return 0;
+    }
     if (scenario == CTX_IDLE) {
         check(active == 2 && returns == 2 && owners == 33);
         return 0;
@@ -464,8 +505,13 @@ void ctx_report(void)
     results[13] = preemptions;
     results[14] = visits[0];
     results[15] = visits[1];
+    if (scenario == CTX_POOL) {
+        pool_report();
+        return;
+    }
     if (wait_case()) {
-        wait_report();
+        if (deadline_case()) deadline_report();
+        else wait_report();
         return;
     }
     if (traditional_check()) {

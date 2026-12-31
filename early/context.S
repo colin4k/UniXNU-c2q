@@ -1,4 +1,32 @@
 // QEMU EL1 only. No extension of the register set to full user SIMD state.
+// Freestanding aggregate initialization for timer_call_setup.
+.global memset
+memset:
+    mov x3,x0
+    cbz x2,2f
+1:  strb w1,[x3],#1
+    subs x2,x2,#1
+    b.ne 1b
+2:  ret
+// The kernel headers lower the thread template copy to memmove.
+.global memmove
+memmove:
+    cmp x0,x1
+    b.ls 3f
+    cbz x2,2f
+1:  sub x2,x2,#1
+    ldrb w4,[x1,x2]
+    strb w4,[x0,x2]
+    cbnz x2,1b
+2:  ret
+3:
+    mov x3,x0
+    cbz x2,2f
+1:  ldrb w4,[x1],#1
+    strb w4,[x3],#1
+    subs x2,x2,#1
+    b.ne 1b
+2:  ret
 .balign 16
 load_first:
 #include "machine_load_context.inc"
@@ -134,7 +162,11 @@ spin_\label\()_end:
     cbnz w0,ctx_done
     dispatch 0
     sample 0
+#ifdef TEST_DEADLINES
+    b worker_c
+#else
     b ctx_done
+#endif
 .endm
 worker a,1
 worker b,2

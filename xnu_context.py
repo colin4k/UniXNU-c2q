@@ -1,8 +1,9 @@
 """QEMU-only ARM64 kernel context checks with the pinned XNU cswitch object."""
 import hashlib
 
+DEADLINES = ('ctxcancel','ctxlate','ctxtieevent','ctxtietimeout')
 CASES = ('ctxpair','ctxirq','ctxwaking','ctxfifo','ctxprio','ctxslice','ctxwake','ctxequal',
-         'ctxevent','ctxone','ctxidle')
+         'ctxevent','ctxone','ctxidle',*DEADLINES,'ctxpool')
 # No external relocations are expected before the first return.
 FRAGMENTS = {
     'machine_load_context': (148,'a9cb549399cc7ad32eaa02a66a20dac77e4d7b08e1d593d0337877bd3a419ef6'),
@@ -28,6 +29,21 @@ def expected(case,hz):
         raise ValueError('Unknown thread context scenario')
     fields = dict(list(clocks('missinghz').items())[:10])
     mode = CASES.index(case)
+    if case in DEADLINES:
+        event_first = case in ('ctxcancel','ctxtieevent')
+        # Encode the programmed deadlines of delivered IRQs as milliseconds.
+        deadlines = {'ctxcancel':28,'ctxlate':468,'ctxtieevent':48,'ctxtietimeout':48}[case]
+        fields.update(cntfrq=hz,mode=mode,switches=5,preemptions=0,checks_a=3,checks_b=1,
+                      checks_c=2,dispatches=123131,outcomes=12 if event_first else 22,
+                      cancellations=int(event_first),expirations=1 if event_first else 2,
+                      misses=int(not event_first),irq_deadlines=deadlines,pending_active=0,
+                      interrupts=0x1b1b1b if case=='ctxlate' else 0x1b1b)
+        return fields
+    if case == 'ctxpool':
+        fields.update(cntfrq=hz,mode=mode,switches=24,preemptions=0,checks_a=9,checks_b=8,
+                      checks_c=8,created=16,retired=16,reclaimed=16,exhausted=8,
+                      rejected=16,free_bitmap=3,pending_active=0,interrupts=0)
+        return fields
     if case in ('ctxevent','ctxone','ctxidle'):
         # B can be selected ahead of A only when their 64-bit events differ.
         separate = case == 'ctxevent'

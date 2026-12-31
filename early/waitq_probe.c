@@ -10,26 +10,40 @@ static void balanced(void)
 
 // Boundary between the XNU wakeup flush and this single-CPU run queue.
 // XNU has already detached the thread, cleared its event and set TH_WAKING.
+void thread_setrun(thread_t t, sched_options_t options)
+{
+    check(locked_waiter == t && options == (SCHED_PREEMPT | SCHED_TAILQ));
+    check(t->state == TH_RUN && waitq_wait_possible(t));
+    make_ready(t);
+    ++awakened;
+}
+
 void thread_go(thread_t t, wait_result_t result, bool handoff)
 {
-    check(wait_preempt && !channel_lock && locked_waiter == t && !handoff);
-    check(t != current_thread() && result == THREAD_AWAKENED);
+    check(!channel_lock && locked_waiter == t && !handoff && t != current_thread());
+    if (result == THREAD_TIMED_OUT) {
+        check(deadline_case() && !wait_preempt && !t->wait_timer_armed && t->wait_timer_active == 1);
+        ++expirations;
+    } else {
+        check(wait_preempt && result == THREAD_AWAKENED);
+        if (deadline_case()) {
+            check(t->wait_timer_armed && t->wait_timer_active == 1 && t->wait_timer->tc_queue);
+            ++cancellations;
+        }
+    }
     check(t->state == (TH_WAIT | TH_WAKING) && t->wait_result == THREAD_WAITING);
     check(waitq_is_null(t->waitq) && t->wait_event == NO_EVENT64 && !t->at_safe_point);
     check(!waitq_wait_possible(t));
     check(t == &slots[0].thread || t == &slots[1].thread);
     wake_order = wake_order*10 + (t == &slots[0].thread ? 1 : 2);
-    t->wait_result = result;
-    t->state = TH_RUN;
-    check(waitq_wait_possible(t));
-    make_ready(t);
-    ++awakened;
+    xnu_thread_go(t,result,handoff);
+    check(t->wait_result == result && !t->wait_timer_armed);
 }
 
-static void sleep_on(thread_t t, event64_t event)
+static void sleep_until(thread_t t, event64_t event, uint64_t deadline)
 {
     check(t == current_thread() && waitq_wait_possible(t));
-    check(waitq_assert_wait64(&channel,event,THREAD_ABORTSAFE,0) == THREAD_WAITING);
+    check(waitq_assert_wait64(&channel,event,THREAD_ABORTSAFE,deadline) == THREAD_WAITING);
     balanced();
     check(t->state == (TH_RUN | TH_WAIT) && t->wait_result == THREAD_WAITING);
     check(t->at_safe_point && !waitq_wait_possible(t));
@@ -63,7 +77,7 @@ static thread_t wait_dispatch(thread_t old)
 {
     if (switches < 2) {
         check(active == switches);
-        sleep_on(old,scenario == CTX_EVENT && active == 1 ? EVENT_B : EVENT_A);
+        sleep_until(old,scenario == CTX_EVENT && active == 1 ? EVENT_B : EVENT_A,0);
     } else if (switches == 2) {
         check(active == 2);
         if (scenario == CTX_IDLE) {

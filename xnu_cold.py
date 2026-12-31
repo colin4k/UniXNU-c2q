@@ -197,7 +197,9 @@ SECTIONS {
             flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER',
                      '-DTEST_QUEUE','-DTEST_CONTEXT']
             flags.append(f'-DCTX_MODE={ctx.CASES.index(name)}')
-            if name=='ctxidle':
+            if name in ctx.DEADLINES:
+                flags.append('-DTEST_DEADLINES')
+            if name=='ctxidle' or name in ctx.DEADLINES:
                 flags.append('-DTEST_IDLE')
             if name in ('ctxirq','ctxwaking','ctxslice','ctxwake','ctxequal'):
                 flags.append('-DTEST_PREEMPT')

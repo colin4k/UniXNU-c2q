@@ -12,17 +12,63 @@ def part(text,start,end):
     return text[first:text.index(end,first)]
 
 
-def waitq_unit(wait,sched):
+def worker_unit(src,thread):
+    """Use the inline zone bitmap path on two reserved worker slots."""
+    zone = (src/'osfmk/kern/zalloc.c').read_text()
+    header = (src/'osfmk/kern/zalloc_internal.h').read_text()
+    pcb = (src/'osfmk/arm64/pcb.c').read_text()
+    return [
+        part(header,'typedef struct zone_packed_virtual_address {', 'typedef struct zone_magazine *zone_magazine_t;'),
+        part(header,'#define MAX_ZONES', '\n'),
+        part(zone,'__enum_closed_decl(zm_len_t,', '/*!\n * @typedef zone_magazine_t'),
+        part(zone,'#define zba_map_index(', '#if !ZALLOC_TEST'),
+        '#define zpercpu_count() (queue_failed(),0)',
+        '#define zone_page_meta_accounting_panic(...) queue_failed()',
+        '#define zba_scan_bitmap_ref(...) (queue_failed(),0)',
+        '#define zba_bits_ref_ptr(...) (queue_failed(),(bitmap_t *)NULL)',
+        part(zone,'static vm_offset_t\nzba_scan_bitmap_inline(', 'static vm_offset_t\nzba_scan_bitmap_ref('),
+        part(zone,'static vm_offset_t\nzone_meta_find_and_clear_bit(', '/*!\n * @function zone_meta_bits_alloc_init'),
+        part(zone,'static bool\nzone_meta_is_free(', '#if VM_TAG_SIZECLASSES'),
+        part(thread,'static SECURITY_READ_ONLY_LATE(struct thread) thread_template =', '#define CTID_SIZE_BIT'),
+        part(thread,'static inline void\ninit_thread_from_template(', 'static void\nthread_ro_create('),
+        '#undef KERNEL_DEBUG\n#define KERNEL_DEBUG(...)',
+        '#undef CONFIG_STKSZ\n#define CONFIG_STKSZ 0',
+        'extern void ctx_entry(void);\n#define thread_continue ctx_entry',
+        part(pcb,'vm_offset_t\nmachine_stack_detach(', '/*\n * Routine: machine_stack_handoff'),
+        '#undef thread_continue',
+    ]
+
+
+def deadline_unit(arm,calls,sched,timer):
+    """XNU arm timer calls and the scheduler side of a timed wait."""
+    return [
+        (ROOT/'early/deadline_env.h').read_text(),
+        part(arm,'mpqueue_head_t *\ntimer_queue_assign(', 'mpqueue_head_t *\ntimer_queue_cpu('),
+        part(calls,'void\ntimer_call_setup(', 'timer_call_t\ntimer_call_alloc('),
+        part(calls,'mpqueue_head_t  *timer_call_enqueue_deadline_unlocked(', 'timer_coalescing_priority_params_t tcoal_prio_params;'),
+        part(calls,'__inline__ mpqueue_head_t *\ntimer_call_enqueue_deadline_unlocked(', 'uint64_t\ntimer_call_past_deadline_timer_handle('),
+        part(calls,'static boolean_t\ntimer_call_enter_internal(', 'static uint32_t timer_queue_shutdown_lock_skips;'),
+        part(timer,'void\ntimer_start(', 'void\ntimer_stop('),
+        part(sched,'void\ncheck_monotonic_time(', 'boolean_t\nthread_allowed_for_handoff('),
+        '#define thread_go xnu_thread_go',
+        part(sched,'void\nthread_go(', '/*\n *\tRoutine:\tthread_mark_wait_locked'),
+        '#undef thread_go',
+        part(sched,'__private_extern__ kern_return_t\nclear_wait_internal(', '/*\n *\tclear_wait:'),
+    ]
+
+
+def waitq_unit(wait,sched,arm,calls,timer):
     """Compile the FIFO path with the same kernel headers as the run queue."""
     return [
         (ROOT/'early/waitq_env.h').read_text(),
+        *deadline_unit(arm,calls,sched,timer),
         part(sched,'wait_result_t\nthread_mark_wait_locked(', '/*\n *\tRoutine:\tthread_interrupt_level'),
         part(wait,'#define _CAST_TO_EVENT_MASK(', 'static inline uint32_t\nwaitq_hash('),
-        part(wait,'static inline void\nwaitq_thread_insert(', 'static inline void\nwaitq_thread_remove('),
+        part(wait,'static inline void\nwaitq_thread_insert(', 'bool\nwaitq_wait_possible('),
         part(wait,'struct waitq_select_args {', 'static inline void\nmaybe_adjust_thread_pri('),
         part(wait,'static void\nwaitq_select_queue_add(', 'static void\nwaitq_prioq_iterate_locked('),
         part(wait,'static void\ndo_waitq_select_n_locked_queue(', '__attribute__((noinline))\nstatic void\ndo_waitq_select_n_locked_sets('),
-        part(wait,'static void\ndo_waitq_select_n_locked(', 'bool\nwaitq_pull_thread_locked('),
+        part(wait,'static void\ndo_waitq_select_n_locked(', 'void\nwaitq_clear_promotion_locked('),
         part(wait,'static inline bool\nwaitq_should_unlock(', 'thread_t\nwaitq_wakeup64_identify_locked('),
         part(wait,'void\nwaitq_init(', 'void\nwaitq_deinit('),
         part(wait,'static void\n__waitq_validate(', 'kern_return_t\nwaitq_link_locked('),
@@ -79,9 +125,12 @@ def compile_queue(src,work,compile_arm,kernel):
         part(traditional,'static thread_t\nsched_traditional_choose_thread(', '/*\n *\tsched_traditional_choose_thread_from_runq:'),
         part(traditional,'static boolean_t\nsched_traditional_processor_enqueue(', 'static boolean_t\nsched_traditional_processor_queue_empty('),
         part(traditional,'static ast_t\nsched_traditional_processor_csw_check(', 'static boolean_t\nsched_traditional_processor_queue_has_priority('),
-        *waitq_unit(wait,sched),
+        *worker_unit(src,thread),
+        *waitq_unit(wait,sched,arm,calls,(src/'osfmk/kern/timer.c').read_text()),
         (ROOT/'early/context.c').read_text(),
         (ROOT/'early/waitq_probe.c').read_text(),
+        (ROOT/'early/deadline.c').read_text(),
+        (ROOT/'early/worker_pool.c').read_text(),
     ]
     (work/'switchcalls.c').write_text('\n'.join(switch))
     for name,path,language in [('callouts',work/'callouts.c','c'),

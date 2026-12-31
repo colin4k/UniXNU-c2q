@@ -9,6 +9,16 @@ from xnu_timer import RATES
 def record(case,hz):
     # Wire records include the baseline c2q ADT and the independent guest clock.
     header = [0xfffffff00803b000,0xfffffff00800c000,13680,8,1,0,19200000,0,0,0x17000000,hz]
+    if case=='ctxcancel':
+        return header + [11,5,0,3,1,2,123131,12,1,1,0,28,0,0x1b1b]
+    if case=='ctxlate':
+        return header + [12,5,0,3,1,2,123131,22,0,2,1,468,0,0x1b1b1b]
+    if case=='ctxtieevent':
+        return header + [13,5,0,3,1,2,123131,12,1,1,0,48,0,0x1b1b]
+    if case=='ctxtietimeout':
+        return header + [14,5,0,3,1,2,123131,22,0,2,1,48,0,0x1b1b]
+    if case=='ctxpool':
+        return header + [15,24,0,9,8,8,16,16,16,8,16,3,0,0]
     if case=='ctxevent':
         return header + [8,4,0,2,2,1,12321,2,21,2,2,0,0,0]
     if case=='ctxone':
@@ -101,6 +111,24 @@ class ThreadContext(unittest.TestCase):
             words[index] = value
             with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
                 verify(serial(words),case,19200000)
+
+    def test_deadline_and_reuse_evidence(self):
+        for case,index,value,field in [
+                ('ctxcancel',22,48,'irq_deadlines'),('ctxlate',21,0,'misses'),
+                ('ctxtieevent',18,22,'outcomes'),('ctxtietimeout',19,1,'cancellations'),
+                ('ctxlate',20,1,'expirations'),('ctxcancel',24,0x1b1b1b,'interrupts')]:
+            words = record(case,19200000)
+            words[index] = value
+            with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),case,19200000)
+
+    def test_worker_lifetime_evidence(self):
+        for index,value,field in [(19,15,'reclaimed'),(20,0,'exhausted'),(21,0,'rejected'),
+                                  (22,1,'free_bitmap')]:
+            words = record('ctxpool',62500000)
+            words[index] = value
+            with self.subTest(index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),'ctxpool',62500000)
 
     @unittest.skipUnless((OBJS/'cswitch.o').exists(),'run diagnostic_sources.py --entry')
     def test_object_integrity(self):

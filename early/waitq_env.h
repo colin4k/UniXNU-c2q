@@ -1,4 +1,4 @@
-// Single CPU, private WQT_QUEUE only. No allocation, promotion, timeout,
+// Single CPU, private WQT_QUEUE only. No allocation, promotion,
 // port sets or turnstiles. All simulated locks must balance with IRQs masked.
 static struct waitq channel;
 static int channel_lock, wait_preempt;
@@ -26,7 +26,7 @@ void waitq_lock(waitq_t q)
 bool waitq_held(waitq_t q) { return q.wq_q == &channel && channel_lock; }
 void waitq_unlock(waitq_t q)
 {
-    check(waitq_held(q) && !locked_waiter);
+    check(waitq_held(q) && (!locked_waiter || (locked_waiter->state & TH_WAKING)));
     drop(&channel_lock);
 }
 
@@ -65,6 +65,5 @@ static bool waitq_is_global(waitq_t q) { check(q.wq_q == &channel); return false
 #define waitq_empty(...) (queue_failed(),false)
 #define waitq_prioq_iterate_locked(...) queue_failed()
 #define do_waitq_select_n_locked_sets(...) queue_failed()
-#define timer_call_enter_with_leeway(...) (queue_failed(),false)
 #define __waitq_invalid_panic(...) queue_failed()
 #define maybe_adjust_thread_pri(t,flags,q) check(!((flags) & WAITQ_PROMOTE_PRIORITY))
