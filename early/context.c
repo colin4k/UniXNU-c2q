@@ -1,27 +1,35 @@
 // Appended only to the single-CPU switch experiment. These objects use the
-// pinned XNU layouts. There is no kernel allocator or scheduler in this ELF.
+// pinned XNU layouts. The harness supplies the scheduling events.
 struct slot {
     struct thread thread;
     uint64_t bottom[2];
-    unsigned char stack[6144] __attribute__((aligned(16)));
+    unsigned char stack[5120] __attribute__((aligned(16)));
     arm_kernel_context_t context;
 };
-static struct slot slots[2];
+enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_SLICE };
+static enum scenario scenario;
+static struct slot slots[3];
+static unsigned nthreads;
+static thread_t previous;
+static struct run_queue ready;
+static unsigned blocked, awakened, removed;
+static uint64_t dispatches = 1; // one-based thread IDs, starting at A
+
 static cpu_data_t *local_cpu;
-static unsigned active, visits[2], switches, preemptions, owners, returns, finished;
+static unsigned active, visits[3], switches, preemptions, owners, returns, finished;
 static uint64_t rate;
-static int timed;
+
 static unsigned reasons, deferred;
 extern thread_t Switch_context(thread_t, thread_continue_t, thread_t);
 volatile uint64_t ctx_stop;
 extern void ctx_entry(void);
-extern char spin_a[], spin_a_end[], spin_b[], spin_b_end[];
+extern char spin_a[], spin_a_end[], spin_b[], spin_b_end[], spin_c[], spin_c_end[];
 
 #define REG(name) __builtin_arm_rsr64(#name)
 #define GUARD 0x5abeaf771ee10000ULL
 #define MARK(i,n) (0xABC0000000000000ULL | ((uint64_t)((i)+1)<<48) | ((uint64_t)(n)<<8))
 _Static_assert(sizeof(arm_kernel_context_t)==192, "kernel context size");
-_Static_assert(__builtin_offsetof(struct slot,context)==__builtin_offsetof(struct slot,stack)+6144,
+_Static_assert(__builtin_offsetof(struct slot,context)==__builtin_offsetof(struct slot,stack)+5120,
                "stack must end at context");
 
 static void identity(void)
@@ -32,18 +40,55 @@ static void identity(void)
     check(t->last_processor == &test_proc && REG(TPIDR_EL0) == 0x5240);
     check(REG(TPIDRRO_EL0) == t->machine.cthread_self && REG(CONTEXTIDR_EL1) == t->thread_id);
     check(!ml_get_interrupts_enabled());
-    for (unsigned i=0;i<2;i++)
+    for (unsigned i=0;i<nthreads;i++)
         check(slots[i].bottom[0] == GUARD+i && slots[i].bottom[1] == ~(GUARD+i));
 }
 
-thread_t ctx_init(uint64_t hz, int irq)
+// Validate the XNU bitmap against the runnable set, independently of list order.
+static void audit_ready(void)
+{
+    int count = 0, high = NOPRI, urgent = 0;
+    bitmap_t bits[BITMAP_LEN(NRQS)] = {0};
+    for (unsigned i=0;i<nthreads;i++) {
+        thread_t t = &slots[i].thread;
+        if (i == active || t->state == TH_WAIT) {
+            thread_assert_runq_null(t);
+            continue;
+        }
+        check(t->state == TH_RUN && t->__runq.runq == &test_proc);
+        count++;
+        if (t->sched_pri > high) high = t->sched_pri;
+        urgent += (t->sched_pri >= BASEPRI_FOREGROUND && t->sched_pri < MINPRI_KERNEL) ||
+                  t->sched_pri >= BASEPRI_PREEMPT;
+        bitmap_set(bits,t->sched_pri);
+    }
+    check(ready.count == count && ready.highq == high && ready.urgency == urgent);
+    for (unsigned i=0;i<BITMAP_LEN(NRQS);i++) check(bits[i] == ready.bitmap[i]);
+    thread_t head = run_queue_peek(&ready);
+    check(count ? (head && head->sched_pri == high) : !head);
+}
+
+static void make_ready(thread_t t)
+{
+    check(t->state == TH_RUN && (unsigned)t->sched_pri < NRQS);
+    int higher = t->sched_pri > ready.highq;
+    thread_set_runq_locked(t,&test_proc);
+    check(run_queue_enqueue(&ready,t,SCHED_TAILQ) == higher);
+}
+
+thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    timed = irq;
+    check(which <= CTX_SLICE);
+    scenario = which;
+    nthreads = scenario >= CTX_FIFO ? 3 : 2;
+    preempt_pri_init();
+    run_queue_init(&ready);
+    check(!run_queue_peek(&ready) && ready.highq == NOPRI);
     local_cpu = getCpuDatap();
     local_cpu->cpu_pending_ast = AST_NONE;
     local_cpu->cpu_tpidr_el0 = 0x5240;
-    for (unsigned i=0;i<2;i++) {
+    for (unsigned i=0;i<nthreads;i++) {
         struct slot *s = &slots[i];
         arm_kernel_context_t *k = &s->context;
         s->bottom[0] = GUARD+i;
@@ -54,6 +99,10 @@ thread_t ctx_init(uint64_t hz, int irq)
         s->thread.kernel_stack = (uintptr_t)s->stack;
         s->thread.thread_id = 0xa1+i;
         s->thread.state = TH_RUN;
+        s->thread.thread_magic = THREAD_MAGIC;
+        // C crosses the 64-bit bitmap boundary. B enters the queue before C.
+        const int priorities[] = {31,20,70};
+        s->thread.sched_pri = scenario == CTX_PRIORITY ? priorities[i] : BASEPRI_DEFAULT;
         s->thread.last_processor = &test_proc;
         for (unsigned j=0;j<10;j++) k->ss.x[j] = MARK(i,0)+j;
         k->ss.fp = MARK(i,0)+10;
@@ -61,8 +110,10 @@ thread_t ctx_init(uint64_t hz, int irq)
         k->ss.sp = (uintptr_t)k;
         for (unsigned j=0;j<8;j++) k->ns.d[j] = MARK(i,0)+11+j;
         k->ns.fpcr = (i+1)<<22;
+        if (i) make_ready(&s->thread);
     }
     test_proc.active_thread = &slots[0].thread;
+    audit_ready();
     return test_proc.active_thread;
 }
 
@@ -72,7 +123,7 @@ void ctx_sample(thread_t last, uint64_t *regs, unsigned depth)
 {
     identity();
     struct slot *s = &slots[active];
-    check(last == (switches ? &slots[1-active].thread : NULL));
+    check(last == previous);
     check((uintptr_t)regs+160+depth == (uintptr_t)&s->context);
     if (depth) {
         // An AST can suspend this thread inside the C call chain.
@@ -91,24 +142,109 @@ void ctx_sample(thread_t last, uint64_t *regs, unsigned depth)
     visits[active]++;
 }
 
+// Inject events only. No step assigns the next thread.
+static void wake(unsigned index)
+{
+    thread_t t = &slots[index].thread;
+    check(index != active && t->state == TH_WAIT);
+    t->state = TH_RUN;
+    make_ready(t);
+    ++awakened;
+}
+
+static void priority_event(thread_t old)
+{
+    switch (switches) {
+    case 3: wake(2); break;
+    case 4: wake(0); break;
+    case 5: {
+        thread_t b = &slots[1].thread;
+        check(b->__runq.runq == &test_proc && b->sched_pri == 20);
+        run_queue_remove(&ready,b);
+        check(!ready.count && ready.highq == NOPRI && !run_queue_peek(&ready));
+        ++removed;
+        b->sched_pri = 71;
+        make_ready(b);
+        break;
+    }
+    }
+    if (switches == 1 || switches == 2 || switches == 4 || switches == 6) {
+        old->state = TH_WAIT;
+        ++blocked;
+    }
+}
+
+unsigned ctx_complete(void)
+{
+    return switches == (scenario == CTX_PRIORITY ? 7 : scenario == CTX_FIFO ? 60 : 64);
+}
+
 thread_t ctx_next(unsigned from_irq)
 {
     identity();
-    check(switches < (timed ? 4 : 64));
+    audit_ready();
+    thread_t old = current_thread();
+    check(old->state == TH_RUN && !ctx_complete());
+    if (scenario == CTX_PRIORITY) priority_event(old);
+    if (old->state == TH_RUN) make_ready(old);
+    thread_t head = run_queue_peek(&ready);
+    check(head && head != old && head->state == TH_RUN);
+    thread_t next = run_queue_dequeue(&ready,SCHED_HEADQ);
+    check(next == head);
+    previous = old;
     switches++;
     preemptions += from_irq;
-    active ^= 1;
-    test_proc.active_thread = &slots[active].thread;
-    return test_proc.active_thread;
+    unsigned i = 0;
+    while (i < nthreads && next != &slots[i].thread) ++i;
+    check(i < nthreads);
+    if (scenario != CTX_PRIORITY) check(i == switches % nthreads);
+    active = i;
+    test_proc.active_thread = next;
+    // The FIFO trace wraps modulo 2^64. The check above covers every pick.
+    dispatches = dispatches*10 + active+1;
+    audit_ready();
+    return next;
 }
 
 unsigned ctx_count(void) { return switches; }
+
+// Six periodic quantum expirations. timer_intr resynchronizes the hardware
+// after the callback sets the next absolute deadline in the processor slot.
+static void slice_expired(void *arg, void *cookie)
+{
+    check(arg == &test_proc && !cookie && !ml_get_interrupts_enabled());
+    check(mach_absolute_time() >= run_deadline && callbacks < 6);
+    running_timer_clear(&test_proc,RUNNING_TIMER_QUANTUM);
+    if (++callbacks < 6) {
+        run_deadline += rate/500;
+        test_proc.running_timers[RUNNING_TIMER_QUANTUM].tc_pqlink.deadline = run_deadline;
+    }
+    ast_on(AST_PREEMPT | AST_URGENT | AST_QUANTUM);
+}
 
 void ctx_arm(void)
 {
     identity();
     check(!active && !switches);
-    queue_start(rate,2);
+    if (scenario != CTX_SLICE) {
+        queue_start(rate,2);
+        return;
+    }
+    local_cpu->cpu_stat.timer_cnt = 0;
+    local_cpu->cpu_int_state = NULL;
+    local_cpu->cpu_idle_pop = local_cpu->idle_timer_deadline = 0;
+    local_cpu->rtcPop = EndOfAllTime;
+    local_cpu->rtclock_timer.has_expired = FALSE;
+    for (int i=0;i<RUNNING_TIMER_MAX;i++)
+        test_proc.running_timers[i].tc_pqlink.deadline = EndOfAllTime;
+    struct timer_call *run = &test_proc.running_timers[RUNNING_TIMER_QUANTUM];
+    run_deadline = mach_absolute_time() + rate/500;
+    run->tc_pqlink.deadline = run_deadline;
+    run->tc_func = slice_expired;
+    run->tc_param0 = &test_proc;
+    test_proc.running_timers_active = true;
+    timer_set_deadline(EndOfAllTime);
+    check(local_cpu->rtcPop == run_deadline);
 }
 
 static void scratch(const uint64_t *frame)
@@ -125,14 +261,27 @@ void ctx_interrupt(uint64_t id, const uint64_t *frame)
     scratch(frame);
     check((uintptr_t)frame+176 == (uintptr_t)&slots[active].context);
     check((frame[21] & 0x8f)==5); // EL1h, IRQ unmasked in interrupted code
-    check(frame[20] >= (uintptr_t)(active ? spin_b : spin_a));
-    check(frame[20] < (uintptr_t)(active ? spin_b_end : spin_a_end));
+    check(frame[20] >= (uintptr_t)(active == 2 ? spin_c : active ? spin_b : spin_a));
+    check(frame[20] < (uintptr_t)(active == 2 ? spin_c_end : active ? spin_b_end : spin_a_end));
     owners = owners*10 + active+1;
+    if (scenario == CTX_SLICE) {
+        check(id == 27 && local_cpu->rtcPop == run_deadline);
+        rtclock_intr(0);
+        check(callbacks == preemptions+1 && local_cpu->cpu_stat.timer_cnt == callbacks);
+        results[24] = (results[24]<<8) | id;
+        if (callbacks == 6) {
+            check(running_timers_deadline(&test_proc) == EndOfAllTime);
+            ctx_stop = 1;
+        } else {
+            check(local_cpu->rtcPop == run_deadline && mach_absolute_time() < run_deadline);
+        }
+        return;
+    }
     queue_dispatch(id);
     if (results[15]==1) {
         check(!active && sequence==31);
         check(ast_peek(AST_PREEMPTION) == AST_NONE);
-        if (timed==2) {
+        if (scenario == CTX_WAKING) {
             current_thread()->state = TH_WAIT | TH_WAKING;
             ast_on(AST_PREEMPT | AST_URGENT);
         }
@@ -147,44 +296,44 @@ void ctx_interrupt(uint64_t id, const uint64_t *frame)
 }
 
 // Test boundary for the scheduler. Run the real switch from within the
-// suspended AST call chain. Only this two-thread selection policy is local.
+// suspended AST call chain. Use the same queue as for voluntary yields.
 wait_result_t thread_block_reason(thread_continue_t cont, void *param, ast_t reason)
 {
     thread_t old = current_thread();
     check(!cont && !param && old->state == TH_RUN && ast_peek(AST_PREEMPTION)==AST_NONE);
-    check(reason == (AST_URGENT | AST_PREEMPT | (active ? 0 : AST_QUANTUM)));
+    check(reason == (AST_URGENT | AST_PREEMPT | (active && scenario != CTX_SLICE ? 0 : AST_QUANTUM)));
     reasons = (reasons << 4) | reason;
     thread_t next = ctx_next(1);
     thread_t last = Switch_context(old, NULL, next);
-    check(last == next && current_thread() == old);
+    check(last == previous && current_thread() == old);
     return THREAD_AWAKENED;
 }
 
 thread_t ctx_irq_exit(void)
 {
-    unsigned first = results[15] == 1;
+    unsigned first = scenario != CTX_SLICE && results[15] == 1;
     ast_taken_kernel();
     identity();
-    if (first && timed==2) {
+    if (first && scenario == CTX_WAKING) {
         check(!switches && ast_peek(AST_PREEMPTION)==AST_PREEMPT);
         ast_off(AST_PREEMPT);
         current_thread()->state = TH_RUN;
         ++deferred;
     }
     check(ast_peek(AST_PREEMPTION)==AST_NONE);
-    return first ? NULL : &slots[1-active].thread;
+    return first ? NULL : previous;
 }
 
-void ctx_returned(const uint64_t *frame)
+unsigned ctx_returned(const uint64_t *frame)
 {
     identity();
     scratch(frame);
     check((uintptr_t)frame+176 == (uintptr_t)&slots[active].context);
     returns++;
+    return !ctx_stop;
 }
 
-// Both loops must make forward progress after ERET. A resumes first,
-// then explicitly hands control back to B to unwind its suspended IRQ.
+// Unwind each suspended IRQ and require progress after ERET in every loop.
 void ctx_completed(const uint64_t *frame)
 {
     identity();
@@ -196,17 +345,31 @@ void ctx_completed(const uint64_t *frame)
 void ctx_report(void)
 {
     identity();
-    check(!active && visits[0] == visits[1]+1);
-    if (timed) {
+    audit_ready();
+    check(!active && visits[0]+visits[1]+visits[2] == switches+1);
+    if (scenario == CTX_PRIORITY) {
+        check(slots[1].thread.state == TH_WAIT && slots[2].thread.state == TH_WAIT);
+    }
+    if (scenario == CTX_IRQ_PAIR || scenario == CTX_WAKING) {
         check(results[15]==3 && results[16]==4 && results[17]==3142);
         check(results[21]==EndOfAllTime && results[22]==0x7fffffff);
     }
     results[10] = rate;
-    results[11] = timed;
+    results[11] = scenario;
     results[12] = switches;
     results[13] = preemptions;
     results[14] = visits[0];
     results[15] = visits[1];
+    if (nthreads == 3) {
+        results[16] = visits[2];
+        results[17] = dispatches;
+        results[18] = ready.count;
+        results[19] = scenario == CTX_SLICE ? owners : blocked;
+        results[20] = scenario == CTX_SLICE ? returns : awakened;
+        results[21] = scenario == CTX_SLICE ? reasons : removed;
+        results[22] = scenario == CTX_SLICE ? finished : ready.highq+1;
+        return;
+    }
     results[16] = returns;
     results[17] = finished;
     results[18] = owners;

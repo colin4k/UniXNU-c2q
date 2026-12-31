@@ -48,13 +48,7 @@ swap_threads:
 
 queue_main:
     mrs x0,cntfrq_el0
-#ifdef TEST_WAKING
-    mov x1,#2
-#elif defined(TEST_PREEMPT)
-    mov x1,#1
-#else
-    mov x1,#0
-#endif
+    mov x1,#CTX_MODE
     bl ctx_init
     b load_first
 
@@ -63,14 +57,15 @@ ctx_entry:
     sample 0
 #ifdef TEST_PREEMPT
     bl ctx_count
+    cmp x0,#2
+    b.eq worker_c
     cbnz x0,worker_b
     bl ctx_arm
     b worker_a
 #else
 yield_loop:
-    bl ctx_count
-    cmp x0,#64
-    b.eq ctx_done
+    bl ctx_complete
+    cbnz w0,ctx_done
     dispatch 0
     sample 0
     b yield_loop
@@ -130,6 +125,7 @@ spin_\label\()_end:
 .endm
 worker a,1
 worker b,2
+worker c,3
 
 queue_irq:
     save_scratch
@@ -150,17 +146,16 @@ queue_irq:
     isb
     // ast_taken_kernel may suspend this call chain until a subsequent switch.
     bl ctx_irq_exit
-    cbz x0,continue_same
+    cbz x0,resume_irq
     sample 176
-    b resume_irq
-continue_same:
-    mov x0,#1
-    msr cntv_ctl_el0,x0
-    isb
 resume_irq:
     mov x0,sp
     bl ctx_returned
-    ldp x0,x1,[sp,#160]
+    cbz w0,1f
+    mov x0,#1
+    msr cntv_ctl_el0,x0
+    isb
+1:  ldp x0,x1,[sp,#160]
     msr elr_el1,x0
     msr spsr_el1,x1
     ldp x18,x30,[sp,#144]

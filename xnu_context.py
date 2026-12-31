@@ -1,7 +1,7 @@
 """QEMU-only ARM64 kernel context checks with the pinned XNU cswitch object."""
 import hashlib
 
-CASES = ('ctxpair','ctxirq','ctxwaking')
+CASES = ('ctxpair','ctxirq','ctxwaking','ctxfifo','ctxprio','ctxslice')
 # No external relocations are expected before the first return.
 FRAGMENTS = {
     'machine_load_context': (148,'a9cb549399cc7ad32eaa02a66a20dac77e4d7b08e1d593d0337877bd3a419ef6'),
@@ -26,7 +26,22 @@ def expected(case,hz):
     if case not in CASES or hz not in RATES:
         raise ValueError('Unknown thread context scenario')
     fields = dict(list(clocks('missinghz').items())[:10])
-    mode = {'ctxpair':0,'ctxirq':1,'ctxwaking':2}[case]
+    mode = CASES.index(case)
+    if case in ('ctxfifo','ctxprio','ctxslice'):
+        order = {'ctxfifo':'123'*20+'1', 'ctxprio':'13123121', 'ctxslice':'123'*3+'1'}[case]
+        sliced = case == 'ctxslice'
+        priority = case == 'ctxprio'
+        fields.update(cntfrq=hz,mode=mode,switches=len(order)-1,
+                      preemptions=6 if sliced else 0,
+                      checks_a=order.count('1'),checks_b=order.count('2'),checks_c=order.count('3'),
+                      dispatches=int(order) % (1<<64),ready=0 if priority else 2)
+        if sliced:
+            fields.update(owners=123123,returns=6,reasons=0x777777,resumed=3)
+        else:
+            fields.update(blocked=4 if priority else 0,awakened=2 if priority else 0,
+                          removed=int(priority),highq_plus_one=0 if priority else 32)
+        fields.update(pending_active=0,interrupts=0x1b1b1b1b1b1b if sliced else 0)
+        return fields
     fields.update(cntfrq=hz,mode=mode,switches=4 if mode else 64,
                   preemptions=2 if mode else 0,checks_a=3 if mode else 33,
                   checks_b=2 if mode else 32,returns=3 if mode else 0,

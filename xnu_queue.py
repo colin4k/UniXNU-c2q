@@ -32,6 +32,8 @@ def compile_queue(src,work,compile_arm,kernel):
     ast = (src/'osfmk/kern/ast.c').read_text()
     wait = (src/'osfmk/kern/waitq.c').read_text()
     common = (src/'osfmk/arm/cpu_common.c').read_text()
+    sched = (src/'osfmk/kern/sched_prim.c').read_text()
+    thread = (src/'osfmk/kern/thread.c').read_text()
     switch = [
         '#define C2Q_CONTEXT_PROBE 1',
         *unit,
@@ -40,6 +42,16 @@ def compile_queue(src,work,compile_arm,kernel):
         part(ast,'void\nast_on(ast_t reasons)', 'void\nast_context(thread_t thread)'),
         part(ast,'static void __attribute__((noinline, disable_tail_calls))\nthread_preempted_in_kernel',
              'void\nast_taken_user('),
+        # The fixture owns one processor with IRQs masked during queue operations.
+        '#undef thread_lock_assert\n#define thread_lock_assert(...) check(!ml_get_interrupts_enabled())',
+        '#undef pset_assert_locked\n#define pset_assert_locked(...) check(!ml_get_interrupts_enabled())',
+        '#undef SCHED_STATS_RUNQ_CHANGE\n#define SCHED_STATS_RUNQ_CHANGE(...)',
+        '#undef SCHED\n#define SCHED(name) name',
+        'static bitmap_t sched_preempt_pri[BITMAP_LEN(NRQS_MAX)];',
+        part(sched,'static void\npreempt_pri_init(void)', '#endif /* CONFIG_SCHED_TIMESHARE_CORE */'),
+        part(sched,'boolean_t\npriority_is_urgent(int priority)', '#endif /* CONFIG_SCHED_TIMESHARE_CORE */'),
+        part(thread,'void\nthread_set_runq_locked(', 'void\nthread_set_honor_qlimit('),
+        part(sched,'void\nrun_queue_init(', 'static bool\nrt_runq_enqueue('),
         (ROOT/'early/context.c').read_text(),
     ]
     (work/'switchcalls.c').write_text('\n'.join(switch))

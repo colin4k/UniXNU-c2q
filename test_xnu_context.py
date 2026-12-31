@@ -11,6 +11,12 @@ def record(case,hz):
     header = [0xfffffff00803b000,0xfffffff00800c000,13680,8,1,0,19200000,0,0,0x17000000,hz]
     if case=='ctxpair':
         return header + [0,64,0,33,32,0,0,0,0,0,0,0,0,0]
+    if case=='ctxfifo':
+        return header + [3,60,0,21,20,20,0x51f84ff3b31f84ff,2,0,0,0,32,0,0]
+    if case=='ctxprio':
+        return header + [4,7,0,4,2,2,13123121,0,4,2,1,0,0,0]
+    if case=='ctxslice':
+        return header + [5,9,6,4,3,3,1231231231,2,123123,6,0x777777,3,0,0x1b1b1b1b1b1b]
     waking = int(case=='ctxwaking')
     return header + [1+waking,4,2,3,2,3,2,112,3142,4,0x75,waking,0,0x1b1b1b]
 
@@ -49,6 +55,18 @@ class ThreadContext(unittest.TestCase):
             words[index] = value
             with self.assertRaisesRegex(ValueError,field):
                 verify(serial(words),'ctxwaking',19200000)
+
+    def test_run_queue_evidence(self):
+        # Same visit counts with different order must fail independently of totals.
+        for case,index,value,field in [
+                ('ctxprio',17,12132131,'dispatches'),('ctxprio',18,1,'ready'),
+                ('ctxprio',20,1,'awakened'),('ctxprio',21,0,'removed'),
+                ('ctxfifo',22,0,'highq_plus_one'),('ctxslice',19,123132,'owners'),
+                ('ctxslice',20,5,'returns'),('ctxslice',21,0x777757,'reasons')]:
+            words = record(case,19200000)
+            words[index] = value
+            with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),case,19200000)
 
     @unittest.skipUnless((OBJS/'cswitch.o').exists(),'run diagnostic_sources.py --entry')
     def test_object_integrity(self):
