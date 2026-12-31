@@ -1,0 +1,176 @@
+// QEMU EL1 only. No extension of the register set to full user SIMD state.
+.balign 16
+load_first:
+#include "machine_load_context.inc"
+.balign 32
+.global Switch_context
+Switch_context:
+swap_threads:
+#include "Switch_context.inc"
+
+// Capture the live callee-saved register set without using a C prologue.
+.macro sample depth
+    sub sp,sp,#160
+    stp x19,x20,[sp]
+    stp x21,x22,[sp,#16]
+    stp x23,x24,[sp,#32]
+    stp x25,x26,[sp,#48]
+    stp x27,x28,[sp,#64]
+    str x29,[sp,#80]
+    .irp n,8,9,10,11,12,13,14,15
+    str d\n,[sp,#(88+8*(\n-8))]
+    .endr
+    mrs x3,fpcr
+    str x3,[sp,#152]
+    mov x1,sp
+    mov x2,#\depth
+    bl ctx_sample
+    ldp x19,x20,[sp]
+    ldp x21,x22,[sp,#16]
+    ldp x23,x24,[sp,#32]
+    ldp x25,x26,[sp,#48]
+    ldp x27,x28,[sp,#64]
+    ldr x29,[sp,#80]
+    .irp n,8,9,10,11,12,13,14,15
+    ldr d\n,[sp,#(88+8*(\n-8))]
+    .endr
+    add sp,sp,#160
+.endm
+
+.macro dispatch irq
+    mov x0,#\irq
+    bl ctx_next
+    mov x2,x0
+    mov x1,xzr
+    mrs x0,tpidr_el1
+    bl swap_threads
+.endm
+
+queue_main:
+    mrs x0,cntfrq_el0
+#ifdef TEST_WAKING
+    mov x1,#2
+#elif defined(TEST_PREEMPT)
+    mov x1,#1
+#else
+    mov x1,#0
+#endif
+    bl ctx_init
+    b load_first
+
+.global ctx_entry
+ctx_entry:
+    sample 0
+#ifdef TEST_PREEMPT
+    bl ctx_count
+    cbnz x0,worker_b
+    bl ctx_arm
+    b worker_a
+#else
+yield_loop:
+    bl ctx_count
+    cmp x0,#64
+    b.eq ctx_done
+    dispatch 0
+    sample 0
+    b yield_loop
+#endif
+ctx_done:
+    bl ctx_report
+    adr x19,results
+    mov x25,#0x080b0000
+    b finished_irq
+
+.macro save_scratch
+    stp x0,x1,[sp,#-176]!
+    stp x2,x3,[sp,#16]
+    stp x4,x5,[sp,#32]
+    stp x6,x7,[sp,#48]
+    stp x8,x9,[sp,#64]
+    stp x10,x11,[sp,#80]
+    stp x12,x13,[sp,#96]
+    stp x14,x15,[sp,#112]
+    stp x16,x17,[sp,#128]
+    stp x18,x30,[sp,#144]
+.endm
+
+// The polling loops never yield. Separate PC ranges and condition flags
+// make it possible to check which interrupted context was restored.
+.macro worker label, number
+worker_\label:
+    .irp n,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,30
+    mov x\n,#(256*\number+\n)
+    .endr
+    adr x1,ctx_stop
+    mov x2,#0
+    mov x0,#(\number<<28)
+    msr nzcv,x0
+    mov x0,#1
+    msr cntv_ctl_el0,x0
+    isb
+    msr daifclr,#2
+.global spin_\label
+spin_\label:
+    add x2,x2,#1
+    ldr x0,[x1]
+    cbz x0,spin_\label
+.global spin_\label\()_end
+spin_\label\()_end:
+    msr daifset,#2
+    isb
+    save_scratch
+    mrs x0,nzcv
+    str x0,[sp,#168]
+    mov x0,sp
+    bl ctx_completed
+    add sp,sp,#176
+    dispatch 0
+    sample 0
+    b ctx_done
+.endm
+worker a,1
+worker b,2
+
+queue_irq:
+    save_scratch
+    mrs x0,elr_el1
+    mrs x1,spsr_el1
+    stp x0,x1,[sp,#160]
+    bl timer_pending
+    cbz w0,timer_failed
+    mrs x0,icc_iar1_el1
+    and x0,x0,#0xffffff
+    msr cntv_ctl_el0,xzr
+    isb
+    mov x1,sp
+    bl ctx_interrupt
+    dsb sy
+    mov x1,#27
+    msr icc_eoir1_el1,x1
+    isb
+    // ast_taken_kernel may suspend this call chain until a subsequent switch.
+    bl ctx_irq_exit
+    cbz x0,continue_same
+    sample 176
+    b resume_irq
+continue_same:
+    mov x0,#1
+    msr cntv_ctl_el0,x0
+    isb
+resume_irq:
+    mov x0,sp
+    bl ctx_returned
+    ldp x0,x1,[sp,#160]
+    msr elr_el1,x0
+    msr spsr_el1,x1
+    ldp x18,x30,[sp,#144]
+    ldp x16,x17,[sp,#128]
+    ldp x14,x15,[sp,#112]
+    ldp x12,x13,[sp,#96]
+    ldp x10,x11,[sp,#80]
+    ldp x8,x9,[sp,#64]
+    ldp x6,x7,[sp,#48]
+    ldp x4,x5,[sp,#32]
+    ldp x2,x3,[sp,#16]
+    ldp x0,x1,[sp],#176
+    eret

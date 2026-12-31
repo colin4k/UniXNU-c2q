@@ -29,7 +29,22 @@ def compile_queue(src,work,compile_arm,kernel):
         (ROOT/'early/queue_probe.c').read_text(),
     ]
     (work/'callouts.c').write_text('\n'.join(unit))
+    ast = (src/'osfmk/kern/ast.c').read_text()
+    wait = (src/'osfmk/kern/waitq.c').read_text()
+    common = (src/'osfmk/arm/cpu_common.c').read_text()
+    switch = [
+        '#define C2Q_CONTEXT_PROBE 1',
+        *unit,
+        part(common,'ast_t *\nast_pending(void)', 'cpu_type_t\nslot_type('),
+        part(wait,'bool\nwaitq_wait_possible(', '__startup_func\nstatic void\nwaitq_bootstrap('),
+        part(ast,'void\nast_on(ast_t reasons)', 'void\nast_context(thread_t thread)'),
+        part(ast,'static void __attribute__((noinline, disable_tail_calls))\nthread_preempted_in_kernel',
+             'void\nast_taken_user('),
+        (ROOT/'early/context.c').read_text(),
+    ]
+    (work/'switchcalls.c').write_text('\n'.join(switch))
     for name,path,language in [('callouts',work/'callouts.c','c'),
+                               ('switchcalls',work/'switchcalls.c','c'),
                                ('heap',src/'libkern/c++/priority_queue.cpp','c++')]:
         flags = ['-std=c++17','-fno-rtti','-fno-exceptions'] if language=='c++' else []
         compile_arm(*kernel,*flags,'-E','-P',path,'-o',name+'.i')

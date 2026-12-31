@@ -1,0 +1,45 @@
+"""QEMU-only ARM64 kernel context checks with the pinned XNU cswitch object."""
+import hashlib
+
+CASES = ('ctxpair','ctxirq','ctxwaking')
+# No external relocations are expected before the first return.
+FRAGMENTS = {
+    'machine_load_context': (148,'a9cb549399cc7ad32eaa02a66a20dac77e4d7b08e1d593d0337877bd3a419ef6'),
+    'Switch_context': (232,'45130948a5dde072842e10760f29fb57c738ed2d8fd3f821b0814cfd3d407d53'),
+}
+
+
+def routines(data):
+    from xnu_platform import fragment
+    pieces = {}
+    for name,(length,digest) in FRAGMENTS.items():
+        code = fragment(data,'_'+name,0,[(0,length)],0)
+        if hashlib.sha256(code).hexdigest()!=digest:
+            raise ValueError('Unexpected switch layout '+name)
+        pieces[name] = code
+    return pieces
+
+
+def expected(case,hz):
+    from xnu_identify import expected as clocks
+    from xnu_timer import RATES
+    if case not in CASES or hz not in RATES:
+        raise ValueError('Unknown thread context scenario')
+    fields = dict(list(clocks('missinghz').items())[:10])
+    mode = {'ctxpair':0,'ctxirq':1,'ctxwaking':2}[case]
+    fields.update(cntfrq=hz,mode=mode,switches=4 if mode else 64,
+                  preemptions=2 if mode else 0,checks_a=3 if mode else 33,
+                  checks_b=2 if mode else 32,returns=3 if mode else 0,
+                  resumed=2 if mode else 0,owners=112 if mode else 0,
+                  order=3142 if mode else 0,callbacks=4 if mode else 0,
+                  reasons=0x75 if mode else 0,deferred=int(mode==2),
+                  pending_active=0,interrupts=0x1b1b1b if mode else 0)
+    return fields
+
+
+def verify(text,case,hz):
+    from xnu_cold import parse_record
+    fields = expected(case,hz)
+    for key,value in parse_record(text,fields):
+        if value!=fields[key]:
+            raise ValueError(f'{case} unexpected {key} {value:#x}, expected {fields[key]:#x}')

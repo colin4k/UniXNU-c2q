@@ -122,7 +122,8 @@ def verify(text, fault):
             raise ValueError(f'Unexpected {name} in cold boot record: {value:#x}')
 
 
-def build(platform=False,identify=False,timer=False,queue=False):
+def build(platform=False,identify=False,timer=False,queue=False,context=False):
+    queue = queue or context
     timer = timer or queue
     identify = identify or timer
     platform = platform or identify
@@ -187,6 +188,18 @@ SECTIONS {
             if name=='irqrun':
                 flags.append('-DTEST_RUNNING')
             labels.append((name,lab.BASE,flags))
+    if context:
+        import xnu_context as ctx
+        source = source.replace('#include "context.S"',(ROOT/'early/context.S').read_text())
+        fragments.update(ctx.routines((OBJS/'cswitch.o').read_bytes()))
+        for name in ctx.CASES:
+            flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER',
+                     '-DTEST_QUEUE','-DTEST_CONTEXT']
+            if name!='ctxpair':
+                flags.append('-DTEST_PREEMPT')
+            if name=='ctxwaking':
+                flags.append('-DTEST_WAKING')
+            labels.append((name,lab.BASE,flags))
     # Keep the ELF headers out of QEMU's address space and all code in virt RAM.
     (OUT/'cold.ld').write_text(f'ENTRY(_start)\nSECTIONS {{ . = {RAM:#x}; .text : {{ *(.text) }} }}\n')
     zig = [sys.executable,'-m','ziglang']
@@ -200,7 +213,8 @@ SECTIONS {
             script = OUT/'identify.ld'
             extra = [OBJS/'dt_view.elf.o',OBJS/'id_view.elf.o']
         if '-DTEST_QUEUE' in flags:
-            extra.extend([OBJS/'callouts.elf.o',OBJS/'heap.elf.o'])
+            unit = 'switchcalls.elf.o' if '-DTEST_CONTEXT' in flags else 'callouts.elf.o'
+            extra.extend([OBJS/unit,OBJS/'heap.elf.o'])
         variant = source
         for key,data in inputs.items():
             rows = ['.byte '+','.join(map(str,data[i:i+32])) for i in range(0,len(data),32)]
@@ -224,5 +238,6 @@ if __name__=='__main__':
     parser.add_argument('--identify',action='store_true')
     parser.add_argument('--timer',action='store_true')
     parser.add_argument('--queue',action='store_true')
+    parser.add_argument('--context',action='store_true')
     args = parser.parse_args()
-    build(args.platform,args.identify,args.timer,args.queue)
+    build(args.platform,args.identify,args.timer,args.queue,args.context)

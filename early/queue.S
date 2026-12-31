@@ -9,6 +9,9 @@ queue_failed:
 __queue_element_linkage_invalid:
     b timer_failed
 
+#ifdef TEST_CONTEXT
+#include "context.S"
+#else
 queue_main:
     mov x0,x21
 #ifdef TEST_RUNNING
@@ -79,3 +82,4 @@ queue_irq:
     ldp x2,x3,[sp,#16]
     ldp x0,x1,[sp],#160
     eret
+#endif

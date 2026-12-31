@@ -6,7 +6,9 @@
 
 [GICv3 与虚拟定时器实验](XNU.md#gicv3-与虚拟定时器实验) 在 QEMU 以 19.2 MHz 和 62.5 MHz 两种计数频率运行 XNU 的 setPop，验证中断 27 的触发、屏蔽后恢复和再次触发。GIC 初始化和中断入口由测试程序提供。
 
-[定时器队列实验](XNU.md#定时器队列实验) 将中断交给 XNU 的 rtclock_intr 和 timer_intr，验证到期回调、触发前移除事件和处理器定时器的截止时间选择。使用单核测试环境，未运行完整调度器或在手机上启动内核。
+[定时器队列实验](XNU.md#定时器队列实验) 将中断交给 XNU 的 rtclock_intr 和 timer_intr，验证到期回调、触发前移除事件和处理器定时器的截止时间选择。
+
+[ARM64 线程切换实验](XNU.md#arm64-线程切换实验) 在单核 QEMU 中运行 XNU 的 machine_load_context、Switch_context 和 ast_taken_kernel，覆盖主动切换、定时器请求抢占和唤醒期间的抢占延迟。测试程序在两个线程间选择下一项。尚未运行完整调度器或在手机上启动内核。
 
 [Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
 

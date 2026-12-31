@@ -10,13 +10,13 @@
 python3 -m pip install ziglang==0.13.0 unicorn==2.1.4 pefile==2024.8.26
 python3 build_board.py
 python3 diagnostic_sources.py --entry
-python3 xnu_cold.py --platform --identify --timer --queue
+python3 xnu_cold.py --platform --identify --timer --queue --context
 sh early/build.sh --xnu
 sh build.sh
-python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --bios-dir /usr/share/seabios
+python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --context --bios-dir /usr/share/seabios
 ~~~
 
-首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`、`--platform`、`--identify`、`--timer` 和 `--queue`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
+首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`、`--platform`、`--identify`、`--timer`、`--queue` 和 `--context`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
 
 ## 补丁依赖
 
@@ -200,6 +200,36 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 ### 实验边界
 
 [单核测试环境](early/queue_env.h) 提供模拟的处理器对象和锁状态检查，要求 IRQ 已被屏蔽。测试关闭跟踪和调度统计，遇到未支持的重扫描、锁冲突和空闲定时器路径会停止。cpu_int_state 为空，走无保存现场的内核路径。事件 4 只使用时间片槽及测试回调，未切换线程。尚未验证公开取消接口、并发取消、跨核迁移、真实锁竞争或用户态抢占。上述数字只说明此测试环境下的执行顺序，不能用作真机延迟指标。
+
+## ARM64 线程切换实验
+
+构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。三个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
+
+| 用例 | 运行过程 | 每次启动的判据 |
+| --- | --- | --- |
+| ctxpair | A 和 B 交替主动交出 CPU，共 32 个往返 | 64 次切换，A 的上下文检查 33 次，B 检查 32 次 |
+| ctxirq | A 和 B 各运行一个不主动让出 CPU 的循环，定时器中断请求切换 | 3 次中断，2 次中断触发的切换，另有 2 次主动切换以恢复现场并收尾 |
+| ctxwaking | 第一次中断额外模拟 A 处于 TH_WAIT 与 TH_WAKING 状态 | 第一次不切换，只消耗紧急标志。恢复运行状态并清理测试请求后，后两次中断触发切换 |
+
+### 执行了哪些 XNU 代码
+
+[入口构建器](xnu_entry.py) 使用同一组 genassym 结构偏移编译 arm64/cswitch.s。[上下文检查器](xnu_context.py) 从 Mach-O 提取 machine_load_context 的 148 字节和 Switch_context 的 232 字节，检查重定位和固定版本指令摘要。两个函数均执行至返回。使用无 continuation 的切换路径。
+
+[测试环境](early/context.c) 以 XNU 头文件中的 struct thread 和 arm_kernel_context_t 创建两个静态对象。两者共享一个 CPU 数据区和一个处理器对象，各有独立的 6 KiB 测试栈。只填写当前路径需要的字段。每次装入或恢复上下文时，[汇编探针](early/context.S) 采集 x19 至 x29、d8 至 d15 和 FPCR。通用寄存器和浮点寄存器的校验值会随恢复次数递增，用来发现重复装入初始状态的错误。同时核对栈边界标记、SP、前一个线程、当前 CPU 与处理器记录的活动线程、TPIDR_EL1、TPIDR_EL0、TPIDRRO_EL0 和 CONTEXTIDR_EL1。
+
+### 定时器如何触发切换
+
+1. 2 ms 时，A 处理回调 3 和 1。基础抢占用例继续执行 A。唤醒对照组调用 XNU 的 waitq_wait_possible 检查 TH_WAKING 分支。探针验证 AST_URGENT 已消耗而 AST_PREEMPT 仍在，再显式清除测试请求。
+2. 4 ms 时，处理器时间片回调 4 通过 ast_on 设置 AST_PREEMPT、AST_QUANTUM 和 AST_URGENT。中断应答完成后，探针调用 XNU 的 ast_taken_kernel。该函数检查并消耗请求，经过 thread_preempted_in_kernel 进入测试版 thread_block_reason，随后由 Switch_context 保存 A 的内核调用栈并进入 B。
+3. 8 ms 时，B 处理回调 2。测试回调发出 AST_PREEMPT 和 AST_URGENT。切回 A 后，A 从此前暂停的内核调用链返回。A 再主动切换给 B，使 B 也能恢复并执行 eret。最后 B 主动切回 A 完成核对。
+
+IRQ 入口额外保存 x0 至 x18、x30、ELR_EL1 和 SPSR_EL1。在两个不同的循环地址范围内检查返回 PC、条件标志、栈和线程标记。主机核对 25 个串口字段，包括三次中断的线程顺序 A、A、B，回调顺序 3、1、4、2，以及两个抢占原因的组合值 0x75。日志示例为 `out/ctxwaking-19200000-512.log`。
+
+本地六种组合各包括十次重复启动，累计 1,440 次切换，其中 80 次由中断触发，另记录 120 次中断返回、20 次唤醒延迟和 1,500 次上下文检查。额外在四份临时测试副本中分别改动第一次主动切换后的 x19、d9、FPCR 或 TPIDRRO_EL0。四份副本均被拒绝。这些故障注入副本不随仓库分发。
+
+### 实验边界
+
+XNU 提供了上下文装入、寄存器切换、计时器队列、内核 AST 标志处理及抢占条件判断。测试代码提供中断入口、静态线程对象、定时器回调和 thread_block_reason 的双线程选择逻辑。没有调用完整的线程创建、运行队列选择、地址空间切换或用户态异常返回流程。这里检查的是 ARM64 内核调用约定涉及的浮点寄存器部分，未验证完整用户态 SIMD 状态。下一步可将固定交替选择替换为经过隔离验证的 XNU 运行队列选择代码。
 
 ## 完整内核仍需的工作
 
