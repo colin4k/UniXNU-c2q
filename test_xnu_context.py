@@ -17,6 +17,14 @@ def record(case,hz):
         return header + [13,5,0,3,1,2,123131,12,1,1,0,48,0,0x1b1b]
     if case=='ctxtietimeout':
         return header + [14,5,0,3,1,2,123131,22,0,2,1,48,0,0x1b1b]
+    if case=='ctxhash':
+        return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
+    if case=='ctxrefault':
+        return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    if case=='ctxktask':
+        return header + [31,0,0,1,0,32,10,1,2,81,95,0xffffffff,5,12]
+    if case=='ctxktaskvm':
+        return header + [32,0,0,1,0,32,11,2,1,79,10,0xffffffff,5,17]
     if case=='ctxzone':
         return header + [26,0,0,1,0,32,6,220,4,4,2,0xffffffff,5,8]
     if case=='ctxmap':
@@ -166,6 +174,28 @@ class ThreadContext(unittest.TestCase):
             words[index] = value
             with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
                 verify(serial(words),case,19200000)
+
+    def test_hash_and_refault_evidence(self):
+        for case,index,value,field in [
+                ('ctxhash',18,12,'chain'),('ctxhash',19,0,'hash_lookups'),
+                ('ctxhash',20,9,'list_hits'),('ctxhash',21,1,'internal_remaining'),
+                ('ctxrefault',17,8,'grabs'),('ctxrefault',18,1,'serviced'),
+                ('ctxrefault',19,2,'zero_fills'),('ctxrefault',21,5,'installs')]:
+            words = record(case,19200000)
+            words[index] = value
+            with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),case,19200000)
+
+    def test_kernel_task_evidence(self):
+        for case,index,value,field in [
+                ('ctxktask',18,2,'tasks'),('ctxktask',19,0,'initial_refs'),
+                ('ctxktask',20,31,'priority'),('ctxktask',21,63,'max_priority'),
+                ('ctxktaskvm',17,12,'grabs'),('ctxktaskvm',18,1,'serviced'),
+                ('ctxktaskvm',19,2,'zero_fills'),('ctxktaskvm',24,12,'data_aborts')]:
+            words = record(case,62500000)
+            words[index] = value
+            with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),case,62500000)
 
     def test_demand_fault_evidence(self):
         for index,value,field in [(17,6,'grabs'),(18,2,'serviced'),(19,0,'zero_fills'),

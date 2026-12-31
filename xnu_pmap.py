@@ -91,6 +91,7 @@ def boot_unit(src):
         part(maps,'#define vm_map_entry_create(map)', '#define vm_map_copy_entry_dispose('),
         part(maps,'boolean_t\nvm_map_lookup_entry(', 'boolean_t\nvm_map_lookup_entry_or_next('),
         (EARLY/'map_probe.c').read_text(),
+        (EARLY/'hash_api.h').read_text(),
         (EARLY/'fault_env.h').read_text(),
         part((vm/'vm_resident.c').read_text(),'void\nvm_page_zero_fill(', '/*\n *\tvm_page_part_copy:'),
         part(fault,'static void\nvm_fault_cs_clear(', '/*\n * Enqueues the given page'),

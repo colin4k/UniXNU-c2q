@@ -203,7 +203,7 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 
 ## ARM64 线程切换实验
 
-构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。29 个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
+构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。33 个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
 
 | 用例 | 运行过程 | 每次启动的判据 |
 | --- | --- | --- |
@@ -236,6 +236,10 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 | ctxzone | 顺次耗尽对象、映射、条目和空洞四类空间，再各释放和复用一个槽位 | 合计 220 个槽位，4 次预期分配失败，4 次指定槽位复用，2 类内嵌位图 |
 | ctxmap | 分别启用和关闭空洞链表，交错插入及删除条目 | 12 次插入、12 次删除、416 次边界查找，最多 4 个空洞 |
 | ctxfault | 读取未映射地址，处理异常后重试原指令，再测试只读保护和撤销 | 1 次按需处理，1 次清零，写入异常低七位为 0x4f，共 7 次取页和 11 次预期异常 |
+| ctxhash | 两个对象的 13 个页描述符落入同一哈希桶，交错移除 | 13 次哈希查找，降到阈值后 10 次链表命中，内部驻留页计数归零 |
+| ctxrefault | 写入标记后只撤销映射，保留驻留页，再次读取 | 两次缺页使用同一页框，清零一次，7 次取页，13 次预期异常 |
+| ctxktask | 通过 task_init 创建第一个任务并交接 kernel_map | 1 个活动任务，2 个初始引用，基础优先级 81，最高优先级 95 |
+| ctxktaskvm | 在活动内核任务的映射表上执行两次读缺页 | 11 次取页，10 次安装和撤销映射，1 次清零，17 次预期异常 |
 
 ### 执行了哪些 XNU 代码
 
@@ -334,7 +338,7 @@ ctxwake 和 ctxequal 使用 XNU 的 sched_traditional_processor_csw_check 判断
 
 ### XNU 物理页初始化与线程栈分配
 
-[构建脚本](xnu_queue.py) 从固定版本的 osfmk/arm/pmap/pmap.c 和 osfmk/vm/vm_resident.c 提取函数，使用 XNU 头文件独立编译为 resident.elf.o。ctxresident、ctxreslow、ctxresstack 和下文七个页表实验均链接该对象。[汇编入口](early/context.S) 将调用切换到启动页表的内核高地址别名，使空闲队列头能由 XNU 的 vm_page_pack_ptr 表示。返回调度器时仍使用原来的恒等映射。整个过程保留 MMU，屏蔽 IRQ。
+[构建脚本](xnu_queue.py) 从固定版本的 osfmk/arm/pmap/pmap.c 和 osfmk/vm/vm_resident.c 提取函数，使用 XNU 头文件独立编译为 resident.elf.o。ctxresident、ctxreslow、ctxresstack 和下文十一个页表实验均链接该对象。[汇编入口](early/context.S) 将调用切换到启动页表的内核高地址别名，使空闲队列头能由 XNU 的 vm_page_pack_ptr 表示。返回调度器时仍使用原来的恒等映射。整个过程保留 MMU，屏蔽 IRQ。
 
 **启动内存布局**。测试范围为 QEMU 物理地址 `[0x401fe000, 0x40220000)`，共 34 个 4 KiB 页。上限只用于约束此实验。初始化前先向前两页写入 0xa5，检查 XNU 能否重新初始化元数据。
 
@@ -355,7 +359,7 @@ ctxwake 和 ctxequal 使用 XNU 的 sched_traditional_processor_csw_check 判断
 
 ### XNU 内核页表映射与反向映射
 
-[构建脚本](xnu_pmap.py) 提取固定版本 ARM pmap.c 和 pmap_data.c 中的映射、移除和反向映射函数。七个场景各使用 32 个可分配页框。测试程序从中取出两页，建立 L2 和 L3 表，并将它们接入 TTBR1 指向的启动页表。XNU 的 pmap_enter 和 pmap_remove 负责 64 页测试窗口内的末级页表项。页表扩展、用户地址空间和多核同步没有覆盖。
+[构建脚本](xnu_pmap.py) 提取固定版本 ARM pmap.c 和 pmap_data.c 中的映射、移除和反向映射函数。十一个场景各使用 32 个可分配页框。测试程序从中取出两页，建立 L2 和 L3 表，并将它们接入 TTBR1 指向的启动页表。XNU 的 pmap_enter 和 pmap_remove 负责 64 页测试窗口内的末级页表项。页表扩展、用户地址空间和多核同步没有覆盖。
 
 [映射检查](early/pmap_probe.c) 每次操作后遍历整个窗口，验证 pmap_vtophys 对已映射页末字节和空洞的查询结果，再由页表项反查物理页的映射记录。对新映射还检查访问标志、不可执行位及物理页属性。[单核适配代码](early/pmap_env.h) 在屏蔽 IRQ 时跟踪锁状态，预留两个反向映射节点。XNU 决定需要失效的范围，适配代码逐页执行 TLBI VAAE1IS。
 
@@ -378,7 +382,7 @@ ctxvmboot 通过上述路径为四页连续虚拟地址提供存储。[初始化
 
 ### Zone 分配、映射查找与按需清零
 
-构建和运行时使用文首的 `--context` 命令。三个场景均先执行前述初始化，各自启动独立的 QEMU 实例。日志示例为 `out/ctxzone-19200000-512.log`、`out/ctxmap-19200000-512.log` 和 `out/ctxfault-19200000-512.log`。
+构建和运行时使用文首的 `--context` 命令。ctxzone、ctxmap 和 ctxfault 均先执行前述初始化，各自启动独立的 QEMU 实例。日志示例为 `out/ctxzone-19200000-512.log`、`out/ctxmap-19200000-512.log` 和 `out/ctxfault-19200000-512.log`。
 
 #### 非缓存分配与回收
 
@@ -396,13 +400,41 @@ ctxvmboot 通过上述路径为四页连续虚拟地址提供存储。[初始化
 
 1. [测试入口](early/context.c) 在专用地址 `0xfffffff100010000` 建立一个匿名只读条目。该虚拟地址最初没有末级页表项。
 2. [同步异常向量](early/context.S) 核对异常级别、指令位置、访存地址、读取方向及三级翻译故障码。只有指定的 LDR 可以进入按需处理分支，重复进入会失败。
-3. 处理分支通过 vm_page_grab 取得一页，先将整页写成 0xa5。[缺页探针](early/fault_probe.c) 核对条目与对象，关联页描述符，调用 vm_fault_zero_page、vm_page_zero_fill 和 vm_fault_pmap_enter。XNU 经 pmap_enter_options_check 建立只读映射，测试程序复查反向映射。
+3. 首次缺页时，测试程序通过 vm_page_grab 取得一页，先将整页写成 0xa5。[缺页探针](early/fault_probe.c) 核对条目与对象，使用 vm_page_lookup 确认未命中，再经 vm_page_insert 关联页描述符，调用 vm_fault_zero_page、vm_page_zero_fill 和 vm_fault_pmap_enter。XNU 经 pmap_enter_options_check 建立只读映射，测试程序复查反向映射。
 4. ERET 返回原指令。首次读取必须得到零，随后检查整页。通过物理地址别名改写首字后，第二次读取须得到新值且不再缺页。通过只读地址写入应触发权限异常，撤销后读取应重新触发翻译异常。
 5. 清理对象队列、映射条目和元数据，检查全部页框已归还。11 次预期异常包括四次保护页检查、五次撤销后读取、一次可恢复缺页和一次只读写入。
 
-这个路径覆盖单核、单页和无后备存储的读取。[适配层](early/fault_env.h) 通过恒等映射清零物理页。测试程序负责同步异常分发、对象与驻留页关联及清理。尚未接入完整 vm_fault_internal、驻留页哈希表、写时复制、外部分页器或 kernel_task。这里的异常地址仅适用于 QEMU。
+这个路径覆盖单核、单页和无后备存储的读取。[适配层](early/fault_env.h) 通过恒等映射清零物理页。测试程序负责同步异常分发和选择处理分支。对象内的插入、查找和删除使用下文的驻留页代码。尚未接入完整 vm_fault_internal、写时复制或外部分页器。这里的异常地址仅适用于 QEMU。
 
 另在临时镜像中逐项破坏释放计数、满页队列、区间右边界、空洞起点、物理页清零和故障映射地址。六次均得到 `0xbad`，同样构建的三个未修改场景通过。临时镜像不随仓库分发。
+
+### 驻留页哈希与内核任务
+
+复测仍使用文首带 `--context` 的构建及运行命令。可在 `out/ctxhash-19200000-512.log` 和 `out/ctxktaskvm-62500000-512.log` 查看串口记录。[主机校验器](xnu_context.py) 按场景逐项核对 25 个字段。各场景独立启动，不复用前一次运行的页表或任务状态。
+
+#### 驻留页归属与哈希冲突
+
+[构建器](xnu_queue.py) 从 vm_resident.c 提取 vm_page_insert、vm_page_insert_internal、vm_page_lookup、vm_page_remove 和 vm_page_remove_internal。已建立的 64 个哈希桶和 4 组桶锁存储由 vm_page_bootstrap 分配。[单核适配](early/hash_env.h) 记录锁的获取、归属与释放，测试范围限于无分页器、不可清除且未绑定账本的内部对象。
+
+[ctxhash](early/hash_probe.c) 在第一个对象中按 64 页的跨度插入 12 页，再为第二个对象插入偏移为零的页。两个对象的零偏移页具有相同的哈希桶编号。每次修改后遍历全部桶，比较页描述符集合和内部驻留页计数，检查重复节点、断链和残留节点。
+
+固定版本的 vm_page_lookup 会先看对象的提示页和相邻页。测试在逐页查找前清除提示，要求第一个对象的 12 次命中和一次未命中都实际取得桶锁。移除链中和链尾的两个节点后，第一个对象还剩 10 页。再次查找这 10 页应全部命中且不再获取桶锁。此时第一个对象的零偏移应查不到，第二个对象的零偏移仍应命中。清空后两个对象的队列、提示页和驻留计数都应恢复初始状态。
+
+#### 再次缺页时保留数据
+
+ctxrefault 在首次读取后通过物理别名写入 `0x1234`，再用 pmap_remove 只移除虚拟地址翻译。第二次读缺页不向处理程序传入新页框。处理程序必须通过 vm_page_lookup 找回同一描述符，重新建立只读映射。ERET 重试后要求读回 `0x1234`，检查物理页号未变且清零计数仍为 1。最后撤销映射，依次执行 vm_page_remove 和 vm_page_release。这个实验验证了驻留页的复用，未涉及磁盘换入。
+
+#### 第一个内核任务
+
+[任务构建器](xnu_task.py) 分开编译 BSD 和 Mach 的私有头文件。BSD 目标文件提供 struct proc 的尺寸、对齐、proc_get_task_raw、task_get_proc_raw 和 task_ref_hold_proc_task_struct。Mach 目标文件使用 struct task 的真实布局，执行 task_init、task_zone_init、task_ref_init、task_ref_count_init 和 task_create_internal。
+
+[任务探针](early/task_probe.c) 为前述 VM 元数据映射四页，再预留四页作为 proc 与 task 的共同存储。检查两者往返寻址和对齐、进程持有标志、任务队列正反向链接、初始引用计数、64 位标志、空线程队列和内核优先级。task_init 释放最初的可分页映射表并将 kernel_task 的 map 字段换为预建的 kernel_map。两张映射表共用实验的内核 pmap。
+
+ctxktaskvm 在该任务仍活动时，直接在其 map 中挂入一个匿名只读条目，重复 ctxrefault 的两次缺页、只读保护和解除映射检查。任务探针确认条目已清空且引用计数未变，随后移除实验任务并归还映射表。17 次异常包括 4 次保护页访问、10 次撤销后读取、2 次可恢复缺页和 1 次只读写入。测试结束时 32 个页框均已归还。
+
+**实验边界**。[任务适配层](early/task_env.h) 只支持无父任务的启动路径。proc_task 分配使用固定存储，任务引用组日志关闭。锁、计数器、账本、资源组、进程只读元数据、IPC 初始化及启用等服务由测试程序提供或记录调用顺序。没有建立可用的 Mach 端口空间，也没有启动 BSD 进程、把调度线程绑定到该任务或调用完整的 task_terminate。这里没有执行从内核入口连续运行至用户空间的启动流程。
+
+另对临时镜像分别注入七项错误，包括断开哈希链、查找时忽略对象、丢失提示页、再次缺页时清零、丢失内核映射表、未激活任务和遗漏进程持有标志。七份镜像均返回 `0xbad`。未修改的四个场景均通过。故障镜像不随仓库分发。
 
 ### 双线程定时器如何触发切换
 
@@ -416,7 +448,7 @@ IRQ 入口额外保存 x0 至 x18、x30、ELR_EL1 和 SPSR_EL1。在两个不同
 
 ctxslice 单独使用处理器的 RUNNING_TIMER_QUANTUM 槽。测试回调每次将绝对截止时间推进 2 ms，第六次到期后清空时间片槽。XNU 的 running_timers_expire 和 timer_resync_deadlines 负责检查到期和重新设置定时器。每次回调都请求 AST_PREEMPT、AST_QUANTUM 和 AST_URGENT，累计原因应为 0x777777。前三次中断完成一轮抢占后，A 恢复之前暂停的调用栈，重新启用定时器并经 eret 继续循环。第二轮结束后，三个线程各完成一次主动交接，让所有暂停的中断处理路径返回。
 
-本地在两种频率下将 29 个场景各重复十次，共启动 580 次，完成 5,640 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
+本地在两种频率下将 33 个场景各重复十次，共启动 660 次，完成 5,640 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
 
 ### 实验边界
 

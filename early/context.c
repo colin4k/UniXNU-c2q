@@ -19,7 +19,7 @@ enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_
                 CTX_EVENT, CTX_ONE, CTX_IDLE, CTX_CANCEL, CTX_LATE,
                 CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK,
                 CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK, CTX_PMAP, CTX_PVALIAS, CTX_PMAPSTACK,
-                CTX_VMBOOT, CTX_ZONE, CTX_MAP, CTX_FAULT };
+                CTX_VMBOOT, CTX_ZONE, CTX_MAP, CTX_FAULT, CTX_HASH, CTX_REFAULT, CTX_KTASK, CTX_KTASKVM };
 _Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
 static struct slot slots[3];
@@ -173,7 +173,7 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_FAULT);
+    check(which <= CTX_KTASKVM);
     scenario = which;
     native_pmap = scenario >= CTX_PMAP;
     if (scenario == CTX_RESSTACK || native_pmap) {
@@ -520,18 +520,27 @@ enum { DEMAND_SLOT = 16 };
 #define DEMAND_VA (PROBE_VA+DEMAND_SLOT*PROBE_PAGE)
 static uintptr_t demand_pa;
 static unsigned serviced;
+
+static bool refault_case(void)
+{
+    return scenario == CTX_REFAULT || scenario == CTX_KTASKVM;
+}
+
 extern uint64_t probe_demand_load(uintptr_t);
 
 // Called from the synchronous vector, only at the deliberate faulting LDR.
 void resolve_probe_load(uintptr_t addr)
 {
-    check(scenario == CTX_FAULT && addr == DEMAND_VA && !serviced);
+    check(addr == DEMAND_VA && !leaves[DEMAND_SLOT]);
+    check((scenario == CTX_FAULT && !serviced) || (refault_case() && serviced < 2));
     ++serviced;
     ++abort_count;
-    demand_pa = take_frame();
-    check(frame_available_for_use(demand_pa) && !leaves[DEMAND_SLOT]);
-    __builtin_memset((void *)demand_pa,0xa5,PROBE_PAGE);
-    uint64_t input[] = {demand_pa};
+    if (serviced == 1) {
+        demand_pa = take_frame();
+        check(frame_available_for_use(demand_pa));
+        __builtin_memset((void *)demand_pa,0xa5,PROBE_PAGE);
+    }
+    uint64_t input[] = {serviced == 1 ? demand_pa : 0};
     vmboot_call(addr,input,VM_FAULT_RESOLVE);
     probe_translation(addr,demand_pa,false);
     mapped |= 1u << ((demand_pa-PROBE_PA)/PROBE_PAGE);
@@ -546,6 +555,11 @@ static void check_demand_load(uint64_t *report)
     for (unsigned i=0;i<PROBE_PAGE/8;i++) check(!page[i]);
     *(volatile uint64_t *)demand_pa = 0x1234;
     check(probe_demand_load(DEMAND_VA) == 0x1234 && serviced == 1);
+    if (refault_case()) {
+        check(probe_unmap(DEMAND_SLOT) == demand_pa);
+        check(probe_demand_load(DEMAND_VA) == 0x1234 && serviced == 2);
+        check((leaves[DEMAND_SLOT] & PROBE_MASK) == demand_pa);
+    }
     report[0] = serviced;
     report[2] = probe_write_fault(DEMAND_VA);
     check(report[2] == (64|15) && page[0] == 0x1234);
@@ -584,11 +598,35 @@ void ctx_report(void)
         if (scenario == CTX_HEAP) probe_heap();
         if (scenario >= CTX_VMBOOT) {
             uint64_t evidence[4] = {DEMAND_VA};
-            void *base = probe_alloc(4*PROBE_PAGE);
+            bool task_case = scenario == CTX_KTASK || scenario == CTX_KTASKVM;
+            unsigned region_pages = task_case ? 8 : 4;
+            void *base = probe_alloc(region_pages*PROBE_PAGE);
             check(base != NULL);
-            vmboot_call((uintptr_t)base,evidence,(enum vm_stage)(scenario-CTX_VMBOOT));
-            if (scenario == CTX_FAULT) check_demand_load(evidence);
-            check(probe_free(base) && installs == 4+serviced && removals == installs && guard_checks == 4);
+            if (task_case) {
+                extern void taskboot_call(uintptr_t,uint64_t *,uintptr_t);
+                vmboot_call((uintptr_t)base,evidence,VM_TASK_SETUP);
+                taskboot_call((uintptr_t)base,evidence,refault_case() ? DEMAND_VA : 0);
+                if (refault_case()) {
+                    check(evidence[0] == 1 && evidence[1] == 2);
+                    check_demand_load(evidence);
+                    taskboot_call(0,NULL,0);
+                }
+            } else if (scenario == CTX_HASH) {
+                uint64_t io[HASH_PAGES], pages[HASH_PAGES];
+                for (unsigned i=0;i<HASH_PAGES;i++) {
+                    io[i] = pages[i] = take_frame();
+                    check(frame_available_for_use(pages[i]));
+                }
+                vmboot_call((uintptr_t)base,io,VM_HASH_CHECK);
+                for (unsigned i=0;i<4;i++) evidence[i] = io[i];
+                for (unsigned i=0;i<HASH_PAGES;i++) check(put_frame(pages[i]));
+            } else if (scenario == CTX_FAULT || scenario == CTX_REFAULT) {
+                vmboot_call((uintptr_t)base,evidence,VM_FAULT_SETUP);
+                check_demand_load(evidence);
+            } else {
+                vmboot_call((uintptr_t)base,evidence,(enum vm_stage)(scenario-CTX_VMBOOT));
+            }
+            check(probe_free(base) && installs == region_pages+serviced && removals == installs && guard_checks == 4);
             probe_finish();
             for (unsigned i=18;i<=21;i++) results[i] = evidence[i-18];
             return;

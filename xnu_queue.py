@@ -102,7 +102,15 @@ def resident_unit(src):
         part(vm,'void\nvm_page_bootstrap(', '#ifndef MACHINE_PAGES'),
         part(vm,'vm_page_t\nvm_page_grab(void)', '#if CONFIG_SECLUDED_MEMORY\nvm_page_t\nvm_page_grab_secluded(void)'),
         part(vm,'void\nvm_page_release(\n', '/*\n * This version of vm_page_release()'),
+        (ROOT/'early/hash_api.h').read_text(),
+        (ROOT/'early/hash_env.h').read_text(),
+        part(vm,'void\nvm_page_remove_internal(', 'void\nvm_page_enqueue_inactive('),
+        part(vm,'#define vm_page_hash(object, offset)', '/*\n *\tvm_page_replace:'),
+        part(vm,'void\nvm_page_remove(\n', '#define VM_PAGE_HASH_LOOKUP_THRESHOLD'),
+        part(vm,'#define VM_PAGE_HASH_LOOKUP_THRESHOLD', '#if DEBUG_VM_PAGE_LOOKUP'),
+        part(vm,'vm_page_t\nvm_page_lookup(\n', '/*\n *\tvm_page_rename:'),
         (ROOT/'early/resident_probe.c').read_text(),
+        (ROOT/'early/hash_probe.c').read_text(),
     ])
 
 
@@ -158,6 +166,7 @@ def compile_queue(src,work,compile_arm,kernel):
         *waitq_unit(wait,sched,arm,calls,(src/'osfmk/kern/timer.c').read_text()),
         (ROOT/'early/resident.h').read_text(),
         (ROOT/'early/pmap_probe.h').read_text(),
+        (ROOT/'early/hash_api.h').read_text(),
         (ROOT/'early/vm_probe.c').read_text(),
         (ROOT/'early/context.c').read_text(),
         (ROOT/'early/waitq_probe.c').read_text(),
@@ -167,16 +176,25 @@ def compile_queue(src,work,compile_arm,kernel):
     (work/'switchcalls.c').write_text('\n'.join(switch))
     (work/'resident.c').write_text(resident_unit(src))
     import xnu_pmap
+    import xnu_task
+    (work/'taskboot.c').write_text(xnu_task.unit(src))
+    (work/'proclayout.c').write_text(xnu_task.bsd(src))
     (work/'pmap.c').write_text(xnu_pmap.unit(src))
     (work/'vmboot.c').write_text(xnu_pmap.boot_unit(src))
     for name,path,language in [('vmboot',work/'vmboot.c','c'),
+                               ('taskboot',work/'taskboot.c','c'),
+                               ('proclayout',work/'proclayout.c','c'),
                                ('pmap',work/'pmap.c','c'),
                                ('resident',work/'resident.c','c'),
                                ('callouts',work/'callouts.c','c'),
                                ('switchcalls',work/'switchcalls.c','c'),
                                ('heap',src/'libkern/c++/priority_queue.cpp','c++')]:
         flags = ['-std=c++17','-fno-rtti','-fno-exceptions'] if language=='c++' else []
-        compile_arm(*kernel,*flags,'-E','-P',path,'-o',name+'.i')
+        defines = kernel
+        if name == 'proclayout':
+            # BSD and Mach have different private declarations for proc_t.
+            defines = [option.replace('-DMACH_KERNEL','-DBSD_KERNEL') for option in kernel]
+        compile_arm(*defines,*flags,'-E','-P',path,'-o',name+'.i')
         subprocess.run([sys.executable,'-m','ziglang','cc','-target','aarch64-freestanding-none',
                         '-ffreestanding','-fno-builtin','-fno-stack-protector','-fblocks','-g0','-O2',
                         '-mstrict-align','-mgeneral-regs-only','-fno-inline-functions','-ffunction-sections','-fdata-sections',

@@ -2,7 +2,7 @@
 import hashlib
 
 DEADLINES = ('ctxcancel','ctxlate','ctxtieevent','ctxtietimeout')
-BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault')
+BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault','ctxhash','ctxrefault','ctxktask','ctxktaskvm')
 PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack',*BOOT)
 RESIDENT = ('ctxresident','ctxreslow','ctxresstack',*PMAP)
 VM_CASES = ('ctxpages','ctxheap','ctxvmstack',*RESIDENT)
@@ -38,7 +38,9 @@ def expected(case,hz):
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
         if case in BOOT:
-            fields.update(available=32,grabs=7 if case=='ctxfault' else 6)
+            grabs = {'ctxfault':7,'ctxhash':19,'ctxrefault':7,'ctxktask':10,'ctxktaskvm':11}
+            aborts = {'ctxfault':11,'ctxrefault':13,'ctxktask':12,'ctxktaskvm':17}
+            fields.update(available=32,grabs=grabs.get(case,6))
             if case == 'ctxvmboot':
                 fields.update(zones=5,entries=2,early_regions=3,object_bytes=8192)
             elif case == 'ctxzone':
@@ -47,7 +49,13 @@ def expected(case,hz):
                 fields.update(links=12,unlinks=12,boundary_lookups=416,peak_holes=4)
             elif case == 'ctxfault':
                 fields.update(serviced=1,zero_fills=1,write_syndrome=0x4f,installs=5)
-            fields.update(free_bitmap=0xffffffff,root_fault=5,data_aborts=11 if case=='ctxfault' else 8)
+            elif case == 'ctxhash':
+                fields.update(chain=13,hash_lookups=13,list_hits=10,internal_remaining=0)
+            elif case == 'ctxktask':
+                fields.update(tasks=1,initial_refs=2,priority=81,max_priority=95)
+            elif case in ('ctxrefault','ctxktaskvm'):
+                fields.update(serviced=2,zero_fills=1,write_syndrome=0x4f,installs=10 if case=='ctxktaskvm' else 6)
+            fields.update(free_bitmap=0xffffffff,root_fault=5,data_aborts=aborts.get(case,8))
             return fields
         if case in ('ctxpmap','ctxpvalias'):
             alias = case == 'ctxpvalias'

@@ -20,7 +20,9 @@
 
 [XNU 内核页表映射与反向映射](XNU.md#xnu-内核页表映射与反向映射) 在预建的页表上执行 pmap_enter 和 pmap_remove，验证只读写入异常、同一物理页的两个虚拟地址及动态栈回收。[Zone 与 VM 对象初始化](XNU.md#zone-与-vm-对象初始化) 在四页固定存储上运行 zone_bootstrap、vm_object_bootstrap 和 vm_map_init。注册和供页由测试代码完成，元素分配和回收使用 XNU 的非缓存路径。
 
-[Zone 分配、映射查找与按需清零](XNU.md#zone-分配映射查找与按需清零) 验证了 220 个槽位的耗尽与复用、红黑树查找及地址空洞合并。一次 EL1 读缺页通过 vm_fault_zero_page 和 vm_fault_pmap_enter 建立只读映射后，CPU 重试原指令。异常入口和对象关联由单核测试程序提供。尚未运行完整 vm_fault、kernel_task 或手机内核。
+[Zone 分配、映射查找与按需清零](XNU.md#zone-分配映射查找与按需清零) 验证了 220 个槽位的耗尽与复用、红黑树查找及地址空洞合并。一次 EL1 读缺页通过 vm_fault_zero_page 和 vm_fault_pmap_enter 建立只读映射后，CPU 重试原指令。同步异常入口由单核测试程序提供。
+
+[驻留页哈希与内核任务](XNU.md#驻留页哈希与内核任务) 执行了 XNU 的 vm_page_insert、vm_page_lookup、vm_page_remove、task_init 和 task_create_internal。在 kernel_task 持有的映射表中撤销只读页的映射，再次读取可恢复原数据，两次缺页只清零一次。IPC、账本和部分分配服务仍由测试程序提供。完整 vm_fault_internal、内核持续运行和手机启动均未验证。
 
 [Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
 
