@@ -50,7 +50,7 @@ static void service_fault(uintptr_t va, uintptr_t pa)
     kern_return_t kr = vm_fault_pmap_enter(fault_map->pmap,va,4096,0,m,&prot,prot,
                                            VM_PROT_READ,true,0,&retry);
     boot_check(kr == KERN_SUCCESS && prot == VM_PROT_READ && !retry && !vm_pmap_enter_retried);
-    fixture_fault_mapped(va,pa);
+    fixture_fault_mapped(va,pa,true);
 }
 
 static void dispose_fault_map(uintptr_t va, volatile uint64_t *report)

@@ -1,6 +1,7 @@
 // The root and two lower tables already exist. Only the 64-page window
 // belongs to this pmap. Check XNU's walk against TTBR1 and the fixture.
 static unsigned enters, new_mappings;
+static uintptr_t unwired_leaf;
 
 static void bind_tables(uintptr_t start, uintptr_t first, uintptr_t bias)
 {
@@ -36,7 +37,7 @@ static void audit_heads(void)
         }
         uintptr_t pa = pte_to_pa(*slot);
         pm_check(pmap_vtophys(kernel_pmap,va+4095) == pa+4095);
-        pm_check(pa_valid(pa) && pte_is_wired(*slot));
+        pm_check(pa_valid(pa) && !!pte_is_wired(*slot) == (va != unwired_leaf));
         unsigned i = pa_index(pa);
         ++refs[i];
         pv_entry_t **h = pai_to_pvh(i);
@@ -59,7 +60,7 @@ void pm_dispatch(unsigned op, uintptr_t addr, uintptr_t arg, uintptr_t bias)
     if (op == PM_INIT) {
         bind_tables(addr,arg,bias);
     } else if (op == PM_FINISH) {
-        pm_check(removed_bytes == new_mappings*4096UL);
+        pm_check(!unwired_leaf && removed_bytes == new_mappings*4096UL);
         pm_check(!used_nodes && cpu_fixture.pv_free.count == 2);
         for (unsigned i=0;i<32;i++) pm_check(!heads[i]);
         struct pm_counts *c = (void *)addr;
@@ -72,6 +73,7 @@ void pm_dispatch(unsigned op, uintptr_t addr, uintptr_t arg, uintptr_t bias)
         if (op == PM_REMOVE) {
             pm_check(arg && arg <= (kernel_pmap->max-addr)/4096);
             pmap_remove(kernel_pmap,addr,addr+arg*4096);
+            if (addr == unwired_leaf) unwired_leaf = 0;
             for (unsigned i=0;i<arg;i++) pm_check(!*pmap_pte(kernel_pmap,addr+i*4096));
         } else {
             pm_check((op == PM_RW || op == PM_RO) && pa_valid(arg) && !(arg & 4095));
@@ -99,10 +101,12 @@ pmap_t fixture_pmap(void)
 }
 
 // vm_fault_pmap_enter has already installed this leaf outside pm_dispatch.
-void fixture_fault_mapped(uintptr_t va, uintptr_t pa)
+void fixture_fault_mapped(uintptr_t va, uintptr_t pa, bool wired)
 {
     pm_check(pa_valid(pa) && pmap_vtophys(kernel_pmap,va) == pa);
     pt_entry_t pte = *pmap_pte(kernel_pmap,va);
+    pm_check(!unwired_leaf && !!pte_is_wired(pte) == wired);
+    if (!wired) unwired_leaf = va;
     pm_check((pte & (ARM_PTE_AF|ARM_PTE_NX|ARM_PTE_PNX)) == (ARM_PTE_AF|ARM_PTE_NX|ARM_PTE_PNX));
     ++enters;
     ++new_mappings;

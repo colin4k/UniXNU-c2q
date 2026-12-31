@@ -9,8 +9,15 @@ static void check_object(vm_object_t object, vm_object_size_t size)
 void vmboot_dispatch(uintptr_t base, volatile uint64_t *report, enum vm_stage mode)
 {
     boot_check(!(base & 4095) && PAGE_SIZE == 4096);
+    if (mode == VM_INTERNAL) return internal_fault(base,report);
     if (mode == VM_FAULT_RESOLVE) return service_fault(base,report[0]);
-    if (mode == VM_FAULT_RELEASE) return dispose_fault_map(base,report);
+    if (mode == VM_FAULT_RELEASE) {
+        if (completed) {
+            boot_check(completed == 2 && !fault_page->vmp_busy);
+            fault_page->vmp_busy = true; // resident_remove expects a claimed page
+        }
+        return dispose_fault_map(base,report);
+    }
     backing[OBJECTS] = base;
     map_data = base+4096;
     kentry_data = base+8192;

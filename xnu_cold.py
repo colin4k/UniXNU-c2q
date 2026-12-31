@@ -12,7 +12,7 @@ OBJS = ROOT/'out/xnu-objects'
 OUT = ROOT/'out/virt'
 RAM = 0x40000000
 SIZE = 512 << 20
-IDENTIFY_TOP = RAM + 0x70000  # shared by the boot arguments and linker guard
+IDENTIFY_TOP = RAM + 0x80000  # shared by the boot arguments and linker guard
 
 
 def read_constants(data):

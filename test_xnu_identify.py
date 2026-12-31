@@ -40,7 +40,7 @@ class Identification(unittest.TestCase):
         for name in SAMPLES:
             size = expected(name)['length']
             args = platform_args(bytes(size),identify=True)
-            self.assertEqual(struct.unpack_from('<Q',args,32)[0],0x40070000)
+            self.assertEqual(struct.unpack_from('<Q',args,32)[0],0x40080000)
             self.assertEqual(struct.unpack_from('<QI',args,96),(BASE+0xc000,size))
         for size in (13679,13681,13761,16384):
             with self.assertRaises(ValueError):

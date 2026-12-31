@@ -72,7 +72,7 @@ static thread_t pool_dispatch(thread_t old)
         make_ready(old);
     } else {
         // Leave the object resident across B -> C, with its PTE absent.
-        if (scenario == CTX_KTHREADVM && switches <= 2) {
+        if (worker_fault() && switches <= 2) {
             check(active == switches);
             if (active == 1) {
                 first_demand_load();

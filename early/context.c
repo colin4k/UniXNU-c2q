@@ -20,7 +20,7 @@ enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_
                 CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK,
                 CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK, CTX_PMAP, CTX_PVALIAS, CTX_PMAPSTACK,
                 CTX_VMBOOT, CTX_ZONE, CTX_MAP, CTX_FAULT, CTX_HASH, CTX_REFAULT, CTX_KTASK, CTX_KTASKVM,
-                CTX_KTHREAD, CTX_KTHREADVM, CTX_KREAP };
+                CTX_KTHREAD, CTX_KTHREADVM, CTX_KREAP, CTX_NATIVE, CTX_RETRY };
 _Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
 static struct slot slots[3];
@@ -30,7 +30,7 @@ static thread_t previous;
 static unsigned queue_levels;
 extern void taskboot_call(uintptr_t,uint64_t *,uintptr_t,uintptr_t);
 static void *worker_base;
-static bool kernel_workers(void) { return scenario >= CTX_KTHREAD && scenario <= CTX_KREAP; }
+static bool kernel_workers(void) { return scenario >= CTX_KTHREAD && scenario <= CTX_RETRY; }
 static int dynamic_stack(void) { return scenario == CTX_VMSTACK || scenario == CTX_RESSTACK || scenario == CTX_PMAPSTACK || kernel_workers(); }
 static int pool_case(void) { return scenario == CTX_POOL || dynamic_stack(); }
 static int resident_only(void) { return scenario == CTX_RESIDENT || scenario == CTX_RESLOW; }
@@ -183,7 +183,7 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_KREAP);
+    check(which <= CTX_RETRY);
     scenario = which;
     native_pmap = scenario >= CTX_PMAP;
     if (scenario == CTX_RESSTACK || native_pmap) {
@@ -541,32 +541,48 @@ enum { DEMAND_SLOT = 16 };
 #define DEMAND_VA (PROBE_VA+DEMAND_SLOT*PROBE_PAGE)
 static uintptr_t demand_pa;
 static unsigned serviced;
+static uint64_t native_report[4];
+static bool internal_case(void) { return scenario == CTX_NATIVE || scenario == CTX_RETRY; }
+static bool worker_fault(void) { return scenario == CTX_KTHREADVM || internal_case(); }
 
 static bool refault_case(void)
 {
-    return scenario == CTX_REFAULT || scenario == CTX_KTASKVM || scenario == CTX_KTHREADVM;
+    return scenario == CTX_REFAULT || scenario == CTX_KTASKVM || worker_fault();
 }
 
 extern uint64_t probe_demand_load(uintptr_t);
+
+// Pass the low alias to vmboot so resident_call runs in the worker environment.
+static uintptr_t fault_take_frame(void)
+{
+    check(serviced == 1 && !demand_pa);
+    demand_pa = take_frame();
+    check(frame_available_for_use(demand_pa));
+    __builtin_memset((void *)demand_pa,0xa5,PROBE_PAGE);
+    return demand_pa;
+}
 
 // Called from the synchronous vector, only at the deliberate faulting LDR.
 void resolve_probe_load(uintptr_t addr)
 {
     check(addr == DEMAND_VA && !leaves[DEMAND_SLOT]);
     check((scenario == CTX_FAULT && !serviced) || (refault_case() && serviced < 2));
-    if (scenario == CTX_KTHREADVM) {
+    if (worker_fault()) {
         check(active == serviced+1);
         kthread_call(WORKER_FAULT,current_thread(),active,addr);
     }
     ++serviced;
     ++abort_count;
-    if (serviced == 1) {
-        demand_pa = take_frame();
-        check(frame_available_for_use(demand_pa));
-        __builtin_memset((void *)demand_pa,0xa5,PROBE_PAGE);
+    if (internal_case()) {
+        native_report[0] = serviced == 1 ? (uintptr_t)fault_take_frame : 0;
+        native_report[1] = scenario == CTX_RETRY;
+        vmboot_call(addr,native_report,VM_INTERNAL);
+        check(demand_pa && frame_available_for_use(demand_pa));
+    } else {
+        if (serviced == 1) fault_take_frame();
+        uint64_t input[] = {serviced == 1 ? demand_pa : 0};
+        vmboot_call(addr,input,VM_FAULT_RESOLVE);
     }
-    uint64_t input[] = {serviced == 1 ? demand_pa : 0};
-    vmboot_call(addr,input,VM_FAULT_RESOLVE);
     probe_translation(addr,demand_pa,false);
     mapped |= 1u << ((demand_pa-PROBE_PA)/PROBE_PAGE);
     ++installs;
@@ -682,7 +698,7 @@ void ctx_report(void)
         }
         probe_finish();
         if (kernel_workers()) {
-            for (unsigned i=0;i<4;i++) results[18+i] = worker_report[i];
+            for (unsigned i=0;i<4;i++) results[18+i] = internal_case() ? native_report[i] : worker_report[i];
         }
         return;
     }
