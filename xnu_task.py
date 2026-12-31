@@ -69,5 +69,36 @@ def threads(src):
         part(thread,'static kern_return_t\nthread_create_internal(', 'static kern_return_t\nthread_create_with_options_internal('),
         part((kern/'thread_act.c').read_text(),'void\nthread_start(', '/*\n * Internal routine to mark a thread as waiting'),
         part(thread,'kern_return_t\nkernel_thread_create(', '/* Separated into helper function'),
+        *termination(src, thread),
         (EARLY/'kthread_probe.c').read_text(),
     ])
+
+
+def termination(src, thread):
+    from xnu_queue import part
+    kern = src/'osfmk/kern'
+    act = (kern/'thread_act.c').read_text()
+    mpsc = (kern/'mpsc_queue.c').read_text()
+    refs = (src/'libkern/os/refcnt.c').read_text()
+    sched = (kern/'sched_prim.c').read_text()
+    return [
+        (EARLY/'termination_env.h').read_text(),
+        part(refs,'static inline void\nos_ref_check_underflow(', 'static inline void\nos_ref_check_overflow('),
+        part(refs,'static inline os_ref_count_t\n_os_ref_release_inline(', 'os_ref_count_t\nos_ref_release_relaxed_internal('),
+        part(mpsc,'mpsc_queue_chain_t\nmpsc_queue_dequeue_batch(', '#pragma mark "GCD"'),
+        part(mpsc,'static void\n_mpsc_daemon_queue_drain(', 'static void\n_mpsc_daemon_queue_wakeup('),
+        part(mpsc,'static void\n_mpsc_daemon_queue_enqueue(', 'void\nmpsc_daemon_queue_activate('),
+        part(thread,'__dead2\nstatic void\nthread_terminate_continue(', '/*\n *\tthread_inspect_deallocate:'),
+        part((kern/'ast.c').read_text(),'void\nast_propagate(', 'void\nast_dtrace_on('),
+        part(act,'static void\nthread_set_apc_ast_locked(', '/*\n * Activation control support routines'),
+        part(act,'static void\nact_abort(', 'kern_return_t\nthread_abort('),
+        part(act,'kern_return_t\nthread_terminate_internal(', '/*\n * [MIG Call] Terminate a thread.'),
+        part(act,'void\nthread_apc_ast(', '#if CONFIG_ROSETTA'),
+        part(thread,'static void\nthread_terminate_queue_invoke(', '/*\n * thread_terminate_crashed_threads:'),
+        # Run just the off-core, waiting branch after Switch_context returns.
+        'static void dispatch_exit(thread_t thread) {',
+        part(sched,'boolean_t should_terminate = FALSE;\n\t\t\t\tuint32_t new_run_count;',
+             '\n\t\t\t}\n\t\t}\n\t\t/*\n\t\t * The thread could have been added'),
+        '}',
+        (EARLY/'termination_probe.c').read_text(),
+    ]

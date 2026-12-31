@@ -2,7 +2,7 @@
 import hashlib
 
 DEADLINES = ('ctxcancel','ctxlate','ctxtieevent','ctxtietimeout')
-KWORKERS = ('ctxkthread','ctxkthreadvm')
+KWORKERS = ('ctxkthread','ctxkthreadvm','ctxkreap')
 BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault','ctxhash','ctxrefault','ctxktask','ctxktaskvm',*KWORKERS)
 PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack',*BOOT)
 RESIDENT = ('ctxresident','ctxreslow','ctxresstack',*PMAP)
@@ -39,6 +39,10 @@ def expected(case,hz):
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
         if case in KWORKERS:
+            if case == 'ctxkreap':
+                fields.update(available=32,grabs=42,terminations=16,deallocations=16,
+                              peak_held=2,rollup=1736,free_bitmap=0xffffffff,root_fault=5,data_aborts=108)
+                return fields
             fault = case == 'ctxkthreadvm'
             fields.update(available=32,grabs=43 if fault else 42,bound=16,reaped=16,
                           peak_refs=4,clamped=8,free_bitmap=0xffffffff,root_fault=5,

@@ -24,13 +24,15 @@ static bool spawn_worker(void)
 static void reap_workers(void)
 {
     check(!active && nthreads == 3 && !READY_QUEUE.count);
+    if (kernel_workers()) kthread_call(WORKER_DRAIN,NULL,0,scenario == CTX_KREAP);
     for (unsigned i=1;i<=2;i++) {
         struct slot *s = &slots[i];
         thread_t t = &s->thread;
-        check(t != current_thread() && t->state == TH_TERMINATE);
+        check(t != current_thread());
+        check(t->state == (kernel_workers() ? (TH_WAIT | TH_UNINT | TH_TERMINATE | TH_TERMINATE2) : TH_TERMINATE));
         check(waitq_wait_possible(t) && !t->wait_timer_active && !t->wait_timer_armed);
         thread_assert_runq_null(t);
-        check(machine_stack_detach(t) == (vm_offset_t)s->area->stack);
+        if (!kernel_workers()) check(machine_stack_detach(t) == (vm_offset_t)s->area->stack);
         check(!t->kernel_stack && !t->machine.kstackptr);
         if (kernel_workers()) kthread_call(WORKER_REAP,t,i,0);
         if (dynamic_stack()) check(probe_free(s->area));
@@ -81,11 +83,28 @@ static thread_t pool_dispatch(thread_t old)
             }
             identity();
         }
-        retire(old);
+        if (kernel_workers()) {
+            kthread_call(WORKER_EXIT,old,active,0);
+            queue_failed();
+        } else {
+            retire(old);
+        }
     }
     thread_t next = sched_traditional_choose_thread(&test_proc,NOPRI,AST_NONE);
     check(next && next != old && next->state == TH_RUN);
     return next;
+}
+
+// Leave the terminal call chain on the old stack. The successor calls
+// dispatch_exit via ctx_sample, after Switch_context has installed its stack.
+__attribute__((noreturn)) void worker_handoff(thread_t old)
+{
+    check(kernel_workers() && active && current_thread() == old);
+    thread_t next = sched_traditional_choose_thread(&test_proc,NOPRI,AST_NONE);
+    check(next && next != old && next->state == TH_RUN);
+    ++retired;
+    Switch_context(old,NULL,publish_switch(old,next,0));
+    queue_failed();
 }
 
 static void pool_report(void)

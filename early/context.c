@@ -20,7 +20,7 @@ enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_
                 CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK,
                 CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK, CTX_PMAP, CTX_PVALIAS, CTX_PMAPSTACK,
                 CTX_VMBOOT, CTX_ZONE, CTX_MAP, CTX_FAULT, CTX_HASH, CTX_REFAULT, CTX_KTASK, CTX_KTASKVM,
-                CTX_KTHREAD, CTX_KTHREADVM };
+                CTX_KTHREAD, CTX_KTHREADVM, CTX_KREAP };
 _Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
 static struct slot slots[3];
@@ -30,7 +30,7 @@ static thread_t previous;
 static unsigned queue_levels;
 extern void taskboot_call(uintptr_t,uint64_t *,uintptr_t,uintptr_t);
 static void *worker_base;
-static bool kernel_workers(void) { return scenario == CTX_KTHREAD || scenario == CTX_KTHREADVM; }
+static bool kernel_workers(void) { return scenario >= CTX_KTHREAD && scenario <= CTX_KREAP; }
 static int dynamic_stack(void) { return scenario == CTX_VMSTACK || scenario == CTX_RESSTACK || scenario == CTX_PMAPSTACK || kernel_workers(); }
 static int pool_case(void) { return scenario == CTX_POOL || dynamic_stack(); }
 static int resident_only(void) { return scenario == CTX_RESIDENT || scenario == CTX_RESLOW; }
@@ -88,7 +88,7 @@ static void audit_ready(void)
     bitmap_t bits[BITMAP_LEN(NRQS)] = {0};
     for (unsigned i=0;i<nthreads;i++) {
         thread_t t = &slots[i].thread;
-        if (i == active || t->state == TH_WAIT || t->state == TH_IDLE || t->state == TH_TERMINATE) {
+        if (i == active || t->state == TH_WAIT || t->state == TH_IDLE || (t->state & TH_TERMINATE)) {
             thread_assert_runq_null(t);
             continue;
         }
@@ -183,7 +183,7 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_KTHREADVM);
+    check(which <= CTX_KREAP);
     scenario = which;
     native_pmap = scenario >= CTX_PMAP;
     if (scenario == CTX_RESSTACK || native_pmap) {
@@ -216,6 +216,11 @@ void ctx_sample(thread_t last, uint64_t *regs, unsigned depth)
     identity();
     struct slot *s = &slots[active];
     check(last == previous);
+    if (kernel_workers() && last && last != &slots[0].thread) {
+        unsigned index = last == &slots[1].thread ? 1 : 2;
+        check(last == &slots[index].thread);
+        kthread_call(WORKER_OFF_CORE,last,index,0);
+    }
     if (kernel_workers() && active) kthread_call(WORKER_RUNNING,current_thread(),active,0);
     if (dynamic_stack() && active) probe_stack(s->area,(uintptr_t)regs);
     check((uintptr_t)regs+160+depth == (uintptr_t)&s->area->context);
@@ -276,6 +281,25 @@ unsigned ctx_complete(void)
     return switches == (scenario == CTX_PRIORITY ? 7 : scenario == CTX_FIFO ? 60 : 64);
 }
 
+static thread_t publish_switch(thread_t old, thread_t next, unsigned from_irq)
+{
+    previous = old;
+    switches++;
+    preemptions += from_irq;
+    unsigned i = 0;
+    while (i < nthreads && next != &slots[i].thread) ++i;
+    check(i < nthreads);
+    if (scenario != CTX_PRIORITY && !traditional_check() && !wait_case()) check(i == switches % nthreads);
+    active = i;
+    test_proc.active_thread = next;
+    test_proc.current_pri = next->sched_pri;
+    test_proc.first_timeslice = true;
+    // The FIFO trace wraps modulo 2^64. The check above covers every pick.
+    dispatches = dispatches*10 + active+1;
+    audit_ready();
+    return next;
+}
+
 thread_t ctx_next(unsigned from_irq)
 {
     identity();
@@ -310,21 +334,7 @@ thread_t ctx_next(unsigned from_irq)
         next = run_queue_dequeue(&READY_QUEUE,SCHED_HEADQ);
         check(next == head);
     }
-    previous = old;
-    switches++;
-    preemptions += from_irq;
-    unsigned i = 0;
-    while (i < nthreads && next != &slots[i].thread) ++i;
-    check(i < nthreads);
-    if (scenario != CTX_PRIORITY && !traditional_check() && !wait_case()) check(i == switches % nthreads);
-    active = i;
-    test_proc.active_thread = next;
-    test_proc.current_pri = next->sched_pri;
-    test_proc.first_timeslice = true;
-    // The FIFO trace wraps modulo 2^64. The check above covers every pick.
-    dispatches = dispatches*10 + active+1;
-    audit_ready();
-    return next;
+    return publish_switch(old,next,from_irq);
 }
 
 unsigned ctx_count(void) { return switches; }

@@ -11,7 +11,7 @@ static struct worker_storage {
     struct thread_ro ro;
     struct io_stat_info io;
     uintptr_t stack;
-    unsigned ipc;
+    unsigned ipc, freed;
 } workers[2], *slot;
 static unsigned locks, ledger_refs;
 enum { GLOBAL_LOCK = 1, TASK_LOCK = 2, WORKER_LOCK = 4 };
@@ -98,7 +98,7 @@ static unsigned cred_marker;
 #define thread_group_init_thread(...) ((void)0)
 #define sched_thread_mode_demote(...) queue_failed()
 #define thread_policy_create(...) ((void)0)
-#define turnstile_alloc() NULL
+#define turnstile_alloc() ((struct turnstile *)&slot->io)
 #define turnstile_compact_id_get() 0
 #define kdebug_enable 0
 #define kdbg_trace_data(...) queue_failed()
