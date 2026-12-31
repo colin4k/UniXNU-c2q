@@ -63,6 +63,13 @@ ctx_entry:
     bl ctx_arm
     b worker_a
 #else
+#ifdef TEST_IDLE
+    bl ctx_count
+    cmp w0,#2
+    b.ne yield_loop
+    bl ctx_arm
+    b worker_c
+#endif
 yield_loop:
     bl ctx_complete
     cbnz w0,ctx_done
@@ -107,6 +114,11 @@ worker_\label:
 .global spin_\label
 spin_\label:
     add x2,x2,#1
+#ifdef TEST_IDLE
+    wfi
+#endif
+.global after_wait_\label
+after_wait_\label:
     ldr x0,[x1]
     cbz x0,spin_\label
 .global spin_\label\()_end

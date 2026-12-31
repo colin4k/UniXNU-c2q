@@ -12,6 +12,7 @@ OBJS = ROOT/'out/xnu-objects'
 OUT = ROOT/'out/virt'
 RAM = 0x40000000
 SIZE = 512 << 20
+IDENTIFY_TOP = RAM + 0x60000  # shared by the boot arguments and linker guard
 
 
 def read_constants(data):
@@ -79,7 +80,7 @@ def arguments(tree,identify=False):
     if len(tree) not in ((13680,13760,13768) if identify else (13680,)):
         raise ValueError('Expected the pinned 512 MiB mock tree')
     args = bytearray(1152)
-    struct.pack_into('<HH4xQQQQ',args,0,2,2,VIRT,RAM,SIZE,RAM+(0x50000 if identify else 0x40000))
+    struct.pack_into('<HH4xQQQQ',args,0,2,2,VIRT,RAM,SIZE,IDENTIFY_TOP if identify else RAM+0x40000)
     struct.pack_into('<QI',args,96,VIRT+0xc000,len(tree))
     struct.pack_into('<QQ',args,1136,0x42,SIZE)
     return bytes(args)
@@ -166,9 +167,9 @@ SECTIONS {
     .rodata : { *(.rodata*) }
     .data : { *(.data*) *(__DATA*) }
     .bss : { *(.bss*) *(COMMON) }
-    ASSERT(. <= 0x40050000, "identify image overflow")
+    ASSERT(. <= %s, "identify image overflow")
 }
-""")
+""" % hex(IDENTIFY_TOP))
     if timer:
         import xnu_timer as irq
         source = source.replace('#include "timer.S"',(ROOT/'early/timer.S').read_text())
@@ -196,6 +197,8 @@ SECTIONS {
             flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER',
                      '-DTEST_QUEUE','-DTEST_CONTEXT']
             flags.append(f'-DCTX_MODE={ctx.CASES.index(name)}')
+            if name=='ctxidle':
+                flags.append('-DTEST_IDLE')
             if name in ('ctxirq','ctxwaking','ctxslice','ctxwake','ctxequal'):
                 flags.append('-DTEST_PREEMPT')
             labels.append((name,lab.BASE,flags))

@@ -9,6 +9,12 @@ from xnu_timer import RATES
 def record(case,hz):
     # Wire records include the baseline c2q ADT and the independent guest clock.
     header = [0xfffffff00803b000,0xfffffff00800c000,13680,8,1,0,19200000,0,0,0x17000000,hz]
+    if case=='ctxevent':
+        return header + [8,4,0,2,2,1,12321,2,21,2,2,0,0,0]
+    if case=='ctxone':
+        return header + [9,5,0,3,2,1,123121,2,12,2,2,0,0,0]
+    if case=='ctxidle':
+        return header + [10,5,0,3,2,1,123121,2,12,2,1,1,0,0x1b1b]
     if case=='ctxpair':
         return header + [0,64,0,33,32,0,0,0,0,0,0,0,0,0]
     if case=='ctxwake':
@@ -85,6 +91,16 @@ class ThreadContext(unittest.TestCase):
         words[11] = 6
         with self.assertRaisesRegex(ValueError,'queue_levels'):
             verify(serial(words),'ctxwake',62500000)
+
+    def test_waitq_evidence(self):
+        for case,index,value,field in [
+                ('ctxevent',19,12,'wake_order'),('ctxone',19,21,'wake_order'),
+                ('ctxone',20,1,'misses'),('ctxidle',21,2,'retired'),
+                ('ctxidle',22,0,'idle_runs'),('ctxidle',24,0x1b,'interrupts')]:
+            words = record(case,19200000)
+            words[index] = value
+            with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),case,19200000)
 
     @unittest.skipUnless((OBJS/'cswitch.o').exists(),'run diagnostic_sources.py --entry')
     def test_object_integrity(self):

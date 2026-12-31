@@ -12,6 +12,25 @@ def part(text,start,end):
     return text[first:text.index(end,first)]
 
 
+def waitq_unit(wait,sched):
+    """Compile the FIFO path with the same kernel headers as the run queue."""
+    return [
+        (ROOT/'early/waitq_env.h').read_text(),
+        part(sched,'wait_result_t\nthread_mark_wait_locked(', '/*\n *\tRoutine:\tthread_interrupt_level'),
+        part(wait,'#define _CAST_TO_EVENT_MASK(', 'static inline uint32_t\nwaitq_hash('),
+        part(wait,'static inline void\nwaitq_thread_insert(', 'static inline void\nwaitq_thread_remove('),
+        part(wait,'struct waitq_select_args {', 'static inline void\nmaybe_adjust_thread_pri('),
+        part(wait,'static void\nwaitq_select_queue_add(', 'static void\nwaitq_prioq_iterate_locked('),
+        part(wait,'static void\ndo_waitq_select_n_locked_queue(', '__attribute__((noinline))\nstatic void\ndo_waitq_select_n_locked_sets('),
+        part(wait,'static void\ndo_waitq_select_n_locked(', 'bool\nwaitq_pull_thread_locked('),
+        part(wait,'static inline bool\nwaitq_should_unlock(', 'thread_t\nwaitq_wakeup64_identify_locked('),
+        part(wait,'void\nwaitq_init(', 'void\nwaitq_deinit('),
+        part(wait,'static void\n__waitq_validate(', 'kern_return_t\nwaitq_link_locked('),
+        part(wait,'wait_result_t\nwaitq_assert_wait64(', 'wait_result_t\nwaitq_assert_wait64_leeway('),
+        part(wait,'kern_return_t\nwaitq_wakeup64_one(', 'kern_return_t\nwaitq_wakeup64_thread('),
+    ]
+
+
 def compile_queue(src,work,compile_arm,kernel):
     arm = (src/'osfmk/arm/arm_timer.c').read_text()
     clock = (src/'osfmk/arm/rtclock.c').read_text()
@@ -60,7 +79,9 @@ def compile_queue(src,work,compile_arm,kernel):
         part(traditional,'static thread_t\nsched_traditional_choose_thread(', '/*\n *\tsched_traditional_choose_thread_from_runq:'),
         part(traditional,'static boolean_t\nsched_traditional_processor_enqueue(', 'static boolean_t\nsched_traditional_processor_queue_empty('),
         part(traditional,'static ast_t\nsched_traditional_processor_csw_check(', 'static boolean_t\nsched_traditional_processor_queue_has_priority('),
+        *waitq_unit(wait,sched),
         (ROOT/'early/context.c').read_text(),
+        (ROOT/'early/waitq_probe.c').read_text(),
     ]
     (work/'switchcalls.c').write_text('\n'.join(switch))
     for name,path,language in [('callouts',work/'callouts.c','c'),

@@ -1,7 +1,8 @@
 """QEMU-only ARM64 kernel context checks with the pinned XNU cswitch object."""
 import hashlib
 
-CASES = ('ctxpair','ctxirq','ctxwaking','ctxfifo','ctxprio','ctxslice','ctxwake','ctxequal')
+CASES = ('ctxpair','ctxirq','ctxwaking','ctxfifo','ctxprio','ctxslice','ctxwake','ctxequal',
+         'ctxevent','ctxone','ctxidle')
 # No external relocations are expected before the first return.
 FRAGMENTS = {
     'machine_load_context': (148,'a9cb549399cc7ad32eaa02a66a20dac77e4d7b08e1d593d0337877bd3a419ef6'),
@@ -27,6 +28,17 @@ def expected(case,hz):
         raise ValueError('Unknown thread context scenario')
     fields = dict(list(clocks('missinghz').items())[:10])
     mode = CASES.index(case)
+    if case in ('ctxevent','ctxone','ctxidle'):
+        # B can be selected ahead of A only when their 64-bit events differ.
+        separate = case == 'ctxevent'
+        idle = case == 'ctxidle'
+        order = '12321' if separate else '123121'
+        fields.update(cntfrq=hz,mode=mode,switches=len(order)-1,preemptions=0,
+                      checks_a=order.count('1'),checks_b=order.count('2'),checks_c=order.count('3'),
+                      dispatches=int(order),blocked=2,wake_order=21 if separate else 12,
+                      misses=2,retired=1 if idle else 2,idle_runs=int(idle),
+                      pending_active=0,interrupts=0x1b1b if idle else 0)
+        return fields
     if case in ('ctxwake','ctxequal'):
         wake = case == 'ctxwake'
         fields.update(cntfrq=hz,mode=mode,switches=2,preemptions=1,checks_a=2,checks_b=1,

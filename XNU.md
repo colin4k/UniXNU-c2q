@@ -120,7 +120,7 @@ python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --conte
 
 ## 时钟识别实验
 
-`--identify` 在 platform 的静态指针链路径上增加六个单核 QEMU 用例。[构建脚本](xnu_identify.py) 按固定版本的 Darwin 头文件和宏预处理两份 C 源码，再生成 AArch64 裸机 ELF 目标文件。device_tree.c 去掉了需要内核分配器的 SecureDTEnterEntry 和 SecureDTExitEntry，保留查找、取值和枚举函数。pe_identify_machine.c 保留到 pe_arm_get_soc_base_phys 结束。链接器限制实验镜像的结束地址不超过 0x40050000。这些对象不用于手机。
+`--identify` 在 platform 的静态指针链路径上增加六个单核 QEMU 用例。[构建脚本](xnu_identify.py) 按固定版本的 Darwin 头文件和宏预处理两份 C 源码，再生成 AArch64 裸机 ELF 目标文件。device_tree.c 去掉了需要内核分配器的 SecureDTEnterEntry 和 SecureDTExitEntry，保留查找、取值和枚举函数。pe_identify_machine.c 保留到 pe_arm_get_soc_base_phys 结束。为容纳等待队列代码，链接器和启动参数共用上限 0x40060000，较原来增加 64 KiB。这些对象不用于手机。
 
 PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树状态。[探针](early/identify.c) 逐个枚举 /cpus 下的八个节点，要求恰有一个 running 节点。从 arm-io 的 ranges 读到 0x17000000，仅核对地址值，未访问该地址。时钟字段只接受 4 或 8 字节的小端整数，数值须在 1 到 0xffffffff 之间。检查只在实验探针内生效，未修改 XNU 的缺值处理逻辑。
 
@@ -203,7 +203,7 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 
 ## ARM64 线程切换实验
 
-构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。八个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
+构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。11 个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
 
 | 用例 | 运行过程 | 每次启动的判据 |
 | --- | --- | --- |
@@ -215,6 +215,9 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 | ctxslice | 三个同优先级线程各运行一个不主动让出 CPU 的循环 | 6 个时间片依次中断 A、B、C、A、B、C。随后主动切换 3 次，完成所有中断返回 |
 | ctxwake | A 正在运行，B 等待，C 优先级较低。4 ms 时模拟唤醒高优先级线程 B | 2 ms 时 A 继续运行，4 ms 时切换到 B，8 ms 时 B 继续运行。B 主动等待后回到 A |
 | ctxequal | A、B 同优先级，C 优先级较低。B 从开始就在队列中 | 同优先级的 B 在 A 的时间片到期后获得 CPU。新时间片内的普通中断不会强制换回 A |
+| ctxevent | A 与 B 等待低 32 位相同、高 32 位不同的事件 | C 指定 B 的事件，先恢复 B。B 再唤醒 A。运行顺序为 A、B、C、B、A |
+| ctxone | A 与 B 依次等待同一事件，C 调用单次唤醒 | 只有 A 恢复。A 再唤醒 B。运行顺序为 A、B、C、A、B、A |
+| ctxidle | A 和 B 都在等待，普通运行队列为空，C 进入空闲循环 | 两次中断均从 WFI 后一条指令恢复。第一次未唤醒线程，第二次同时唤醒 A 和 B |
 
 ### 执行了哪些 XNU 代码
 
@@ -224,7 +227,7 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 
 ### 运行队列如何选择线程
 
-[构建脚本](xnu_queue.py) 从固定版本的 kern/sched_prim.c 提取 run_queue_init、run_queue_enqueue、run_queue_peek、run_queue_dequeue、run_queue_remove 和紧急优先级位图逻辑。队列归属的设置、清理和断言来自 kern/thread.c。八个场景统一使用处理器私有运行队列，通过 kern/sched_traditional.c 的 sched_traditional_processor_enqueue 入队。前六个场景中，当前线程仍可运行时，把它放入对应优先级的队尾，再从最高非空优先级的队首取出线程。每次选择前后，探针按线程状态核对队列归属、计数、最高优先级、紧急线程数和优先级位图，并验证取出的线程与预读的队首相符。
+[构建脚本](xnu_queue.py) 从固定版本的 kern/sched_prim.c 提取 run_queue_init、run_queue_enqueue、run_queue_peek、run_queue_dequeue、run_queue_remove 和紧急优先级位图逻辑。队列归属的设置、清理和断言来自 kern/thread.c。11 个场景统一使用处理器私有运行队列，通过 kern/sched_traditional.c 的 sched_traditional_processor_enqueue 入队。前六个场景中，当前线程仍可运行时，把它放入对应优先级的队尾，再从最高非空优先级的队首取出线程。每次选择前后，探针按线程状态核对队列归属、计数、最高优先级、紧急线程数和优先级位图，并验证取出的线程与预读的队首相符。
 
 在 ctxprio 中，A、B、C 初始优先级分别为 31、20、70，覆盖位图的两个 64 位字。数值越大越优先。
 
@@ -252,6 +255,18 @@ ctxwake 和 ctxequal 使用 XNU 的 sched_traditional_processor_csw_check 判断
 
 两组都应产生 3 次中断返回、1 次抢占和 1 次主动切换。主机还会分别检查三个时点的最高优先级和唤醒次数，防止两种原因产生相同的切换序列而漏检。没有抢占请求时，探针还会用严格的优先级下限调用选线程函数，验证它返回空值且队列保持不变。这里的唤醒由回调直接更新线程状态并入队，尚未调用完整的 waitq 唤醒路径。
 
+### 等待队列与空闲恢复
+
+[等待队列测试](early/waitq_probe.c) 使用 XNU 的 waitq_init 建立私有 WQT_QUEUE，按 FIFO 排序。线程 A 和 B 在各自的栈上调用 waitq_assert_wait64。来自 sched_prim.c 的 thread_mark_wait_locked 设置等待结果和状态，来自 waitq.c 的 waitq_thread_insert 将线程加入等待队列。探针确认 TH_RUN 与 TH_WAIT 同时存在，再清除 TH_RUN 并切换到其他线程。
+
+- **事件匹配**。ctxevent 使用 0x100000041 和 0x200000041。先用 0x300000041 尝试唤醒，必须返回 KERN_NOT_WAITING，再指定 B 的事件。若仅比较低 32 位，三个事件将无法区分。
+- **单次唤醒**。ctxone 连续两次调用 waitq_wakeup64_one，依次唤醒 A 和 B。队列清空后再次调用必须返回 KERN_NOT_WAITING，且不得将线程重复加入运行队列。
+- **空闲与广播**。ctxidle 中 C 是静态空闲线程，不参与普通排队。运行队列为空时才选中 C。2 ms 时回调尝试唤醒无关事件，队列仍为空，C 再次执行 WFI。8 ms 时回调调用 waitq_wakeup64_all，A 和 B 均可运行。两次中断都核对 ELR_EL1 指向 WFI 的下一条指令及循环计数。第二次 eret 后由 C 主动交出 CPU。测试还会核对两个 IRQ 27 以及 GIC 的挂起位和活动位。
+
+唤醒时，XNU 负责筛选事件、从等待队列移除线程、清除等待信息、设置 TH_WAKING 并处理待唤醒列表。[单核测试环境](early/waitq_env.h) 用屏蔽 IRQ 和成对的状态检查代替真实锁与抢占计数。测试版 thread_go 核对 TH_WAIT 与 TH_WAKING、空事件、等待结果和队列归属，再设置 THREAD_AWAKENED，将线程交给 XNU 运行队列。线程退出采用静态对象和 TH_TERMINATE 标记，不执行资源回收。这里的定时器负责发出事件，尚未实现每个等待者自己的超时取消。
+
+主机从第 17 至 23 个串口字段读取 C 的上下文检查次数、调度顺序、登记等待次数、唤醒顺序、未命中次数、退出线程数和空闲线程调入次数。三个临时故障副本分别合并两个事件号、将单次唤醒换成广播、将广播换成单次唤醒。三个副本均返回失败标记 0xbad。
+
 ### 双线程定时器如何触发切换
 
 1. 2 ms 时，A 处理回调 3 和 1。基础抢占用例继续执行 A。唤醒对照组调用 XNU 的 waitq_wait_possible 检查 TH_WAKING 分支。探针验证 AST_URGENT 已消耗而 AST_PREEMPT 仍在，再显式清除测试请求。
@@ -264,8 +279,8 @@ IRQ 入口额外保存 x0 至 x18、x30、ELR_EL1 和 SPSR_EL1。在两个不同
 
 ctxslice 单独使用处理器的 RUNNING_TIMER_QUANTUM 槽。测试回调每次将绝对截止时间推进 2 ms，第六次到期后清空时间片槽。XNU 的 running_timers_expire 和 timer_resync_deadlines 负责检查到期和重新设置定时器。每次回调都请求 AST_PREEMPT、AST_QUANTUM 和 AST_URGENT，累计原因应为 0x777777。前三次中断完成一轮抢占后，A 恢复之前暂停的调用栈，重新启用定时器并经 eret 继续循环。第二轮结束后，三个线程各完成一次主动交接，让所有暂停的中断处理路径返回。
 
-本地在两种频率下将八个场景各重复十次，共启动 160 次，完成 3,040 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
+本地在两种频率下将 11 个场景各重复十次，共启动 220 次，完成 3,320 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
 
 ### 实验边界
 
-测试程序创建静态线程、注入阻塞和唤醒事件、设置时间片，并在简化的 thread_block_reason 内调用 XNU 运行队列和 Switch_context。单核测试在屏蔽 IRQ 时操作队列，线程锁和处理器集锁的断言由 IRQ 状态检查代替，调度统计关闭。已验证当前线程继续运行和切换到另一个线程两条路径。尚未覆盖空闲线程、完整 waitq 睡眠与唤醒、跨核锁竞争、地址空间切换或用户态异常返回。浮点检查仅覆盖 ARM64 内核调用约定涉及的寄存器。上述结果不能证明 SM-N9860 能够启动 XNU 或 iOS。
+测试程序创建静态线程、注入阻塞和唤醒事件、设置时间片，并在简化的 thread_block_reason 内调用 XNU 运行队列和 Switch_context。单核测试在屏蔽 IRQ 时操作队列，线程锁和处理器集锁的断言由 IRQ 状态检查代替，调度统计关闭。已验证当前线程继续运行和切换到另一个线程两条路径。尚未覆盖 XNU 的完整空闲与电源管理路径、优先级继承、等待队列集合、跨核锁竞争、地址空间切换或用户态异常返回。浮点检查仅覆盖 ARM64 内核调用约定涉及的寄存器。上述结果不能证明 SM-N9860 能够启动 XNU 或 iOS。
