@@ -38,5 +38,36 @@ def unit(src):
                    'boolean_t ipc_port_clear_receiver'),
         part(port,'static kern_return_t\nipc_port_init_validate_flags(', '/*\n *\tRoutine:\tipc_port_alloc_name'),
         *functions(right,'kern_return_t ipc_right_destroy'),
+        *messages(src),
         (EARLY/'ipc_probe.c').read_text(),
     ])
+
+
+def messages(src):
+    from xnu_queue import part
+    ipc = src/'osfmk/ipc'
+    kmsg = (ipc/'ipc_kmsg.c').read_text()
+    queue = (ipc/'ipc_mqueue.c').read_text()
+    refs = (src/'libkern/os/refcnt.c').read_text()
+    return [
+        (EARLY/'message_env.h').read_text(),
+        part(refs,'#define OS_REFCNT_MAX_COUNT ', '\n'),
+        part(refs,'static inline void\nos_ref_check_retain(', '\n#if OS_REFCNT_DEBUG'),
+        part(refs,'static inline void\n__os_ref_retain(', 'void\nos_ref_retain_floor_internal('),
+        *functions((ipc/'ipc_object.c').read_text(),'void ipc_object_reference','void ipc_object_release'),
+        *functions((ipc/'ipc_port.c').read_text(),'void ipc_port_copy_send_any_locked',
+                   'void ipc_port_release_send_and_unlock','void ipc_port_release_send'),
+        part(kmsg,'#define KERNEL_DESC_SIZE ', '#define mach_validate_desc_type('),
+        part(kmsg,'static inline bool\nikm_is_linear(', '/*\n * Returns start address of user data'),
+        part(kmsg,'inline mach_msg_header_t *\nikm_header(', 'static inline mach_msg_aux_header_t *'),
+        *functions(kmsg,'mach_msg_trailer_size_t ipc_kmsg_trailer_size'),
+        part(kmsg,'mach_msg_max_trailer_t *\nipc_kmsg_get_trailer(', 'void\nipc_kmsg_set_voucher_port('),
+        part(kmsg,'__abortlike\nstatic void\n__ikm_signature_check_panic(', 'void\nipc_kmsg_sign_descriptors('),
+        *functions(kmsg,'mach_msg_size_t ipc_kmsg_copyout_size','bool ipc_kmsg_enqueue_qos'),
+        part(queue,'static bool\nipc_mqueue_msg_too_large(', '/*\n *\tRoutine:\tipc_mqueue_add_locked'),
+        *functions(queue,'bool ipc_port_has_klist','void ipc_mqueue_release_msgcount'),
+        part(queue,'static void\nipc_mqueue_post(', 'static void\nipc_mqueue_receive_results('),
+        *functions(queue,'mach_msg_return_t ipc_mqueue_send_locked','void ipc_mqueue_select_on_thread_locked',
+                   'wait_result_t ipc_mqueue_receive_on_thread_and_unlock'),
+        (EARLY/'message_probe.c').read_text(),
+    ]

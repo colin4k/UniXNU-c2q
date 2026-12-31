@@ -72,7 +72,8 @@ static thread_t pool_dispatch(thread_t old)
         make_ready(old);
     } else {
         if (ipc_case()) {
-            ipc_call(active,scenario == CTX_RIGHTS);
+            unsigned count = scenario == CTX_MSG ? 2 : scenario == CTX_FULL ? 5 : scenario == CTX_SHORT ? 3 : 0;
+            ipc_call(active,scenario != CTX_IPC,count,scenario == CTX_SHORT);
             identity();
         }
         // Leave the object resident across B -> C, with its PTE absent.

@@ -72,7 +72,7 @@ static void check_stale(ipc_space_t s, mach_port_name_t name)
     ++stale;
 }
 
-void ipc_dispatch(unsigned index, bool with_send)
+void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small)
 {
     thread_t t = current_thread();
     task_check((index == 1 || index == 2) && t->t_tro->tro_task == kernel_task);
@@ -95,6 +95,7 @@ void ipc_dispatch(unsigned index, bool with_send)
             task_check(MACH_PORT_GEN(live_name) != MACH_PORT_GEN(previous_name));
             check_stale(s,previous_name);
         }
+        if (count) send_batch(s,live_name,count);
     } else {
         task_check(port_live && MACH_PORT_VALID(live_name));
         task_check(ipc_port_translate_receive(s,live_name,&p) == KERN_SUCCESS);
@@ -110,6 +111,7 @@ void ipc_dispatch(unsigned index, bool with_send)
             task_check(kr == KERN_INVALID_RIGHT && !p && !port_locked);
             ++denied;
         }
+        if (count) drain_batch(s,live_name,count,small);
         task_check(ipc_right_lookup_write(s,live_name,&entry) == KERN_SUCCESS);
         task_check(space_locked && entry->ie_object == ip_to_object(&endpoint));
         task_check(IE_BITS_TYPE(entry->ie_bits) == (with_send ? MACH_PORT_TYPE_SEND_RECEIVE : MACH_PORT_TYPE_RECEIVE));
@@ -140,6 +142,14 @@ static void close_space(task_t t, volatile uint64_t *report)
     task_check(space_freed && !os_atomic_load(&namespace.is_bits,relaxed));
     if (report) {
         task_check(destroyed == 8 && receives == 8 && sends + denied == 8 && stale == 15);
+        if (posted) {
+            task_check(posted == removed && empty_timeouts == destroyed);
+            report[0] = posted;
+            report[1] = delivered;
+            report[2] = full_timeouts;
+            report[3] = short_reads;
+            return;
+        }
         report[0] = receives;
         report[1] = sends;
         report[2] = denied;

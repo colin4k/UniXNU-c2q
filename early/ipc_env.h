@@ -70,7 +70,13 @@ static bool lock_port(ipc_object_t o, bool lock)
 #define io_lock_held(o) task_check(port_locked && (o)==ip_to_object(&endpoint))
 #undef hw_lck_ticket_init_locked
 #undef hw_lck_ticket_init
-#define hw_lck_ticket_init_locked(l,g) lock_port(ip_to_object(&endpoint),true)
+static void init_port_ticket(hw_lck_ticket_t *ticket)
+{
+    task_check(ticket == &endpoint.ip_waitq.waitq_interlock && !ticket->lck_valid);
+    ticket->lck_valid = 1;
+    lock_port(ip_to_object(&endpoint),true);
+}
+#define hw_lck_ticket_init_locked(l,g) init_port_ticket(l)
 #define hw_lck_ticket_init(...) resident_failed()
 #define current_task_early() (resident_failed(),kernel_task)
 #define task_is_hardened_binary(...) (resident_failed(),false)
@@ -90,7 +96,14 @@ static bool lock_port(ipc_object_t o, bool lock)
 static void changed(ipc_space_t s) { task_check(s == &namespace && port_locked); }
 #define ipc_mqueue_changed(s,q) changed(s)
 #define ipc_port_timestamp() (destroyed+1)
-#define ipc_mqueue_destroy_locked(m,l) (task_check((m)==&endpoint.ip_messages && !(m)->imq_msgcount),false)
+static bool retire_queue(ipc_mqueue_t mq)
+{
+    task_check(mq == &endpoint.ip_messages && port_locked && waitq_valid(&endpoint.ip_waitq));
+    task_check(!mq->imq_msgcount && ipc_kmsg_queue_empty(&mq->imq_messages));
+    endpoint.ip_waitq.waitq_interlock.lck_valid = 0;
+    return false;
+}
+#define ipc_mqueue_destroy_locked(m,l) retire_queue(m)
 #define ipc_notify_no_senders_prepare(p) (task_check(!(p)->ip_nsrequest && !(p)->ip_srights),++no_senders,(ipc_notify_nsenders_t){0})
 #define ipc_notify_no_senders_emit(n) task_check(!(n).ns_notify)
 static void dispose_port(ipc_port_t p);

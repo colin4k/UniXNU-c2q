@@ -21,6 +21,12 @@ def record(case,hz):
         return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
     if case=='ctxrefault':
         return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    if case=='ctxmsg':
+        return header + [40,24,0,9,8,32,42,16,16,0,0,0xffffffff,5,108]
+    if case=='ctxfull':
+        return header + [41,24,0,9,8,32,42,40,40,8,0,0xffffffff,5,108]
+    if case=='ctxshort':
+        return header + [42,24,0,9,8,32,42,24,16,0,16,0xffffffff,5,108]
     if case=='ctxipc':
         return header + [38,24,0,9,8,32,42,8,0,8,15,0xffffffff,5,108]
     if case=='ctxrights':
@@ -208,6 +214,27 @@ class ThreadContext(unittest.TestCase):
                 words[index] = value
                 with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
                     verify(serial(words),case,19200000)
+
+    def test_message_evidence(self):
+        for case in ('ctxmsg','ctxfull','ctxshort'):
+            for hz in RATES:
+                for index,field in enumerate(('posted','delivered','full_timeouts','short_reads'),18):
+                    words = record(case,hz)
+                    words[index] ^= 1
+                    with self.subTest(case=case,hz=hz,field=field),self.assertRaisesRegex(ValueError,field):
+                        verify(serial(words),case,hz)
+
+    def test_full_queue_cannot_count_timed_out_sends(self):
+        words = record('ctxfull',19200000)
+        words[18] += words[20]
+        with self.assertRaisesRegex(ValueError,'posted'):
+            verify(serial(words),'ctxfull',19200000)
+
+    def test_short_read_cannot_count_consumed_messages_as_delivered(self):
+        words = record('ctxshort',62500000)
+        words[19] = words[18]
+        with self.assertRaisesRegex(ValueError,'delivered'):
+            verify(serial(words),'ctxshort',62500000)
 
     def test_ipc_rights_and_reuse(self):
         for case in ('ctxipc','ctxrights'):
