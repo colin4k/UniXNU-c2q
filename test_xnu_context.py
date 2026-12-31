@@ -21,6 +21,10 @@ def record(case,hz):
         return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
     if case=='ctxrefault':
         return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    if case=='ctxipc':
+        return header + [38,24,0,9,8,32,42,8,0,8,15,0xffffffff,5,108]
+    if case=='ctxrights':
+        return header + [39,24,0,9,8,32,42,8,8,0,15,0xffffffff,5,108]
     if case=='ctxnative':
         return header + [36,24,0,9,8,32,43,2,4,2,1,0xffffffff,5,113]
     if case=='ctxretry':
@@ -204,6 +208,22 @@ class ThreadContext(unittest.TestCase):
                 words[index] = value
                 with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
                     verify(serial(words),case,19200000)
+
+    def test_ipc_rights_and_reuse(self):
+        for case in ('ctxipc','ctxrights'):
+            for hz in RATES:
+                for index,field in enumerate(('receives','sends','denied','stale'),18):
+                    words = record(case,hz)
+                    words[index] ^= 1
+                    with self.subTest(case=case,hz=hz,field=field),self.assertRaisesRegex(ValueError,field):
+                        verify(serial(words),case,hz)
+
+    def test_ipc_receive_only_cannot_report_send_success(self):
+        for hz in RATES:
+            words = record('ctxrights',hz)
+            words[11] = CASES.index('ctxipc')
+            with self.assertRaisesRegex(ValueError,'sends'):
+                verify(serial(words),'ctxipc',hz)
 
     def test_internal_fault_evidence(self):
         for case in ('ctxnative','ctxretry'):

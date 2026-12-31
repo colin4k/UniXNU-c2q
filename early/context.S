@@ -80,6 +80,20 @@ kthread_call:
     b timer_failed
 #endif
 
+// Run the IPC namespace code at the same alias as taskboot.
+.global ipc_call
+ipc_call:
+#ifdef TEST_KWORKER
+    ldr x5,=KVA
+    mov x4,#RAM
+    sub x5,x5,x4
+    adr x6,ipc_dispatch
+    add x6,x6,x5
+    br x6
+#else
+    b timer_failed
+#endif
+
 // BSD proc and Mach task layout checks use the same high execution alias.
 .global taskboot_call
 taskboot_call:

@@ -5,17 +5,22 @@ EARLY = Path(__file__).resolve().parent/'early'
 
 
 def unit(src):
+    import xnu_ipc
     from xnu_queue import part
     task = (src/'osfmk/kern/task.c').read_text()
     policy = (src/'osfmk/kern/task_policy.c').read_text()
     ref = (src/'osfmk/kern/task_ref.c').read_text()
     return '\n'.join([
+        '#define waitq_held ipc_probe_held',
         '#include <kern/thread.h>\n#include <kern/task.h>\n#include <kern/sched_prim.h>',
         '#include <vm/vm_map.h>\n#include <vm/vm_kern.h>\n#include <vm/vm_protos.h>',
         '#include <vm/vm_shared_region.h>\n#include <sys/proc_ro.h>',
         '#include <sys/resource.h>',
         part((src/'osfmk/kern/policy_internal.h').read_text(),'#define THROTTLE_LEVEL_TIER2 ', '\n'),
         '#include <kern/zalloc_internal.h>',
+        '#include <ipc/port.h>',
+        part((src/'osfmk/kern/policy_internal.h').read_text(),'#define THROTTLE_LEVEL_END ', '\n'),
+        '#include <ipc/ipc_right.h>\n#include <ipc/ipc_pset.h>\n#include <ipc/ipc_notify.h>\n#include <ipc/ipc_kmsg.h>',
         part(task,'#define PHYS_FOOTPRINT_WARNING_LEVEL', 'TUNABLE('),
         part(task,'#define IOMON_DEFAULT_LIMIT', 'int64_t global_logical_writes_count'),
         part(ref,'#define TASK_REF_COUNT_INITIAL', '\n'),
@@ -29,6 +34,7 @@ def unit(src):
         part(task,'kern_return_t\ntask_create_internal(', '/*\n *\ttask_rollup_accounting_info'),
         part(task,'void\ntask_init(void)', 'static inline void\ntask_zone_init('),
         (EARLY/'task_probe.c').read_text(),
+        xnu_ipc.unit(src),
     ])
 
 

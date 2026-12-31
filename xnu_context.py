@@ -3,7 +3,8 @@ import hashlib
 
 DEADLINES = ('ctxcancel','ctxlate','ctxtieevent','ctxtietimeout')
 INTERNAL = ('ctxnative','ctxretry')
-KWORKERS = ('ctxkthread','ctxkthreadvm','ctxkreap',*INTERNAL)
+IPC = ('ctxipc','ctxrights')
+KWORKERS = ('ctxkthread','ctxkthreadvm','ctxkreap',*INTERNAL,*IPC)
 BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault','ctxhash','ctxrefault','ctxktask','ctxktaskvm',*KWORKERS)
 PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack',*BOOT)
 RESIDENT = ('ctxresident','ctxreslow','ctxresstack',*PMAP)
@@ -40,6 +41,11 @@ def expected(case,hz):
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
         if case in KWORKERS:
+            if case in IPC:
+                fields.update(available=32,grabs=42,receives=8,sends=8 if case=='ctxrights' else 0,
+                              denied=0 if case=='ctxrights' else 8,stale=15,
+                              free_bitmap=0xffffffff,root_fault=5,data_aborts=108)
+                return fields
             if case in INTERNAL:
                 fields.update(available=32,grabs=43,serviced=2,map_reads=5 if case=='ctxretry' else 4,
                               write_error=2,gap_error=1,free_bitmap=0xffffffff,root_fault=5,data_aborts=113)

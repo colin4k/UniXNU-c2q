@@ -1,0 +1,150 @@
+static void dispose_port(ipc_port_t p)
+{
+    waitq_link_list_t free_list = {};
+    task_check(p == &endpoint && port_live && port_locked && !space_locked);
+    task_check(ip_active(p) && !p->ip_srights && !p->ip_sorights && !p->ip_pdrequest);
+    task_check(!ipc_port_clear_receiver(p,true,&free_list));
+    task_check(!ip_active(p) && !p->ip_receiver_name && !p->ip_mscount);
+    ip_mq_unlock(p);
+    task_check(os_atomic_dec_orig(&ip_to_object(p)->io_references,relaxed) == 1);
+    port_live = false;
+    ++destroyed;
+}
+
+static mach_port_name_t previous_name, live_name;
+static unsigned receives, sends, denied, stale;
+
+// Entry zero heads the free list. Check the full permutation after every
+// change, including the case where the occupied index is no longer free.
+static void check_table(ipc_space_t s)
+{
+    _Static_assert(IPC_ENTRY_TABLE_MIN == 32,"free list audit uses a 32-bit mask");
+    task_check(!space_locked && !port_locked && !reading && s == &namespace);
+    is_write_lock(s);
+    ipc_entry_table_t table = is_active_table(s);
+    task_check(ipc_entry_table_count(table) == IPC_ENTRY_TABLE_MIN);
+    task_check(s->is_table_free == IPC_ENTRY_TABLE_MIN-1-port_live && !s->is_table_hashed);
+    unsigned seen = 1;
+    if (port_live) {
+        task_check(MACH_PORT_INDEX(live_name) < IPC_ENTRY_TABLE_MIN);
+        seen |= 1u << MACH_PORT_INDEX(live_name);
+    }
+    for (unsigned i=entries[0].ie_next;i;i=entries[i].ie_next) {
+        task_check(i < IPC_ENTRY_TABLE_MIN && !(seen & (1u << i)));
+        task_check(!entries[i].ie_object && !IE_BITS_TYPE(entries[i].ie_bits));
+        seen |= 1u << i;
+    }
+    task_check(seen == UINT32_MAX);
+    is_write_unlock(s);
+}
+
+static void open_space(task_t t)
+{
+    ipc_space_t s = IS_NULL;
+    task_check(!t->itk_space && !namespace.is_task);
+    task_check(ipc_space_create(IPC_LABEL_NONE,&s) == KERN_SUCCESS);
+    task_check(s == &namespace && is_active(s) && !s->is_label);
+    task_check(os_atomic_load(&s->is_bits,relaxed) == (2u << IS_FLAGS_BITS));
+    s->is_task = t;
+    t->itk_space = s;
+    check_table(s);
+    is_write_lock(s);
+    task_check(ipc_entries_hold(s,IPC_ENTRY_TABLE_MIN*7/8) == KERN_SUCCESS);
+    task_check(ipc_entries_hold(s,IPC_ENTRY_TABLE_MIN*7/8+1) == KERN_NO_SPACE);
+    is_write_unlock(s);
+    ipc_port_t p = IP_NULL;
+    mach_port_name_t name = MACH_PORT_NULL;
+    task_check(ipc_port_alloc(s,IPC_PORT_ENFORCE_REPLY_PORT_SEMANTICS |
+        IPC_PORT_ENFORCE_RIGID_REPLY_PORT_SEMANTICS,&name,&p) == KERN_INVALID_ARGUMENT);
+    task_check(!port_live && !p && !name);
+    task_check(ipc_port_translate_receive(s,MACH_PORT_NULL,&p) == KERN_INVALID_NAME);
+    task_check(ipc_port_translate_receive(s,MACH_PORT_MAKE(IPC_ENTRY_TABLE_MIN,0),&p) == KERN_INVALID_NAME);
+    check_table(s);
+}
+
+static void check_stale(ipc_space_t s, mach_port_name_t name)
+{
+    ipc_port_t p = IP_DEAD;
+    task_check(ipc_port_translate_receive(s,name,&p) == KERN_INVALID_NAME);
+    task_check(!p && !port_locked && !reading);
+    ipc_entry_t entry;
+    task_check(ipc_right_lookup_write(s,name,&entry) == KERN_INVALID_NAME && !space_locked);
+    ++stale;
+}
+
+void ipc_dispatch(unsigned index, bool with_send)
+{
+    thread_t t = current_thread();
+    task_check((index == 1 || index == 2) && t->t_tro->tro_task == kernel_task);
+    task_check(t->thread_id == 100 + 2*destroyed + index && t->active);
+    ipc_space_t s = kernel_task->itk_space;
+    task_check(s->is_task == kernel_task && is_active(s));
+    ipc_port_t p = IP_NULL;
+    ipc_entry_t entry;
+    if (index == 1) {
+        task_check(!live_name && !port_live);
+        ipc_port_init_flags_t flags = with_send ? IPC_PORT_INIT_MAKE_SEND_RIGHT : IPC_PORT_INIT_NONE;
+        task_check(ipc_port_alloc(s,flags,&live_name,&p) == KERN_SUCCESS);
+        task_check(p == &endpoint && port_locked && !space_locked && ip_active(p));
+        task_check(p->ip_receiver_name == live_name && ip_in_space(p,s));
+        task_check(p->ip_srights == with_send && p->ip_mscount == with_send);
+        task_check(p->ip_messages.imq_qlimit == MACH_PORT_QLIMIT_DEFAULT && !p->ip_messages.imq_msgcount);
+        ip_mq_unlock(p);
+        if (previous_name) {
+            task_check(MACH_PORT_INDEX(live_name) == MACH_PORT_INDEX(previous_name));
+            task_check(MACH_PORT_GEN(live_name) != MACH_PORT_GEN(previous_name));
+            check_stale(s,previous_name);
+        }
+    } else {
+        task_check(port_live && MACH_PORT_VALID(live_name));
+        task_check(ipc_port_translate_receive(s,live_name,&p) == KERN_SUCCESS);
+        task_check(port_locked && !reading && p == &endpoint && p->ip_receiver_name == live_name);
+        ++receives;
+        ip_mq_unlock(p);
+        kern_return_t kr = ipc_port_translate_send(s,live_name,&p);
+        if (with_send) {
+            task_check(kr == KERN_SUCCESS && port_locked && p == &endpoint);
+            ++sends;
+            ip_mq_unlock(p);
+        } else {
+            task_check(kr == KERN_INVALID_RIGHT && !p && !port_locked);
+            ++denied;
+        }
+        task_check(ipc_right_lookup_write(s,live_name,&entry) == KERN_SUCCESS);
+        task_check(space_locked && entry->ie_object == ip_to_object(&endpoint));
+        task_check(IE_BITS_TYPE(entry->ie_bits) == (with_send ? MACH_PORT_TYPE_SEND_RECEIVE : MACH_PORT_TYPE_RECEIVE));
+        task_check(IE_BITS_UREFS(entry->ie_bits) == with_send);
+        task_check(ipc_right_destroy(s,live_name,entry,true,0) == KERN_SUCCESS);
+        task_check(!port_live && destroyed == receives && sends == no_senders);
+        previous_name = live_name;
+        live_name = MACH_PORT_NULL;
+        check_stale(s,previous_name);
+    }
+    check_table(s);
+}
+
+static void close_space(task_t t, volatile uint64_t *report)
+{
+    ipc_space_t s = t->itk_space;
+    task_check(!port_live && s == &namespace && s->is_task == t);
+    check_table(s);
+    ipc_space_terminate(s);
+    task_check(retired_table && !is_active(s) && !s->is_table_free && !space_freed);
+    task_check(os_atomic_load(&s->is_bits,relaxed) == (1u << IS_FLAGS_BITS));
+    ipc_port_t p = IP_DEAD;
+    task_check(ipc_port_translate_receive(s,MACH_PORT_MAKE(1,0),&p) == KERN_INVALID_TASK);
+    task_check(!p && !reading && !port_locked && !space_locked);
+    s->is_task = TASK_NULL;
+    t->itk_space = IS_NULL;
+    is_release(s);
+    task_check(space_freed && !os_atomic_load(&namespace.is_bits,relaxed));
+    if (report) {
+        task_check(destroyed == 8 && receives == 8 && sends + denied == 8 && stale == 15);
+        report[0] = receives;
+        report[1] = sends;
+        report[2] = denied;
+        report[3] = stale;
+    } else {
+        task_check(!destroyed && !receives && !stale);
+    }
+}

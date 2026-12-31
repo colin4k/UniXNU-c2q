@@ -20,7 +20,7 @@ enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_
                 CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK,
                 CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK, CTX_PMAP, CTX_PVALIAS, CTX_PMAPSTACK,
                 CTX_VMBOOT, CTX_ZONE, CTX_MAP, CTX_FAULT, CTX_HASH, CTX_REFAULT, CTX_KTASK, CTX_KTASKVM,
-                CTX_KTHREAD, CTX_KTHREADVM, CTX_KREAP, CTX_NATIVE, CTX_RETRY };
+                CTX_KTHREAD, CTX_KTHREADVM, CTX_KREAP, CTX_NATIVE, CTX_RETRY, CTX_IPC, CTX_RIGHTS };
 _Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
 static struct slot slots[3];
@@ -29,8 +29,10 @@ static thread_t previous;
 #define READY_QUEUE (test_proc.runq)
 static unsigned queue_levels;
 extern void taskboot_call(uintptr_t,uint64_t *,uintptr_t,uintptr_t);
+extern void ipc_call(unsigned,bool);
+static bool ipc_case(void) { return scenario == CTX_IPC || scenario == CTX_RIGHTS; }
 static void *worker_base;
-static bool kernel_workers(void) { return scenario >= CTX_KTHREAD && scenario <= CTX_RETRY; }
+static bool kernel_workers(void) { return scenario >= CTX_KTHREAD && scenario <= CTX_RIGHTS; }
 static int dynamic_stack(void) { return scenario == CTX_VMSTACK || scenario == CTX_RESSTACK || scenario == CTX_PMAPSTACK || kernel_workers(); }
 static int pool_case(void) { return scenario == CTX_POOL || dynamic_stack(); }
 static int resident_only(void) { return scenario == CTX_RESIDENT || scenario == CTX_RESLOW; }
@@ -183,7 +185,7 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_RETRY);
+    check(which <= CTX_RIGHTS);
     scenario = which;
     native_pmap = scenario >= CTX_PMAP;
     if (scenario == CTX_RESSTACK || native_pmap) {
@@ -693,7 +695,7 @@ void ctx_report(void)
         if (kernel_workers()) {
             kthread_call(WORKER_DONE,NULL,0,(uintptr_t)worker_report);
             check(probe_samples == 16 && awakened == 16 && serviced == (refault_case() ? 2 : 0));
-            taskboot_call(0,NULL,0,0);
+            taskboot_call(0,ipc_case() ? worker_report : NULL,0,0);
             check(probe_free(worker_base) && guard_checks == 68 && installs == 40+serviced);
         }
         probe_finish();

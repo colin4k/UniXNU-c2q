@@ -71,6 +71,10 @@ static thread_t pool_dispatch(thread_t old)
         check(spawn_worker() && spawn_worker() && !spawn_worker());
         make_ready(old);
     } else {
+        if (ipc_case()) {
+            ipc_call(active,scenario == CTX_RIGHTS);
+            identity();
+        }
         // Leave the object resident across B -> C, with its PTE absent.
         if (worker_fault() && switches <= 2) {
             check(active == switches);

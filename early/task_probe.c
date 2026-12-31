@@ -1,11 +1,12 @@
 extern void create_fault_map(uintptr_t, vm_map_t);
 
-static void finish_task(void)
+static void finish_task(volatile uint64_t *report)
 {
     task_t t = kernel_task;
     task_check(t && t->active && t->map == kernel_map && !kernel_map->hdr.nentries);
     task_check(tasks_count == 1 && os_atomic_load(&t->ref_count.ref_count,relaxed) == TASK_REF_COUNT_INITIAL);
     task_check(!t->thread_count && !t->active_thread_count && queue_empty(&t->threads));
+    close_space(t,report);
     // Dispose the fixture only after recording all live-task invariants.
     queue_remove(&tasks,t,task_t,tasks);
     task_check(queue_empty(&tasks));
@@ -20,7 +21,7 @@ static void finish_task(void)
 // map are distinct VM objects sharing this experiment's single kernel pmap.
 void taskboot_dispatch(uintptr_t base, volatile uint64_t *report, uintptr_t demand, uintptr_t worker_end)
 {
-    if (!base) return finish_task();
+    if (!base) return finish_task(report);
     task_check(!kernel_task && !kernproc && !tasks_count && !kernel_map);
     task_check((__builtin_arm_rsr64("daif") & 0x80) && !(base & 4095));
     queue_init(&tasks);
@@ -57,6 +58,6 @@ void taskboot_dispatch(uintptr_t base, volatile uint64_t *report, uintptr_t dema
         create_fault_map(demand,t->map);
         task_check(t->map->hdr.nentries == 1);
     } else if (!worker_end) {
-        finish_task();
+        finish_task(NULL);
     }
 }

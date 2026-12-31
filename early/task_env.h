@@ -1,5 +1,5 @@
 // QEMU-only service adapters for the initial parentless task. Ledger and
-// coalition markers are opaque. No port namespace or BSD daemon is started.
+// coalition markers are opaque. Task kobject ports and BSD daemons are absent.
 extern void resident_failed(void) __attribute__((noreturn));
 static void task_check(int ok) { if (!ok) resident_failed(); }
 #undef panic
@@ -45,10 +45,14 @@ static struct proc_ro *record_ro(task_t t, task_ro_data_t data)
     task_ro.task_data = *data;
     return &task_ro;
 }
+static void open_space(task_t);
+static void close_space(task_t, volatile uint64_t *);
 static void record_ipc(task_t t, unsigned phase)
 {
     task_check(t == kernel_task && ipc_phase+1 == phase && t->active);
     task_check((phase == 1 && !tasks_count) || (phase == 2 && tasks_count == 1));
+    if (phase == 1) open_space(t);
+    task_check(t->itk_space && t->itk_space->is_task == t);
     ipc_phase = phase;
 }
 static void drop_initial_map(vm_map_t map)
