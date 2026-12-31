@@ -1,6 +1,6 @@
 // Single-core virt, IRQs masked. Reserve a private scratch arena beyond the
 // linked image, using the identity alias for page-table and frame access.
-// Only the inline bitmap operations come from XNU. This is not pmap.
+// The scenario selects bitmap or resident frames and direct or XNU leaf updates.
 #define PROBE_PAGE 4096UL
 #define PROBE_PA 0x40200000UL
 #define PROBE_VA 0xfffffff100000000UL
@@ -12,7 +12,7 @@ static struct zone_stats frame_stats;
 static volatile uint64_t *root_slot, *leaves;
 static uintptr_t table_pa, leaf_pa;
 static uint32_t mapped;
-static bool resident_frames;
+static bool resident_frames, native_pmap;
 static unsigned installs, removals, guard_checks, probe_samples;
 static unsigned char extent[PROBE_WINDOW];
 static unsigned abort_count;
@@ -116,6 +116,7 @@ static void probe_init(void)
     *root_slot = table_pa | 3;
     probe_sync();
     probe_fault(PROBE_VA,false,7); // missing L3
+    if (native_pmap) pm_call(PM_INIT,PROBE_VA,PROBE_PA);
 }
 
 static bool probe_map(unsigned page, uintptr_t pa, bool ro)
@@ -124,8 +125,12 @@ static bool probe_map(unsigned page, uintptr_t pa, bool ro)
     uintptr_t va = PROBE_VA + page*PROBE_PAGE;
     mapped |= 1u << ((pa-PROBE_PA)/PROBE_PAGE);
     // Match the bootstrap memory type and shareability. No EL0 or execution.
-    leaves[page] = pa | 0x603 | (3UL << 53) | (ro ? 0x80 : 0);
-    probe_sync();
+    if (native_pmap) {
+        pm_call(ro ? PM_RO : PM_RW,va,pa);
+    } else {
+        leaves[page] = pa | 0x603 | (3UL << 53) | (ro ? 0x80 : 0);
+        probe_sync();
+    }
     probe_translation(va,pa,false);
     if (!ro) probe_translation(va,pa,true);
     ++installs;
@@ -136,8 +141,12 @@ static uintptr_t probe_unmap(unsigned page)
 {
     if (page >= PROBE_WINDOW || !leaves[page]) return 0;
     uintptr_t pa = leaves[page] & PROBE_MASK;
-    leaves[page] = 0;
-    probe_sync();
+    if (native_pmap) {
+        pm_call(PM_REMOVE,PROBE_VA+page*PROBE_PAGE,1);
+    } else {
+        leaves[page] = 0;
+        probe_sync();
+    }
     probe_fault(PROBE_VA + page*PROBE_PAGE,false,7);
     check(probe_read_fault(PROBE_VA + page*PROBE_PAGE) == 7);
     ++abort_count;
@@ -272,11 +281,65 @@ static void probe_stack(void *base, uintptr_t regs)
     ++probe_samples;
 }
 
+static void probe_permissions(void)
+{
+    uintptr_t a = take_frame(), b = take_frame();
+    volatile uint64_t *alias = (void *)PROBE_VA;
+    pm_call(PM_RW,PROBE_VA,a);
+    *alias = 0x87654321;
+    check(*(volatile uint64_t *)a == 0x87654321);
+    pm_call(PM_RO,PROBE_VA,a);
+    probe_translation(PROBE_VA,a,false);
+    results[18] = probe_fault(PROBE_VA,true,15);
+    check(probe_write_fault(PROBE_VA) == (64|15) && *alias == 0x87654321);
+    ++abort_count;
+    pm_call(PM_RW,PROBE_VA,a);
+    *alias = 0x1234;
+    *(volatile uint64_t *)b = 0x5678;
+    // Same VA, new PA. XNU must remove the old PV before replacing it.
+    pm_call(PM_RW,PROBE_VA,b);
+    probe_translation(PROBE_VA,b,true);
+    check(*alias == 0x5678 && *(volatile uint64_t *)a == 0x1234);
+    pm_call(PM_REMOVE,PROBE_VA,1);
+    check(probe_read_fault(PROBE_VA) == 7);
+    pm_call(PM_REMOVE,PROBE_VA,1); // no new invalidation
+    ++abort_count;
+    check(put_frame(a) && put_frame(b));
+}
+
+static void probe_aliases(void)
+{
+    uintptr_t a = take_frame(), b = take_frame(), c = take_frame();
+    uintptr_t va = PROBE_VA+PROBE_PAGE;
+    volatile uint64_t *rw = (void *)PROBE_VA, *ro = (void *)va;
+    pm_call(PM_RW,PROBE_VA,a);
+    pm_call(PM_RO,va,a);
+    pm_call(PM_RW,va+2*PROBE_PAGE,b);
+    pm_call(PM_RW,va+3*PROBE_PAGE,c);
+    *rw = 0xa55a;
+    check(*ro == 0xa55a && probe_write_fault(va) == (64|15));
+    ++abort_count;
+    pm_call(PM_REMOVE,PROBE_VA,1);
+    check(probe_read_fault(PROBE_VA) == 7 && *ro == 0xa55a);
+    ++abort_count;
+    probe_translation(va,a,false);
+    probe_fault(va+PROBE_PAGE,false,7);
+    // A single remove spans three live translations and one gap.
+    pm_call(PM_REMOVE,va,4);
+    for (unsigned i=0;i<4;i++) {
+        check(probe_read_fault(va+i*PROBE_PAGE) == 7);
+        ++abort_count;
+    }
+    check(put_frame(a) && put_frame(b) && put_frame(c));
+}
+
 static void probe_finish(void)
 {
     check(!mapped && installs == removals);
     for (unsigned i=0;i<PROBE_WINDOW;i++) check(!leaves[i] && !extent[i]);
     check(*root_slot == (table_pa|3));
+    struct pm_counts counts;
+    if (native_pmap) pm_call(PM_FINISH,(uintptr_t)&counts,0);
     *root_slot = 0;
     probe_sync();
     results[23] = probe_fault(PROBE_VA,false,5);
@@ -292,4 +355,15 @@ static void probe_finish(void)
     results[21] = guard_checks;
     results[22] = frames.zm_bitmap;
     results[24] = abort_count;
+    if (native_pmap) {
+        if (installs) {
+            check(counts.enters == installs && counts.flushes == removals);
+            check(counts.pages == removals && !counts.nodes);
+        } else {
+            if (counts.nodes) results[18] = counts.nodes;
+            results[19] = counts.enters;
+            results[20] = counts.flushes;
+            results[21] = counts.pages;
+        }
+    }
 }

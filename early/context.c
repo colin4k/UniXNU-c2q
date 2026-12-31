@@ -18,14 +18,14 @@ _Static_assert(sizeof(struct stack_area) > PROBE_PAGE &&
 enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_SLICE, CTX_WAKE, CTX_EQUAL,
                 CTX_EVENT, CTX_ONE, CTX_IDLE, CTX_CANCEL, CTX_LATE,
                 CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK,
-                CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK };
+                CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK, CTX_PMAP, CTX_PVALIAS, CTX_PMAPSTACK, CTX_VMBOOT };
 static enum scenario scenario;
 static struct slot slots[3];
 static unsigned nthreads;
 static thread_t previous;
 #define READY_QUEUE (test_proc.runq)
 static unsigned queue_levels;
-static int dynamic_stack(void) { return scenario == CTX_VMSTACK || scenario == CTX_RESSTACK; }
+static int dynamic_stack(void) { return scenario == CTX_VMSTACK || scenario == CTX_RESSTACK || scenario == CTX_PMAPSTACK; }
 static int pool_case(void) { return scenario == CTX_POOL || dynamic_stack(); }
 static int resident_only(void) { return scenario == CTX_RESIDENT || scenario == CTX_RESLOW; }
 static int traditional_check(void) { return scenario == CTX_WAKE || scenario == CTX_EQUAL; }
@@ -171,9 +171,10 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_RESSTACK);
+    check(which <= CTX_VMBOOT);
     scenario = which;
-    if (scenario == CTX_RESSTACK) {
+    native_pmap = scenario >= CTX_PMAP;
+    if (scenario == CTX_RESSTACK || native_pmap) {
         resident_frames = true;
         resident_call(RES_BOOT,0);
     }
@@ -256,7 +257,7 @@ static void priority_event(thread_t old)
 
 unsigned ctx_complete(void)
 {
-    if (resident_only() || scenario == CTX_PAGES || scenario == CTX_HEAP) return true;
+    if (scenario >= CTX_PAGES && !dynamic_stack()) return true;
     if (pool_case()) return switches == 24;
     if (wait_case()) return switches == (scenario == CTX_EVENT ? 4 : 5);
     return switches == (scenario == CTX_PRIORITY ? 7 : scenario == CTX_FIFO ? 60 : 64);
@@ -539,6 +540,19 @@ void ctx_report(void)
     if (scenario >= CTX_PAGES) {
         if (scenario == CTX_PAGES) probe_pages();
         if (scenario == CTX_HEAP) probe_heap();
+        if (scenario == CTX_VMBOOT) {
+            extern void vmboot_call(uintptr_t,uint64_t *);
+            uint64_t evidence[4];
+            void *base = probe_alloc(4*PROBE_PAGE);
+            check(base != NULL);
+            vmboot_call((uintptr_t)base,evidence);
+            check(probe_free(base) && installs == 4 && removals == 4 && guard_checks == 4);
+            probe_finish();
+            for (unsigned i=18;i<=21;i++) results[i] = evidence[i-18];
+            return;
+        }
+        if (scenario == CTX_PMAP) probe_permissions();
+        if (scenario == CTX_PVALIAS) probe_aliases();
         if (dynamic_stack()) {
             pool_report();
             results[18] = probe_samples;

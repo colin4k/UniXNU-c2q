@@ -17,6 +17,14 @@ def record(case,hz):
         return header + [13,5,0,3,1,2,123131,12,1,1,0,48,0,0x1b1b]
     if case=='ctxtietimeout':
         return header + [14,5,0,3,1,2,123131,22,0,2,1,48,0,0x1b1b]
+    if case=='ctxvmboot':
+        return header + [25,0,0,1,0,32,6,5,2,3,8192,0xffffffff,5,8]
+    if case=='ctxpmap':
+        return header + [22,0,0,1,0,32,4,15,4,4,4,0xffffffff,5,2]
+    if case=='ctxpvalias':
+        return header + [23,0,0,1,0,32,5,1,4,2,5,0xffffffff,5,6]
+    if case=='ctxpmapstack':
+        return header + [24,24,0,9,8,32,34,16,32,32,64,0xffffffff,5,96]
     if case=='ctxresident':
         return header + [19,0,0,1,0,2,64,32,32,0,32,32,1,2]
     if case=='ctxreslow':
@@ -141,6 +149,25 @@ class ThreadContext(unittest.TestCase):
             words[index] = value
             with self.subTest(index=index),self.assertRaisesRegex(ValueError,field):
                 verify(serial(words),'ctxpool',62500000)
+
+    def test_bootstrap_evidence(self):
+        for index,value,field in [(18,4,'zones'),(19,0,'entries'),(20,2,'early_regions'),
+                                  (21,4097,'object_bytes'),(24,4,'data_aborts')]:
+            words = record('ctxvmboot',62500000)
+            words[index] = value
+            with self.subTest(index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),'ctxvmboot',62500000)
+
+    def test_pmap_evidence(self):
+        for case,index,value,field in [
+                ('ctxpmap',18,7,'write_fault'),('ctxpmap',20,3,'flushes'),
+                ('ctxpvalias',17,6,'grabs'),('ctxpvalias',18,0,'pv_nodes'),
+                ('ctxpvalias',21,4,'flush_pages'),('ctxpvalias',24,5,'data_aborts'),
+                ('ctxpmapstack',17,32,'grabs'),('ctxpmapstack',20,31,'unmaps')]:
+            words = record(case,19200000)
+            words[index] = value
+            with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                verify(serial(words),case,19200000)
 
     def test_resident_evidence(self):
         for case,index,value,field in [

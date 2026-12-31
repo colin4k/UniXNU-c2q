@@ -59,6 +59,34 @@ resident_failed:
     b timer_failed
 #endif
 
+// Execute pmap code on the identity alias. Its reverse mappings store
+// kernel virtual pointers to the page-table pages via phystokv.
+.global pm_call
+pm_call:
+#ifdef TEST_PMAP
+    ldr x3,=KVA
+    mov x4,#RAM
+    sub x3,x3,x4
+    b pm_dispatch
+#else
+    b timer_failed
+#endif
+
+.global vmboot_call
+vmboot_call:
+#ifdef TEST_VMBOOT
+    ldr x2,=KVA
+    mov x4,#RAM
+    sub x2,x2,x4
+    adr x3,vmboot_dispatch
+    add x3,x3,x2
+    br x3
+.global memcpy
+.set memcpy,memmove
+#else
+    b timer_failed
+#endif
+
 // Recover only from the two deliberate data accesses below. No exception
 // frame or stack writes are needed. The leaf call owns x0-x4 and LR.
 .global probe_read_fault, probe_write_fault

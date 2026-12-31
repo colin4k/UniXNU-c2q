@@ -1,0 +1,62 @@
+static void check_object(vm_object_t object, vm_object_size_t size)
+{
+    boot_check(((uintptr_t)object & (VM_PAGE_PACKED_PTR_ALIGNMENT-1)) == 0);
+    boot_check(object->vo_size == size && object->ref_count == 1);
+    boot_check(object->alive && object->internal && !object->resident_page_count);
+    boot_check(vm_page_queue_empty(&object->memq));
+}
+
+void vmboot_dispatch(uintptr_t base, volatile uint64_t *report)
+{
+    boot_check(!(base & 4095) && PAGE_SIZE == 4096);
+    backing[OBJECTS] = base;
+    map_data = base+4096;
+    kentry_data = base+8192;
+    map_holes_data = base+12288;
+    map_data_size = kentry_data_size = map_holes_data_size = 4096;
+    zone_bootstrap();
+    boot_check(zpercpu_early_count == 1 && scheduled == 2 && random_inits == 1);
+#if ZSECURITY_CONFIG(SAD_FENG_SHUI)
+    boot_check(submap_inputs == MAX_ZONES-1);
+#endif
+    vm_object_bootstrap();
+    for (unsigned i=0;i<4;i++) {
+        check_object(&special[i].obj,VM_MAX_KERNEL_ADDRESS+1);
+        boot_check(special[i].obj.copy_strategy == MEMORY_OBJECT_COPY_NONE);
+    }
+    boot_check(kernel_object_default->no_tag_update && created == 1);
+    boot_check(vm_object_zone->z_elem_size >= sizeof(struct vm_object));
+    vm_object_zone->z_elems_free = 4096/vm_object_zone->z_elem_size;
+    vm_map_init();
+    boot_check(created == GROUPS && crammed == 3);
+    boot_check(vm_map_entry_zone->z_elems_rsv == 32);
+    boot_check(vm_map_holes_zone->z_elems_rsv == 16384/sizeof(struct vm_map_links));
+    vm_object_t obj = vm_object_allocate(4097);
+    check_object(obj,8192);
+    boot_check(obj->copy_strategy == MEMORY_OBJECT_COPY_SYMMETRIC);
+
+    // Check list primitives independently of the full vm_map_create path.
+    vm_map_t map = early_element(vm_map_zone);
+    vm_map_entry_t first = early_element(vm_map_entry_zone);
+    vm_map_entry_t last = early_element(vm_map_entry_zone);
+    vm_map_entry_t head = vm_map_to_entry(map);
+    map->hdr.page_shift = 12;
+    vm_map_store_init_ll(&map->hdr);
+    first->vme_start = base;
+    first->vme_end = base+4096;
+    last->vme_start = base+8192;
+    last->vme_end = base+16384;
+    first->map_aligned = last->map_aligned = 1;
+    vm_map_store_entry_link_ll(&map->hdr,head,first);
+    vm_map_store_entry_link_ll(&map->hdr,first,last);
+    boot_check(map->hdr.nentries == 2 && head->vme_next == first && head->vme_prev == last);
+    boot_check(first->vme_next == last && last->vme_prev == first && allocated == 4);
+    report[0] = created;
+    report[1] = map->hdr.nentries;
+    report[2] = crammed;
+    report[3] = obj->vo_size;
+    vm_map_store_entry_unlink_ll(&map->hdr,first);
+    boot_check(head->vme_next == last && last->vme_prev == head);
+    vm_map_store_entry_unlink_ll(&map->hdr,last);
+    boot_check(!map->hdr.nentries && head->vme_next == head && head->vme_prev == head);
+}

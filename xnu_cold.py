@@ -12,7 +12,7 @@ OBJS = ROOT/'out/xnu-objects'
 OUT = ROOT/'out/virt'
 RAM = 0x40000000
 SIZE = 512 << 20
-IDENTIFY_TOP = RAM + 0x60000  # shared by the boot arguments and linker guard
+IDENTIFY_TOP = RAM + 0x70000  # shared by the boot arguments and linker guard
 
 
 def read_constants(data):
@@ -197,6 +197,10 @@ SECTIONS {
             flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER',
                      '-DTEST_QUEUE','-DTEST_CONTEXT']
             flags.append(f'-DCTX_MODE={ctx.CASES.index(name)}')
+            if name == 'ctxvmboot':
+                flags.append('-DTEST_VMBOOT')
+            if name in ctx.PMAP:
+                flags.append('-DTEST_PMAP')
             if name in ctx.RESIDENT:
                 flags.append('-DTEST_RESIDENT')
             if name in ctx.VM_CASES:
@@ -225,6 +229,10 @@ SECTIONS {
             extra.extend([OBJS/unit,OBJS/'heap.elf.o'])
         if '-DTEST_RESIDENT' in flags:
             extra.append(OBJS/'resident.elf.o')
+        if '-DTEST_PMAP' in flags:
+            extra.append(OBJS/'pmap.elf.o')
+        if '-DTEST_VMBOOT' in flags:
+            extra.append(OBJS/'vmboot.elf.o')
         variant = source
         for key,data in inputs.items():
             rows = ['.byte '+','.join(map(str,data[i:i+32])) for i in range(0,len(data),32)]

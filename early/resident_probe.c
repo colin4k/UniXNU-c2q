@@ -154,7 +154,11 @@ uintptr_t resident_dispatch(unsigned op, uintptr_t arg, uintptr_t bias)
     case RES_AUDIT: return audit_resident(arg);
     case RES_FINISH:
         require_vm(grab_count == release_stats.vm_page_pages_freed);
-        require_vm(vm_page_free_count == 7 && local_free_pages);
+        // With one refill the global queue holds the reserve and every
+        // returned frame. The 34-grab stack run also performs a second refill.
+        require_vm(grab_count < 31 || grab_count == 34);
+        require_vm(vm_page_free_count == (grab_count == 34 ? 7 : 1+grab_count));
+        require_vm(local_free_pages != NULL);
         return grab_count;
     default: resident_failed();
     }

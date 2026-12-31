@@ -157,6 +157,7 @@ def compile_queue(src,work,compile_arm,kernel):
         *worker_unit(src,thread),
         *waitq_unit(wait,sched,arm,calls,(src/'osfmk/kern/timer.c').read_text()),
         (ROOT/'early/resident.h').read_text(),
+        (ROOT/'early/pmap_probe.h').read_text(),
         (ROOT/'early/vm_probe.c').read_text(),
         (ROOT/'early/context.c').read_text(),
         (ROOT/'early/waitq_probe.c').read_text(),
@@ -165,7 +166,12 @@ def compile_queue(src,work,compile_arm,kernel):
     ]
     (work/'switchcalls.c').write_text('\n'.join(switch))
     (work/'resident.c').write_text(resident_unit(src))
-    for name,path,language in [('resident',work/'resident.c','c'),
+    import xnu_pmap
+    (work/'pmap.c').write_text(xnu_pmap.unit(src))
+    (work/'vmboot.c').write_text(xnu_pmap.boot_unit(src))
+    for name,path,language in [('vmboot',work/'vmboot.c','c'),
+                               ('pmap',work/'pmap.c','c'),
+                               ('resident',work/'resident.c','c'),
                                ('callouts',work/'callouts.c','c'),
                                ('switchcalls',work/'switchcalls.c','c'),
                                ('heap',src/'libkern/c++/priority_queue.cpp','c++')]:

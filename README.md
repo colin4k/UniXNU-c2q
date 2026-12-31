@@ -18,6 +18,8 @@
 
 [XNU 物理页初始化与线程栈分配](XNU.md#xnu-物理页初始化与线程栈分配) 运行固定版本的 vm_page_bootstrap、pmap_startup、vm_page_grab 和 vm_page_release。34 页测试内存中的 2 页用于启动元数据，其余 32 页用于分配。工作线程和实验页表共申请并归还 34 页次。锁、启动映射及部分内核服务由单核测试环境提供。完整内核与 SM-N9860 真机启动仍未验证。
 
+[XNU 内核页表映射与反向映射](XNU.md#xnu-内核页表映射与反向映射) 在预建的页表上执行 pmap_enter 和 pmap_remove，验证只读写入异常、同一物理页的两个虚拟地址及动态栈回收。[Zone 与 VM 对象初始化](XNU.md#zone-与-vm-对象初始化) 在四页固定存储上运行 zone_bootstrap、vm_object_bootstrap 和 vm_map_init。Zone 注册与分配仍由测试代码提供。
+
 [Mach-O 入口交接实验](HANDOFF.md) 使用自编译 ARM64 程序检查段映射、启动参数传递和错误参数拒绝。
 
 QEMU virt 的直接入口现可验证 EL1 页表、权限异常与 4 GiB 以上的物理地址。复测见 [MMU 验证](EARLY.md#el1-地址转换与页面权限)。
