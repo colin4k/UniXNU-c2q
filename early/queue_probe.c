@@ -12,6 +12,10 @@ boolean_t ml_get_interrupts_enabled(void)
     return (masks & 128) == 0;
 }
 
+#ifdef C2Q_CONTEXT_PROBE
+static void ctx_timer_event(unsigned event);
+#endif
+
 static void fired(void *arg, void *cookie)
 {
     struct timer_call *call = arg;
@@ -21,7 +25,7 @@ static void fired(void *arg, void *cookie)
     check(!call->tc_queue && cookie == &call->tc_ttd);
     check(test_proc.timer_call_ttd == call->tc_ttd && mach_absolute_time() >= call->tc_soft_deadline);
 #ifdef C2Q_CONTEXT_PROBE
-    if (call == &events[1]) ast_on(AST_PREEMPT | AST_URGENT);
+    if (call != &events[2]) ctx_timer_event((call-events)+1);
 #endif
     sequence = sequence * 10 + (call - events) + 1;
     ++callbacks;
@@ -46,7 +50,7 @@ static void quantum(void *arg, void *cookie)
     check(sequence == 31 && getCpuDatap()->rtclock_timer.queue.count == 1);
     running_timer_clear(&test_proc,RUNNING_TIMER_QUANTUM);
 #ifdef C2Q_CONTEXT_PROBE
-    ast_on(AST_PREEMPT | AST_URGENT | AST_QUANTUM);
+    ctx_timer_event(4);
 #endif
     sequence = sequence * 10 + 4;
     ++callbacks;

@@ -6,12 +6,14 @@ struct slot {
     unsigned char stack[5120] __attribute__((aligned(16)));
     arm_kernel_context_t context;
 };
-enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_SLICE };
+enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_SLICE, CTX_WAKE, CTX_EQUAL };
 static enum scenario scenario;
 static struct slot slots[3];
 static unsigned nthreads;
 static thread_t previous;
-static struct run_queue ready;
+#define READY_QUEUE (test_proc.runq)
+static unsigned queue_levels;
+static int traditional_check(void) { return scenario == CTX_WAKE || scenario == CTX_EQUAL; }
 static unsigned blocked, awakened, removed;
 static uint64_t dispatches = 1; // one-based thread IDs, starting at A
 
@@ -36,6 +38,7 @@ static void identity(void)
 {
     thread_t t = &slots[active].thread;
     check(current_thread() == t && getCpuDatap() == local_cpu);
+    check(test_proc.current_pri == t->sched_pri);
     check(local_cpu->cpu_active_thread == t && test_proc.active_thread == t);
     check(t->last_processor == &test_proc && REG(TPIDR_EL0) == 0x5240);
     check(REG(TPIDRRO_EL0) == t->machine.cthread_self && REG(CONTEXTIDR_EL1) == t->thread_id);
@@ -62,29 +65,29 @@ static void audit_ready(void)
                   t->sched_pri >= BASEPRI_PREEMPT;
         bitmap_set(bits,t->sched_pri);
     }
-    check(ready.count == count && ready.highq == high && ready.urgency == urgent);
-    for (unsigned i=0;i<BITMAP_LEN(NRQS);i++) check(bits[i] == ready.bitmap[i]);
-    thread_t head = run_queue_peek(&ready);
+    check(READY_QUEUE.count == count && READY_QUEUE.highq == high && READY_QUEUE.urgency == urgent);
+    for (unsigned i=0;i<BITMAP_LEN(NRQS);i++) check(bits[i] == READY_QUEUE.bitmap[i]);
+    thread_t head = run_queue_peek(&READY_QUEUE);
     check(count ? (head && head->sched_pri == high) : !head);
 }
 
 static void make_ready(thread_t t)
 {
     check(t->state == TH_RUN && (unsigned)t->sched_pri < NRQS);
-    int higher = t->sched_pri > ready.highq;
-    thread_set_runq_locked(t,&test_proc);
-    check(run_queue_enqueue(&ready,t,SCHED_TAILQ) == higher);
+    int higher = t->sched_pri > READY_QUEUE.highq;
+    thread_assert_runq_null(t);
+    check(sched_traditional_processor_enqueue(&test_proc,t,SCHED_TAILQ) == higher);
 }
 
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_SLICE);
+    check(which <= CTX_EQUAL);
     scenario = which;
     nthreads = scenario >= CTX_FIFO ? 3 : 2;
     preempt_pri_init();
-    run_queue_init(&ready);
-    check(!run_queue_peek(&ready) && ready.highq == NOPRI);
+    run_queue_init(&READY_QUEUE);
+    check(!run_queue_peek(&READY_QUEUE) && READY_QUEUE.highq == NOPRI);
     local_cpu = getCpuDatap();
     local_cpu->cpu_pending_ast = AST_NONE;
     local_cpu->cpu_tpidr_el0 = 0x5240;
@@ -103,6 +106,13 @@ thread_t ctx_init(uint64_t hz, unsigned which)
         // C crosses the 64-bit bitmap boundary. B enters the queue before C.
         const int priorities[] = {31,20,70};
         s->thread.sched_pri = scenario == CTX_PRIORITY ? priorities[i] : BASEPRI_DEFAULT;
+        if (traditional_check()) {
+            s->thread.sched_pri = i == 2 ? 20 : 47;
+            if (scenario == CTX_WAKE && i == 1) {
+                s->thread.sched_pri = 70;
+                s->thread.state = TH_WAIT;
+            }
+        }
         s->thread.last_processor = &test_proc;
         for (unsigned j=0;j<10;j++) k->ss.x[j] = MARK(i,0)+j;
         k->ss.fp = MARK(i,0)+10;
@@ -110,9 +120,11 @@ thread_t ctx_init(uint64_t hz, unsigned which)
         k->ss.sp = (uintptr_t)k;
         for (unsigned j=0;j<8;j++) k->ns.d[j] = MARK(i,0)+11+j;
         k->ns.fpcr = (i+1)<<22;
-        if (i) make_ready(&s->thread);
+        if (i && s->thread.state == TH_RUN) make_ready(&s->thread);
     }
     test_proc.active_thread = &slots[0].thread;
+    test_proc.current_pri = test_proc.active_thread->sched_pri;
+    test_proc.first_timeslice = true;
     audit_ready();
     return test_proc.active_thread;
 }
@@ -160,8 +172,8 @@ static void priority_event(thread_t old)
     case 5: {
         thread_t b = &slots[1].thread;
         check(b->__runq.runq == &test_proc && b->sched_pri == 20);
-        run_queue_remove(&ready,b);
-        check(!ready.count && ready.highq == NOPRI && !run_queue_peek(&ready));
+        run_queue_remove(&READY_QUEUE,b);
+        check(!READY_QUEUE.count && READY_QUEUE.highq == NOPRI && !run_queue_peek(&READY_QUEUE));
         ++removed;
         b->sched_pri = 71;
         make_ready(b);
@@ -186,20 +198,37 @@ thread_t ctx_next(unsigned from_irq)
     thread_t old = current_thread();
     check(old->state == TH_RUN && !ctx_complete());
     if (scenario == CTX_PRIORITY) priority_event(old);
-    if (old->state == TH_RUN) make_ready(old);
-    thread_t head = run_queue_peek(&ready);
-    check(head && head != old && head->state == TH_RUN);
-    thread_t next = run_queue_dequeue(&ready,SCHED_HEADQ);
-    check(next == head);
+    thread_t next;
+    if (traditional_check()) {
+        if (!from_irq) {
+            check(active == 1 && ctx_stop);
+            old->state = TH_WAIT;
+        }
+        thread_t head = run_queue_peek(&READY_QUEUE);
+        check(head && head->state == TH_RUN);
+        check(!from_irq || !test_proc.first_timeslice);
+        next = sched_traditional_choose_thread(&test_proc,from_irq ? old->sched_pri : NOPRI,
+                                               from_irq ? AST_PREEMPT | AST_URGENT | AST_QUANTUM : AST_NONE);
+        check(next == head);
+        if (old->state == TH_RUN) make_ready(old);
+    } else {
+        if (old->state == TH_RUN) make_ready(old);
+        thread_t head = run_queue_peek(&READY_QUEUE);
+        check(head && head != old && head->state == TH_RUN);
+        next = run_queue_dequeue(&READY_QUEUE,SCHED_HEADQ);
+        check(next == head);
+    }
     previous = old;
     switches++;
     preemptions += from_irq;
     unsigned i = 0;
     while (i < nthreads && next != &slots[i].thread) ++i;
     check(i < nthreads);
-    if (scenario != CTX_PRIORITY) check(i == switches % nthreads);
+    if (scenario != CTX_PRIORITY && !traditional_check()) check(i == switches % nthreads);
     active = i;
     test_proc.active_thread = next;
+    test_proc.current_pri = next->sched_pri;
+    test_proc.first_timeslice = true;
     // The FIFO trace wraps modulo 2^64. The check above covers every pick.
     dispatches = dispatches*10 + active+1;
     audit_ready();
@@ -245,6 +274,34 @@ void ctx_arm(void)
     test_proc.running_timers_active = true;
     timer_set_deadline(EndOfAllTime);
     check(local_cpu->rtcPop == run_deadline);
+}
+
+// Observe the traditional scheduler at 2, 4 and 8 ms. Only the middle
+// callback ends a quantum. Neither of the other two may force a switch.
+static void ctx_timer_event(unsigned event)
+{
+    if (!traditional_check()) {
+        if (event == 4) ast_on(AST_PREEMPT | AST_URGENT | AST_QUANTUM);
+        if (event == 2) ast_on(AST_PREEMPT | AST_URGENT);
+        return;
+    }
+    check(test_proc.current_pri == current_thread()->sched_pri && test_proc.first_timeslice);
+    if (event == 4) {
+        if (scenario == CTX_WAKE) wake(1);
+        test_proc.first_timeslice = false;
+    }
+    audit_ready();
+    queue_levels = (queue_levels << 8) | READY_QUEUE.highq;
+    ast_t request = sched_traditional_processor_csw_check(&test_proc);
+    if (event == 4) {
+        check(request == (AST_PREEMPT | AST_URGENT));
+        ast_on(request | AST_QUANTUM);
+    } else {
+        check(request == AST_NONE);
+        // Ask the independent chooser with the same strict priority cutoff.
+        check(!sched_traditional_choose_thread(&test_proc,test_proc.current_pri+1,AST_NONE));
+        audit_ready();
+    }
 }
 
 static void scratch(const uint64_t *frame)
@@ -311,6 +368,7 @@ wait_result_t thread_block_reason(thread_continue_t cont, void *param, ast_t rea
 
 thread_t ctx_irq_exit(void)
 {
+    unsigned before = switches;
     unsigned first = scenario != CTX_SLICE && results[15] == 1;
     ast_taken_kernel();
     identity();
@@ -321,7 +379,7 @@ thread_t ctx_irq_exit(void)
         ++deferred;
     }
     check(ast_peek(AST_PREEMPTION)==AST_NONE);
-    return first ? NULL : previous;
+    return switches == before ? NULL : previous;
 }
 
 unsigned ctx_returned(const uint64_t *frame)
@@ -334,12 +392,14 @@ unsigned ctx_returned(const uint64_t *frame)
 }
 
 // Unwind each suspended IRQ and require progress after ERET in every loop.
-void ctx_completed(const uint64_t *frame)
+unsigned ctx_completed(const uint64_t *frame)
 {
     identity();
     scratch(frame);
-    check(frame[0] == 1 && ctx_stop && finished == active);
+    check(frame[0] == 1 && ctx_stop);
+    check(active == (traditional_check() ? 1-finished : finished));
     finished++;
+    return traditional_check() && !active;
 }
 
 void ctx_report(void)
@@ -350,7 +410,7 @@ void ctx_report(void)
     if (scenario == CTX_PRIORITY) {
         check(slots[1].thread.state == TH_WAIT && slots[2].thread.state == TH_WAIT);
     }
-    if (scenario == CTX_IRQ_PAIR || scenario == CTX_WAKING) {
+    if (scenario == CTX_IRQ_PAIR || scenario == CTX_WAKING || traditional_check()) {
         check(results[15]==3 && results[16]==4 && results[17]==3142);
         check(results[21]==EndOfAllTime && results[22]==0x7fffffff);
     }
@@ -360,14 +420,26 @@ void ctx_report(void)
     results[13] = preemptions;
     results[14] = visits[0];
     results[15] = visits[1];
+    if (traditional_check()) {
+        check(READY_QUEUE.count == 1 && READY_QUEUE.highq == 20 && !visits[2]);
+        check(slots[1].thread.state == TH_WAIT);
+        results[16] = returns;
+        results[17] = finished;
+        results[18] = owners;
+        results[19] = dispatches;
+        results[20] = queue_levels;
+        results[21] = reasons;
+        results[22] = awakened;
+        return;
+    }
     if (nthreads == 3) {
         results[16] = visits[2];
         results[17] = dispatches;
-        results[18] = ready.count;
+        results[18] = READY_QUEUE.count;
         results[19] = scenario == CTX_SLICE ? owners : blocked;
         results[20] = scenario == CTX_SLICE ? returns : awakened;
         results[21] = scenario == CTX_SLICE ? reasons : removed;
-        results[22] = scenario == CTX_SLICE ? finished : ready.highq+1;
+        results[22] = scenario == CTX_SLICE ? finished : READY_QUEUE.highq+1;
         return;
     }
     results[16] = returns;

@@ -196,7 +196,7 @@ SECTIONS {
             flags = ['-DTEST_PLATFORM','-DTEST_CHAIN','-DTEST_IDENTIFY','-DTEST_TIMER',
                      '-DTEST_QUEUE','-DTEST_CONTEXT']
             flags.append(f'-DCTX_MODE={ctx.CASES.index(name)}')
-            if name in ('ctxirq','ctxwaking','ctxslice'):
+            if name in ('ctxirq','ctxwaking','ctxslice','ctxwake','ctxequal'):
                 flags.append('-DTEST_PREEMPT')
             labels.append((name,lab.BASE,flags))
     # Keep the ELF headers out of QEMU's address space and all code in virt RAM.

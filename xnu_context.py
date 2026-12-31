@@ -1,7 +1,7 @@
 """QEMU-only ARM64 kernel context checks with the pinned XNU cswitch object."""
 import hashlib
 
-CASES = ('ctxpair','ctxirq','ctxwaking','ctxfifo','ctxprio','ctxslice')
+CASES = ('ctxpair','ctxirq','ctxwaking','ctxfifo','ctxprio','ctxslice','ctxwake','ctxequal')
 # No external relocations are expected before the first return.
 FRAGMENTS = {
     'machine_load_context': (148,'a9cb549399cc7ad32eaa02a66a20dac77e4d7b08e1d593d0337877bd3a419ef6'),
@@ -27,6 +27,13 @@ def expected(case,hz):
         raise ValueError('Unknown thread context scenario')
     fields = dict(list(clocks('missinghz').items())[:10])
     mode = CASES.index(case)
+    if case in ('ctxwake','ctxequal'):
+        wake = case == 'ctxwake'
+        fields.update(cntfrq=hz,mode=mode,switches=2,preemptions=1,checks_a=2,checks_b=1,
+                      returns=3,resumed=2,owners=112,dispatches=121,
+                      queue_levels=0x14462f if wake else 0x2f2f2f,reasons=7,awakened=int(wake),
+                      pending_active=0,interrupts=0x1b1b1b)
+        return fields
     if case in ('ctxfifo','ctxprio','ctxslice'):
         order = {'ctxfifo':'123'*20+'1', 'ctxprio':'13123121', 'ctxslice':'123'*3+'1'}[case]
         sliced = case == 'ctxslice'

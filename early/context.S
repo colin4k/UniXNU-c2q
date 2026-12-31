@@ -119,6 +119,7 @@ spin_\label\()_end:
     mov x0,sp
     bl ctx_completed
     add sp,sp,#176
+    cbnz w0,ctx_done
     dispatch 0
     sample 0
     b ctx_done

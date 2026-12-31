@@ -34,6 +34,8 @@ def compile_queue(src,work,compile_arm,kernel):
     common = (src/'osfmk/arm/cpu_common.c').read_text()
     sched = (src/'osfmk/kern/sched_prim.c').read_text()
     thread = (src/'osfmk/kern/thread.c').read_text()
+    traditional = (src/'osfmk/kern/sched_traditional.c').read_text()
+    traditional = traditional[traditional.index('static inline run_queue_t\nrunq_for_processor('):]
     switch = [
         '#define C2Q_CONTEXT_PROBE 1',
         *unit,
@@ -52,6 +54,12 @@ def compile_queue(src,work,compile_arm,kernel):
         part(sched,'boolean_t\npriority_is_urgent(int priority)', '#endif /* CONFIG_SCHED_TIMESHARE_CORE */'),
         part(thread,'void\nthread_set_runq_locked(', 'void\nthread_set_honor_qlimit('),
         part(sched,'void\nrun_queue_init(', 'static bool\nrt_runq_enqueue('),
+        'static const boolean_t sched_traditional_use_pset_runqueue = FALSE;',
+        part(traditional,'static inline run_queue_t\nrunq_for_processor(', 'static thread_t\nsched_traditional_choose_thread('),
+        part(traditional,'static thread_t\nsched_traditional_choose_thread_from_runq(', 'static sched_mode_t\nsched_traditional_initial_thread_sched_mode('),
+        part(traditional,'static thread_t\nsched_traditional_choose_thread(', '/*\n *\tsched_traditional_choose_thread_from_runq:'),
+        part(traditional,'static boolean_t\nsched_traditional_processor_enqueue(', 'static boolean_t\nsched_traditional_processor_queue_empty('),
+        part(traditional,'static ast_t\nsched_traditional_processor_csw_check(', 'static boolean_t\nsched_traditional_processor_queue_has_priority('),
         (ROOT/'early/context.c').read_text(),
     ]
     (work/'switchcalls.c').write_text('\n'.join(switch))

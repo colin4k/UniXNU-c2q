@@ -11,6 +11,10 @@ def record(case,hz):
     header = [0xfffffff00803b000,0xfffffff00800c000,13680,8,1,0,19200000,0,0,0x17000000,hz]
     if case=='ctxpair':
         return header + [0,64,0,33,32,0,0,0,0,0,0,0,0,0]
+    if case=='ctxwake':
+        return header + [6,2,1,2,1,3,2,112,121,0x14462f,7,1,0,0x1b1b1b]
+    if case=='ctxequal':
+        return header + [7,2,1,2,1,3,2,112,121,0x2f2f2f,7,0,0,0x1b1b1b]
     if case=='ctxfifo':
         return header + [3,60,0,21,20,20,0x51f84ff3b31f84ff,2,0,0,0,32,0,0]
     if case=='ctxprio':
@@ -67,6 +71,20 @@ class ThreadContext(unittest.TestCase):
             words[index] = value
             with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
                 verify(serial(words),case,19200000)
+
+    def test_traditional_scheduler_decisions(self):
+        for case in ('ctxwake','ctxequal'):
+            for index,value,field in [(13,2,'preemptions'),(18,122,'owners'),(19,131,'dispatches'),
+                                      (20,0x14142f,'queue_levels'),(21,5,'reasons')]:
+                words = record(case,62500000)
+                words[index] = value
+                with self.subTest(case=case,index=index),self.assertRaisesRegex(ValueError,field):
+                    verify(serial(words),case,62500000)
+        # Even with the mode corrected, identical switch counts cannot hide a different queue.
+        words = record('ctxequal',62500000)
+        words[11] = 6
+        with self.assertRaisesRegex(ValueError,'queue_levels'):
+            verify(serial(words),'ctxwake',62500000)
 
     @unittest.skipUnless((OBJS/'cswitch.o').exists(),'run diagnostic_sources.py --entry')
     def test_object_integrity(self):
