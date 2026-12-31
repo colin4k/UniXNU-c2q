@@ -1,6 +1,19 @@
-// Single CPU, private WQT_QUEUE only. No allocation, promotion,
-// port sets or turnstiles. All simulated locks must balance with IRQs masked.
+// Single CPU. One FIFO for event tests or one priority waitq for a port.
+// The port interlock belongs to the IPC unit. Its callback checks ownership.
 static struct waitq channel;
+static struct turnstile receiver_ts;
+static struct waitq *receiver_port;
+static bool in_port_lock;
+static struct waitq *local_safeq(waitq_t q)
+{
+    check(in_port_lock && q.wq_q == receiver_port && waitq_type(q) == WQT_PORT);
+    check(q.wq_q->waitq_ts == &receiver_ts);
+    return &receiver_ts.ts_waitq;
+}
+static bool local_queue(struct waitq *q)
+{
+    return q == &channel || q == &receiver_ts.ts_waitq;
+}
 static int channel_lock, wait_preempt;
 static thread_t locked_waiter;
 static void lock_waiter(thread_t t)
@@ -15,15 +28,19 @@ static void unlock_waiter(thread_t t)
 }
 static void init_ticket(hw_lck_ticket_t *ticket)
 {
-    check(ticket == &channel.waitq_interlock && !channel_lock);
+    check((ticket == &channel.waitq_interlock || ticket == &receiver_ts.ts_waitq.waitq_interlock) && !channel_lock);
     ticket->lck_valid = 1;
 }
 void waitq_lock(waitq_t q)
 {
-    check(!ml_get_interrupts_enabled() && q.wq_q == &channel && waitq_type(q) == WQT_QUEUE);
+    check(!ml_get_interrupts_enabled() && local_queue(q.wq_q) && waitq_valid(q));
     take(&channel_lock);
 }
-bool waitq_held(waitq_t q) { return q.wq_q == &channel && channel_lock; }
+bool waitq_held(waitq_t q)
+{
+    if (q.wq_q == receiver_port) return in_port_lock;
+    return local_queue(q.wq_q) && channel_lock;
+}
 void waitq_unlock(waitq_t q)
 {
     check(waitq_held(q) && (!locked_waiter || (locked_waiter->state & TH_WAKING)));
@@ -54,16 +71,17 @@ void waitq_unlock(waitq_t q)
 #define is_kerneltask(...) (queue_failed(),false)
 #undef turnstile_stats_update
 #define turnstile_stats_update(...)
-#define turnstile_waitq_add_thread_priority_queue(...) queue_failed()
-#define turnstile_recompute_priority_locked(...) queue_failed()
-#define turnstile_update_inheritor_locked(...) queue_failed()
+#define turnstile_update_inheritor_locked(ts) check((ts)==&receiver_ts && !(ts)->ts_inheritor)
+#define turnstile_kernel_update_inheritor_on_wake_locked(...) queue_failed()
+#ifndef max
+#define max(a,b) MAX(a,b)
+#endif
 #define waitq_stats_count_wait(...) ((void)0)
 #define waitq_stats_count_wakeup(...) ((void)0)
 #define waitq_set_first_prepost(...) (queue_failed(),NULL)
-#define waitq_get_safeq(...) (queue_failed(),(struct waitq *)NULL)
-static bool waitq_is_global(waitq_t q) { check(q.wq_q == &channel); return false; }
+#define waitq_get_safeq(q) local_safeq(q)
+static bool waitq_is_global(waitq_t q) { check(local_queue(q.wq_q)); return false; }
 #define waitq_empty(...) (queue_failed(),false)
-#define waitq_prioq_iterate_locked(...) queue_failed()
-#define do_waitq_select_n_locked_sets(...) queue_failed()
+#define do_waitq_select_n_locked_sets(q,args) check(in_port_lock && (q).wq_q==receiver_port && circle_queue_empty(&receiver_port->waitq_links))
 #define __waitq_invalid_panic(...) queue_failed()
 #define maybe_adjust_thread_pri(t,flags,q) check(!((flags) & WAITQ_PROMOTE_PRIORITY))

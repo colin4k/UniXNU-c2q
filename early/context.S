@@ -85,8 +85,8 @@ kthread_call:
 ipc_call:
 #ifdef TEST_KWORKER
     ldr x5,=KVA
-    mov x4,#RAM
-    sub x5,x5,x4
+    mov x7,#RAM
+    sub x5,x5,x7
     adr x6,ipc_dispatch
     add x6,x6,x5
     br x6

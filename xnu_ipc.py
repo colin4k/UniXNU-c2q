@@ -50,7 +50,9 @@ def messages(src):
     queue = (ipc/'ipc_mqueue.c').read_text()
     refs = (src/'libkern/os/refcnt.c').read_text()
     return [
+        (EARLY/'port_wait.h').read_text(),
         (EARLY/'message_env.h').read_text(),
+        (EARLY/'port_ipc.h').read_text(),
         part(refs,'#define OS_REFCNT_MAX_COUNT ', '\n'),
         part(refs,'static inline void\nos_ref_check_retain(', '\n#if OS_REFCNT_DEBUG'),
         part(refs,'static inline void\n__os_ref_retain(', 'void\nos_ref_retain_floor_internal('),
@@ -69,5 +71,7 @@ def messages(src):
         part(queue,'static void\nipc_mqueue_post(', 'static void\nipc_mqueue_receive_results('),
         *functions(queue,'mach_msg_return_t ipc_mqueue_send_locked','void ipc_mqueue_select_on_thread_locked',
                    'wait_result_t ipc_mqueue_receive_on_thread_and_unlock'),
+        part(queue,'static void\nipc_mqueue_receive_results(', 'void\nipc_mqueue_receive_continue('),
+        *functions(queue,'void ipc_mqueue_receive'),
         (EARLY/'message_probe.c').read_text(),
     ]

@@ -4,7 +4,8 @@ import hashlib
 DEADLINES = ('ctxcancel','ctxlate','ctxtieevent','ctxtietimeout')
 INTERNAL = ('ctxnative','ctxretry')
 MESSAGES = ('ctxmsg','ctxfull','ctxshort')
-IPC = ('ctxipc','ctxrights',*MESSAGES)
+BLOCKING = ('ctxdirect','ctxrequeue')
+IPC = ('ctxipc','ctxrights',*MESSAGES,*BLOCKING)
 KWORKERS = ('ctxkthread','ctxkthreadvm','ctxkreap',*INTERNAL,*IPC)
 BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault','ctxhash','ctxrefault','ctxktask','ctxktaskvm',*KWORKERS)
 PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack',*BOOT)
@@ -42,6 +43,11 @@ def expected(case,hz):
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
         if case in KWORKERS:
+            if case in BLOCKING:
+                fields.update(switches=40,checks_b=16,available=32,grabs=42,waits=8,resumes=8,
+                              direct=8 if case=='ctxdirect' else 0,retries=8 if case=='ctxrequeue' else 0,
+                              free_bitmap=0xffffffff,root_fault=5,data_aborts=108)
+                return fields
             if case in MESSAGES:
                 posted = {'ctxmsg':16,'ctxfull':40,'ctxshort':24}[case]
                 fields.update(available=32,grabs=42,posted=posted,delivered=16 if case=='ctxshort' else posted,

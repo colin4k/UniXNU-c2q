@@ -71,9 +71,19 @@ static thread_t pool_dispatch(thread_t old)
         check(spawn_worker() && spawn_worker() && !spawn_worker());
         make_ready(old);
     } else {
-        if (ipc_case()) {
+        if (blocking_ipc()) {
+            if (switches%5 != 4) {
+                ipc_call(active,true,0,scenario == CTX_REQUEUE,port_event);
+                identity();
+                if (active == 2) {
+                    check(switches%5 == 2 && run_queue_peek(&READY_QUEUE) == &slots[1].thread);
+                    make_ready(old);
+                    return sched_traditional_choose_thread(&test_proc,NOPRI,AST_NONE);
+                }
+            }
+        } else if (ipc_case()) {
             unsigned count = scenario == CTX_MSG ? 2 : scenario == CTX_FULL ? 5 : scenario == CTX_SHORT ? 3 : 0;
-            ipc_call(active,scenario != CTX_IPC,count,scenario == CTX_SHORT);
+            ipc_call(active,scenario != CTX_IPC,count,scenario == CTX_SHORT,NULL);
             identity();
         }
         // Leave the object resident across B -> C, with its PTE absent.
@@ -117,7 +127,7 @@ static void pool_report(void)
     reap_workers();
     identity();
     check(retired == created && nthreads == 1 && !READY_QUEUE.count);
-    check(created == 16 && reclaimed == 16 && visits[2] == 8);
+    check(created == 16 && reclaimed == 16 && visits[2] == (blocking_ipc() ? 16 : 8));
     results[16] = visits[2];
     results[17] = created;
     results[18] = retired;

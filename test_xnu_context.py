@@ -21,6 +21,10 @@ def record(case,hz):
         return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
     if case=='ctxrefault':
         return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    if case=='ctxdirect':
+        return header + [43,40,0,9,16,32,42,8,8,8,0,0xffffffff,5,108]
+    if case=='ctxrequeue':
+        return header + [44,40,0,9,16,32,42,8,8,0,8,0xffffffff,5,108]
     if case=='ctxmsg':
         return header + [40,24,0,9,8,32,42,16,16,0,0,0xffffffff,5,108]
     if case=='ctxfull':
@@ -219,6 +223,15 @@ class ThreadContext(unittest.TestCase):
         for case in ('ctxmsg','ctxfull','ctxshort'):
             for hz in RATES:
                 for index,field in enumerate(('posted','delivered','full_timeouts','short_reads'),18):
+                    words = record(case,hz)
+                    words[index] ^= 1
+                    with self.subTest(case=case,hz=hz,field=field),self.assertRaisesRegex(ValueError,field):
+                        verify(serial(words),case,hz)
+
+    def test_blocking_receiver(self):
+        for case in ('ctxdirect','ctxrequeue'):
+            for hz in RATES:
+                for index,field in enumerate(('waits','resumes','direct','retries'),18):
                     words = record(case,hz)
                     words[index] ^= 1
                     with self.subTest(case=case,hz=hz,field=field),self.assertRaisesRegex(ValueError,field):

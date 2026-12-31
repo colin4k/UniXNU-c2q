@@ -22,7 +22,13 @@ void thread_go(thread_t t, wait_result_t result, bool handoff)
 {
     check(!channel_lock && locked_waiter == t && !handoff && t != current_thread());
     if (kernel_workers()) {
-        check(!t->started && t->state == (TH_WAIT | TH_UNINT) && t->thread_magic == THREAD_MAGIC);
+        check(t->thread_magic == THREAD_MAGIC);
+        if (t->started) {
+            check(blocking_ipc() && in_port_lock && wait_preempt && t == &slots[1].thread);
+            check(t->state == (TH_WAIT|TH_UNINT|TH_WAKING) && waitq_is_null(t->waitq));
+        } else {
+            check(t->state == (TH_WAIT|TH_UNINT));
+        }
         check(result == THREAD_AWAKENED && t->wait_result == THREAD_WAITING && t->kernel_stack);
         xnu_thread_go(t,result,handoff);
         check(t->state == TH_RUN && t->wait_result == result);

@@ -1,0 +1,4 @@
+// IPC runs at the kernel alias. The callback keeps scheduling and the
+// per-CPU run queue at the same identity alias as Switch_context.
+enum port_action { PORT_PREPARE, PORT_WAIT, PORT_BLOCK, PORT_FIND, PORT_RESUME, PORT_FINISH };
+typedef thread_t (*port_callback_t)(enum port_action,struct waitq *,thread_t);
