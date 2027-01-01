@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import sys
 import tempfile
 
@@ -101,13 +102,6 @@ OPTION_KEYS = {
 TOP_KEYS = frozenset(('schema_version', 'stage', 'options', 'inputs', 'outputs'))
 PENDING_KEYS = frozenset(('schema_version', 'stage', 'options', 'inputs'))
 SMP_COMMAND = 'python3 -c "import xnu_smp; xnu_smp.build()"'
-BASE_COMMANDS = {
-    'sources': 'python3 diagnostic_sources.py',
-    'cold': 'python3 xnu_cold.py',
-    'smp': SMP_COMMAND,
-    'early': 'sh early/build.sh',
-    'efi': 'sh build.sh',
-}
 
 
 class StaleBuild(RuntimeError):
@@ -140,39 +134,144 @@ class _Scan:
     def __init__(self, root):
         self.root = root
         self._early = None
+        self._early_problems = ()
         self._sources = None
+        self._source_problems = ()
         self._inputs = {}
         self._deps = {}
         self._digests = {}
 
+    def _error_relative(self, error, fallback):
+        name = getattr(error, 'filename', None)
+        if isinstance(name, bytes):
+            try:
+                name = os.fsdecode(name)
+            except Exception:
+                name = None
+        if isinstance(name, str):
+            candidate = Path(name)
+            if not candidate.is_absolute():
+                candidate = self.root / candidate
+            try:
+                rel = candidate.relative_to(self.root).as_posix()
+            except ValueError:
+                rel = ''
+            if _valid_path(rel):
+                return rel
+        return fallback
+
+    def _directory(self, rel, base, problems):
+        try:
+            link = base.is_symlink()
+            info = base.stat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            problems.append((rel, 'unreadable'))
+            return False
+        if link or not stat.S_ISDIR(info.st_mode):
+            problems.append((rel, 'unreadable'))
+            return False
+        return True
+
+    def _entries(self, rel, base, problems):
+        try:
+            return list(base.rglob('*'))
+        except OSError as error:
+            problems.append((self._error_relative(error, rel), 'unreadable'))
+            return []
+
+    def scan_problems(self, stage):
+        """Relative filesystem failures met while enumerating a stage's inputs."""
+        if stage == 'efi':
+            return ()
+        self.early()
+        if stage == 'sources':
+            self.sources()
+            return tuple(sorted(set(self._early_problems) | set(self._source_problems)))
+        return self._early_problems
+
     def early(self):
         if self._early is None:
             base = self.root / 'early'
-            if not base.is_dir():
+            problems = []
+            names = []
+            if not self._directory('early', base, problems):
                 self._early = ()
+                self._early_problems = tuple(sorted(set(problems)))
             else:
-                self._early = tuple(sorted(
-                    path.relative_to(self.root).as_posix() for path in base.rglob('*')
-                    if path.is_file() and path.suffix in EARLY_SUFFIXES
-                    and '__pycache__' not in path.parts))
+                for path in self._entries('early', base, problems):
+                    rel = path.relative_to(self.root).as_posix()
+                    inner = path.relative_to(base)
+                    if '__pycache__' in inner.parts:
+                        continue
+                    try:
+                        link = path.is_symlink()
+                        mode = path.stat().st_mode
+                    except OSError:
+                        problems.append((rel, 'unreadable'))
+                        continue
+                    if stat.S_ISDIR(mode):
+                        if link:
+                            problems.append((rel, 'unreadable'))
+                        continue
+                    if not stat.S_ISREG(mode):
+                        if path.suffix in EARLY_SUFFIXES:
+                            problems.append((rel, 'unreadable'))
+                        continue
+                    if path.suffix in EARLY_SUFFIXES:
+                        names.append(rel)
+                self._early = tuple(sorted(set(names)))
+                self._early_problems = tuple(sorted(set(problems)))
         return self._early
 
     def sources(self):
         if self._sources is None:
             names = set(SOURCE_ROOT_FILES)
-            names.update(name for name in SOURCE_OPTIONAL_FILES
-                         if (self.root / name).is_file())
+            problems = []
+            for name in SOURCE_OPTIONAL_FILES:
+                path = self.root / name
+                try:
+                    info = path.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    problems.append((name, 'unreadable'))
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    problems.append((name, 'unreadable'))
+                    continue
+                names.add(name)
             for folder in SOURCE_DIRS + SOURCE_OPTIONAL_DIRS:
                 base = self.root / folder
-                if base.is_dir():
-                    names.update(path.relative_to(self.root).as_posix()
-                                 for path in base.rglob('*') if path.is_file())
+                if not self._directory(folder, base, problems):
+                    continue
+                for path in self._entries(folder, base, problems):
+                    rel = path.relative_to(self.root).as_posix()
+                    try:
+                        link = path.is_symlink()
+                        mode = path.stat().st_mode
+                    except OSError:
+                        problems.append((rel, 'unreadable'))
+                        continue
+                    if stat.S_ISDIR(mode):
+                        if link:
+                            problems.append((rel, 'unreadable'))
+                        continue
+                    if not stat.S_ISREG(mode):
+                        problems.append((rel, 'unreadable'))
+                        continue
+                    names.add(rel)
             self._sources = tuple(sorted(names))
+            self._source_problems = tuple(sorted(set(problems)))
         return self._sources
 
     def stage_inputs(self, stage, mode=None):
         key = (stage, mode)
         if key not in self._inputs:
+            if stage == 'efi':
+                self._inputs[key] = tuple(sorted(EFI_INPUTS))
+                return self._inputs[key]
             names = set(self.early())
             if stage == 'sources':
                 names.update(self.sources())
@@ -190,8 +289,6 @@ class _Scan:
                 if mode == 'xnu':
                     names.add(OBJECTS + 'bcopy.o')
                     names.add('xnu_objects.py')
-            else:
-                names = set(EFI_INPUTS)
             self._inputs[key] = tuple(sorted(names))
         return self._inputs[key]
 
@@ -479,6 +576,9 @@ def _check_mapping(stage, rel, field, mapping, problems):
 
 def _load_record(stage, session, problems):
     rel = _record_rel(stage)
+    scan_problems = session.scan_problems(stage)
+    for path, reason in scan_problems:
+        problems.append((stage, path, reason))
     data = _load_json(session.root / rel, problems, stage, rel)
     if data is None:
         return None
@@ -492,6 +592,8 @@ def _load_record(stage, session, problems):
     if not _check_mapping(stage, rel, 'inputs', inputs, problems):
         return None
     if not _check_mapping(stage, rel, 'outputs', outputs, problems):
+        return None
+    if scan_problems:
         return None
     want_in = set(expected_inputs(stage, options, session.root, session))
     want_out = set(expected_outputs(stage, options))
@@ -665,6 +767,32 @@ def _commands(flags, selection):
     return commands
 
 
+def _with_source_dependents(flags, selection):
+    """Add every selected downstream stage that depends on a stale sources record."""
+    if 'sources' in flags:
+        for target in selection:
+            stage = TARGET_STAGE[target]
+            if stage in ('cold', 'smp'):
+                flags.add(stage)
+            elif stage == 'early' and target in (EARLY_UPSTREAM, EARLY_XNU):
+                flags.add('early')
+    return flags
+
+
+def _valid_stage_outputs(stage, outputs):
+    """Valid outputs of this stage, used when pending options cannot be read."""
+    try:
+        items = list(outputs)
+    except TypeError:
+        return []
+    result = []
+    for item in items:
+        name = item.as_posix() if isinstance(item, Path) else item
+        if isinstance(name, str) and _valid_path(name) and TARGET_STAGE.get(name) == stage:
+            result.append(name)
+    return result
+
+
 def _sorted_problems(problems):
     return sorted(set(problems),
                   key=lambda item: (STAGE_ORDER[item[0]], item[1], item[2]))
@@ -778,13 +906,7 @@ def require(targets):
         flags.add(stage)
     if sources_required and state['capability']:
         flags.add('sources')
-    if 'sources' in flags:
-        for target in selection:
-            stage = TARGET_STAGE[target]
-            if stage in ('cold', 'smp'):
-                flags.add(stage)
-            elif stage == 'early' and target in (EARLY_UPSTREAM, EARLY_XNU):
-                flags.add('early')
+    flags = _with_source_dependents(flags, selection)
     ordered = _sorted_problems(problems)
     raise StaleBuild(RUN_HEADER, ordered, _commands(flags, selection))
 
@@ -839,6 +961,8 @@ def begin(stage, options):
                 pass
             except OSError:
                 problems.append((stage, record_rel, 'unreadable'))
+    for rel, reason in session.scan_problems(stage):
+        problems.append((stage, rel, reason))
     flags = _check_producer(selection, session, problems)
     inputs = {}
     for rel in expected_inputs(stage, normalized, root, session):
@@ -848,13 +972,7 @@ def begin(stage, options):
     if problems:
         for item in problems:
             flags.add(item[0])
-        if 'sources' in flags:
-            for target in selection:
-                kind = TARGET_STAGE[target]
-                if kind in ('cold', 'smp'):
-                    flags.add(kind)
-                elif kind == 'early' and target in (EARLY_UPSTREAM, EARLY_XNU):
-                    flags.add('early')
+        flags = _with_source_dependents(flags, selection)
         raise StaleBuild(BUILD_HEADER, _sorted_problems(problems), _commands(flags, selection))
     pending = {'schema_version': SCHEMA_VERSION, 'stage': stage, 'options': normalized,
                'inputs': dict(sorted(inputs.items()))}
@@ -893,6 +1011,8 @@ def finish(stage, outputs):
     pending_path = manifest_dir / (stage + '.pending.json')
     problems = []
     flags = {stage}
+    for rel, reason in session.scan_problems(stage):
+        problems.append((stage, rel, reason))
     data = _load_json(pending_path, problems, stage, record_rel)
     options = None
     if data is not None:
@@ -979,15 +1099,9 @@ def finish(stage, outputs):
             problems.append((stage, record_rel, 'unreadable'))
         for item in problems:
             flags.add(item[0])
-        if 'sources' in flags:
-            for target in selection:
-                kind = TARGET_STAGE[target]
-                if kind in ('cold', 'smp'):
-                    flags.add(kind)
-                elif kind == 'early' and target in (EARLY_UPSTREAM, EARLY_XNU):
-                    flags.add('early')
+        flags = _with_source_dependents(flags, selection)
         if options is None:
-            commands = [BASE_COMMANDS[stage]]
+            commands = _commands({stage}, _valid_stage_outputs(stage, outputs))
         else:
             commands = _commands(flags, selection)
         raise StaleBuild(BUILD_HEADER, _sorted_problems(problems), commands)

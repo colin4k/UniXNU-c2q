@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from adt_check import verify_adt
 import build_manifest
 import subprocess
@@ -22,18 +23,47 @@ def _stream_digest(handle):
     return digest.hexdigest()
 
 
+class _Unverified(Exception):
+    """The source tree is not provably the verified archive contents."""
+
+
 def _tree_digests(root):
     base = Path(root)
+    try:
+        if base.is_symlink() or not base.is_dir():
+            raise _Unverified()
+    except OSError:
+        raise _Unverified()
     records = {}
-    for path in sorted(base.rglob('*')):
-        if path.is_file():
-            with open(path, 'rb') as handle:
-                records[path.relative_to(base).as_posix()] = _stream_digest(handle)
+    pending = [('', base)]
+    while pending:
+        prefix, directory = pending.pop()
+        try:
+            with os.scandir(directory) as iterator:
+                entries = list(iterator)
+        except OSError:
+            raise _Unverified()
+        for entry in entries:
+            rel = prefix + entry.name
+            try:
+                if entry.is_symlink():
+                    raise _Unverified()
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append((rel + '/', Path(entry.path)))
+                elif entry.is_file(follow_symlinks=False):
+                    with open(entry.path, 'rb') as handle:
+                        records[rel] = _stream_digest(handle)
+                else:
+                    raise _Unverified()
+            except OSError:
+                raise _Unverified()
     return records
 
 
 def _archive_digests(archive, folder):
     """Map source-tree paths to digests for files extracted from one archive."""
+    if not isinstance(folder, str):
+        raise ValueError('Unexpected archive folder')
     top, _, sub = folder.partition('/')
     records = {}
     with tarfile.open(archive, 'r:gz') as bundle:
@@ -52,6 +82,24 @@ def _archive_digests(archive, folder):
     return top, records
 
 
+def _valid_spec(item):
+    if not isinstance(item, dict):
+        return False
+    repo = item.get('repo')
+    folder = item.get('folder')
+    sha = item.get('sha256')
+    if not isinstance(repo, str) or not isinstance(folder, str) or not isinstance(sha, str):
+        return False
+    if not repo or not folder or not sha or '\\' in folder:
+        return False
+    name = repo.rsplit('/', 1)[-1]
+    if not name or '\\' in name or name in ('.', '..'):
+        return False
+    if any(part in ('', '.', '..') for part in folder.split('/')):
+        return False
+    return True
+
+
 def source_kind(upstream, soc):
     """Return 'archive' only when both trees match the verified pinned archives.
 
@@ -60,37 +108,50 @@ def source_kind(upstream, soc):
     unless its bytes equal those archives and every archive still matches its
     pinned SHA-256; otherwise it is conservatively marked as vendored source.
     """
+    try:
+        return _source_kind(upstream, soc)
+    except Exception:
+        return 'vendored'
+
+
+def _source_kind(upstream, soc):
     cache = ROOT/'out/upstream'
     try:
         specs = json.loads((ROOT/'diagnostic-sources.json').read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return 'vendored'
     if not isinstance(specs, list) or not specs:
         return 'vendored'
-    roots = {upstream.name: upstream, soc.name: soc}
+    roots = {}
+    for root in (Path(upstream), Path(soc)):
+        name = root.name
+        if not name or name in roots:
+            return 'vendored'
+        roots[name] = root
     if len(roots) != 2:
         return 'vendored'
     expected = {name: {} for name in roots}
-    try:
-        for item in specs:
-            folder = item['folder']
-            archive = cache/(item['repo'].split('/')[-1]+'.tgz')
+    for item in specs:
+        if not _valid_spec(item):
+            return 'vendored'
+        archive = cache/(item['repo'].rsplit('/', 1)[-1] + '.tgz')
+        try:
             with open(archive, 'rb') as handle:
                 if _stream_digest(handle) != item['sha256']:
                     return 'vendored'
-            top, records = _archive_digests(archive, folder)
-            if top not in roots:
-                return 'vendored'
-            expected[top].update(records)
-    except (OSError, KeyError, TypeError, tarfile.TarError, ValueError):
-        return 'vendored'
+            top, records = _archive_digests(archive, item['folder'])
+        except Exception:
+            return 'vendored'
+        if top not in roots:
+            return 'vendored'
+        expected[top].update(records)
     if not all(expected.values()):
         return 'vendored'
     try:
         for name, root in roots.items():
             if _tree_digests(root) != expected[name]:
                 return 'vendored'
-    except (OSError, ValueError):
+    except (_Unverified, OSError, ValueError):
         return 'vendored'
     return 'archive'
 

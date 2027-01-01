@@ -178,7 +178,7 @@ def spec_early_scan(root):
         return []
     return sorted(path.relative_to(root).as_posix() for path in base.rglob('*')
                   if path.is_file() and path.suffix in SPEC_EARLY_SUFFIXES
-                  and '__pycache__' not in path.parts)
+                  and '__pycache__' not in path.relative_to(base).parts)
 
 
 def spec_source_files(root):
@@ -252,6 +252,443 @@ def spec_complete_targets():
         options = spec_normalize(stage, SPEC_FULL_RAW[stage], promote=True)
         targets.extend(spec_outputs(stage, options))
     return targets
+
+
+SPEC_STAGES = ('sources', 'cold', 'smp', 'early', 'efi')
+SPEC_STAGE_ORDER = {stage: index for index, stage in enumerate(SPEC_STAGES)}
+SPEC_RUN_HEADER = 'Stale build products. QEMU was not started.'
+SPEC_BUILD_HEADER = 'Stale build products. Build stopped.'
+SPEC_REBUILD_HEADER = 'Rebuild in this order:'
+SPEC_SMP_COMMAND = 'python3 -c "import xnu_smp; xnu_smp.build()"'
+
+
+def spec_token(value):
+    if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,32}', value):
+        return value
+    return '<invalid>'
+
+
+def spec_valid_path(name):
+    if not isinstance(name, str) or not name or '\\' in name or '\0' in name:
+        return False
+    if name.startswith('/') or re.match(r'^[A-Za-z]:', name):
+        return False
+    parts = name.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return False
+    return '/'.join(parts) == name
+
+
+def spec_file_state(path):
+    try:
+        data = Path(path).read_bytes()
+    except FileNotFoundError:
+        return 'missing', None
+    except OSError:
+        return 'unreadable', None
+    return 'ok', hashlib.sha256(data).hexdigest()
+
+
+def spec_stage_of_path(rel):
+    if rel == SPEC_ADT or rel in SPEC_O2:
+        return 'sources'
+    if rel in spec_cold_targets():
+        return 'cold'
+    if rel in SPEC_SMP_TARGETS:
+        return 'smp'
+    if rel in SPEC_EARLY_BINS or rel in (SPEC_EARLY_UPSTREAM, SPEC_EARLY_XNU):
+        return 'early'
+    if rel == SPEC_EFI:
+        return 'efi'
+    return None
+
+
+def spec_record_options(stage, raw, stage_name, rel, problems):
+    if not isinstance(raw, dict):
+        problems.add((stage_name, rel, 'invalid value options'))
+        return None
+    expected = set(SPEC_OPTION_KEYS[stage])
+    keys = set(raw)
+    if expected - keys:
+        problems.add((stage_name, rel, 'missing key options'))
+        return None
+    if keys - expected:
+        problems.add((stage_name, rel, 'unexpected key options'))
+        return None
+    if stage == 'sources':
+        if type(raw['entry']) is not bool or type(raw['xnu']) is not bool:
+            problems.add((stage_name, rel, 'invalid value options'))
+            return None
+        source = raw['source']
+        if not isinstance(source, str) or source not in ('archive', 'vendored'):
+            problems.add((stage_name, rel, 'invalid value options'))
+            return None
+        return {'entry': raw['entry'], 'source': source, 'xnu': raw['xnu']}
+    if stage == 'cold':
+        raw_bools = {name: raw[name] for name in SPEC_OPTION_KEYS['cold']}
+        if any(type(value) is not bool for value in raw_bools.values()):
+            problems.add((stage_name, rel, 'invalid value options'))
+            return None
+        normalized = spec_normalize('cold', raw_bools, promote=True)
+        if normalized != raw_bools:
+            problems.add((stage_name, rel, 'invalid value options'))
+            return None
+        return normalized
+    if stage == 'early':
+        mode = raw['mode']
+        if not isinstance(mode, str) or mode not in ('none', 'upstream', 'xnu'):
+            problems.add((stage_name, rel, 'invalid value options'))
+            return None
+        return {'mode': mode}
+    return {}
+
+
+def spec_valid_mapping(mapping, field, stage_name, rel, problems):
+    if not isinstance(mapping, dict):
+        problems.add((stage_name, rel, 'invalid value ' + field))
+        return False
+    for key, value in mapping.items():
+        if not spec_valid_path(key) or not isinstance(value, str) or \
+                re.fullmatch(r'[0-9a-f]{64}', value) is None:
+            problems.add((stage_name, rel, 'invalid value ' + field))
+            return False
+    return True
+
+
+def spec_load_record(root, stage, problems):
+    rel = 'out/manifest/%s.json' % stage
+    path = Path(root) / rel
+    try:
+        raw = path.read_text()
+    except FileNotFoundError:
+        problems.add((stage, rel, 'missing'))
+        return None
+    except OSError:
+        problems.add((stage, rel, 'unreadable'))
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        problems.add((stage, rel, 'invalid manifest'))
+        return None
+    if not isinstance(data, dict):
+        problems.add((stage, rel, 'invalid manifest'))
+        return None
+    expected = {'schema_version', 'stage', 'options', 'inputs', 'outputs'}
+    bad = False
+    for key in sorted(expected - set(data)):
+        problems.add((stage, rel, 'missing key ' + key))
+        bad = True
+    for key in sorted(set(data) - expected):
+        problems.add((stage, rel, 'unexpected key ' + spec_token(key)))
+        bad = True
+    if bad:
+        return None
+    version = data['schema_version']
+    if type(version) is not int:
+        problems.add((stage, rel, 'invalid value schema_version'))
+        return None
+    if version != 1:
+        problems.add((stage, rel, 'unsupported schema (expected 1, found %d)' % version))
+        return None
+    name = data['stage']
+    if not isinstance(name, str):
+        problems.add((stage, rel, 'invalid value stage'))
+        return None
+    if name != stage:
+        problems.add((stage, rel, 'stage mismatch (expected %s, found %s)' %
+                      (stage, spec_token(name))))
+        return None
+    options = spec_record_options(stage, data['options'], stage, rel, problems)
+    if options is None:
+        return None
+    inputs, outputs = data['inputs'], data['outputs']
+    if not spec_valid_mapping(inputs, 'inputs', stage, rel, problems):
+        return None
+    if not spec_valid_mapping(outputs, 'outputs', stage, rel, problems):
+        return None
+    want_in = set(spec_inputs(root, stage, options))
+    want_out = set(spec_outputs(stage, options))
+    got_in, got_out = set(inputs), set(outputs)
+    bad = False
+    if want_in - got_in:
+        problems.add((stage, rel, 'missing key inputs'))
+        bad = True
+    if got_in - want_in:
+        problems.add((stage, rel, 'unexpected key inputs'))
+        bad = True
+    if want_out - got_out:
+        problems.add((stage, rel, 'missing key outputs'))
+        bad = True
+    if got_out - want_out:
+        problems.add((stage, rel, 'unexpected key outputs'))
+        bad = True
+    if bad:
+        return None
+    return {'options': dict(options), 'inputs': dict(inputs), 'outputs': dict(outputs)}
+
+
+def spec_sources_satisfies(options, flag):
+    if flag == '--entry':
+        return options['entry']
+    return options['entry'] or options['xnu']
+
+
+def spec_sources_found(options):
+    if options['entry']:
+        return '--entry'
+    if options['xnu']:
+        return '--xnu'
+    return 'none'
+
+
+def spec_required_sources_flag(target):
+    stage = spec_target_stage(target)
+    if stage in ('cold', 'smp'):
+        return '--entry'
+    if stage == 'early':
+        return '--xnu' if target == SPEC_EARLY_XNU else None
+    if stage == 'sources':
+        if target in SPEC_O1:
+            return '--xnu'
+        if target in SPEC_O2:
+            return '--entry'
+    return None
+
+
+def spec_cold_level(options):
+    if options['context']:
+        return 5, '--context'
+    if options['queue']:
+        return 4, '--queue'
+    if options['timer']:
+        return 3, '--timer'
+    if options['identify']:
+        return 2, '--identify'
+    if options['platform']:
+        return 1, '--platform'
+    return 0, 'none'
+
+
+def spec_required_cold_level(target):
+    name = target[len('out/virt/'):-len('.elf')]
+    if name in SPEC_COLD_CONTEXT:
+        return 5, '--context'
+    if name in SPEC_QUEUE_CASES:
+        return 4, '--queue'
+    if name in SPEC_TIMER_CASES:
+        return 3, '--timer'
+    if name in SPEC_SAMPLES:
+        return 2, '--identify'
+    if name in SPEC_COLD_PLATFORM:
+        return 1, '--platform'
+    return 0, 'none'
+
+
+def spec_check_capability(stage, options, targets, problems):
+    if stage == 'cold':
+        have, found = spec_cold_level(options)
+        for target in targets:
+            need, flag = spec_required_cold_level(target)
+            if need > have:
+                problems.add((stage, target, 'requires %s (found %s)' % (flag, found)))
+    elif stage == 'early':
+        have, found = {'none': (0, 'none'), 'upstream': (1, '--upstream'),
+                       'xnu': (2, '--xnu')}[options['mode']]
+        for target in targets:
+            if target == SPEC_EARLY_XNU and have < 2:
+                problems.add((stage, target, 'requires --xnu (found %s)' % found))
+            elif target == SPEC_EARLY_UPSTREAM and have < 1:
+                problems.add((stage, target, 'requires --upstream (found %s)' % found))
+
+
+def spec_check_sources(root, selection, needed_outputs, problems):
+    state = {'usable': False, 'output_bad': set(), 'inputs_stale': False, 'capability': False}
+    record = spec_load_record(root, 'sources', problems)
+    if record is None:
+        return state
+    state['usable'] = True
+    options = record['options']
+    for target in selection:
+        flag = spec_required_sources_flag(target)
+        if flag is None:
+            continue
+        if not spec_sources_satisfies(options, flag):
+            problems.add((spec_target_stage(target), target, 'requires %s (found %s)' %
+                          (flag, spec_sources_found(options))))
+            state['capability'] = True
+    for rel in sorted(record['inputs']):
+        status, digest = spec_file_state(Path(root) / rel)
+        if status == 'missing':
+            problems.add(('sources', rel, 'missing'))
+            state['inputs_stale'] = True
+        elif status == 'unreadable':
+            problems.add(('sources', rel, 'unreadable'))
+            state['inputs_stale'] = True
+        elif digest != record['inputs'][rel]:
+            problems.add(('sources', rel, 'changed (recorded %s, found %s)' %
+                          (record['inputs'][rel][:12], digest[:12])))
+            state['inputs_stale'] = True
+    for rel in sorted(needed_outputs):
+        if rel not in record['outputs']:
+            continue
+        status, digest = spec_file_state(Path(root) / rel)
+        if status == 'missing':
+            problems.add(('sources', rel, 'missing'))
+            state['output_bad'].add(rel)
+        elif status == 'unreadable':
+            problems.add(('sources', rel, 'unreadable'))
+            state['output_bad'].add(rel)
+        elif digest != record['outputs'][rel]:
+            problems.add(('sources', rel, 'changed (recorded %s, found %s)' %
+                          (record['outputs'][rel][:12], digest[:12])))
+            state['output_bad'].add(rel)
+    return state
+
+
+def spec_deps(root, target):
+    stage = spec_target_stage(target)
+    if stage == 'early':
+        mode = 'xnu' if target == SPEC_EARLY_XNU else \
+            'upstream' if target == SPEC_EARLY_UPSTREAM else 'none'
+        return set(spec_inputs(root, 'early', {'mode': mode}))
+    if stage == 'sources':
+        return set(spec_inputs(root, 'sources', SPEC_FULL_RAW['sources']))
+    return set(spec_inputs(root, stage, {}))
+
+
+def spec_with_source_dependents(flags, selection):
+    if 'sources' in flags:
+        for target in selection:
+            stage = spec_target_stage(target)
+            if stage in ('cold', 'smp'):
+                flags.add(stage)
+            elif stage == 'early' and target in (SPEC_EARLY_UPSTREAM, SPEC_EARLY_XNU):
+                flags.add('early')
+    return flags
+
+
+def spec_commands(flags, selection):
+    commands = []
+    cold_context = False
+    if 'sources' in flags:
+        entry_only = set(SPEC_O2) - set(SPEC_O1)
+        if any(target in spec_cold_targets() or target in SPEC_SMP_TARGETS or
+               target in entry_only for target in selection):
+            commands.append('python3 diagnostic_sources.py --entry')
+        elif any(target == SPEC_EARLY_XNU or target in SPEC_O1 for target in selection):
+            commands.append('python3 diagnostic_sources.py --xnu')
+        else:
+            commands.append('python3 diagnostic_sources.py')
+    if 'cold' in flags:
+        names = {target[len('out/virt/'):-len('.elf')] for target in selection
+                 if target in spec_cold_targets()}
+        if names & set(SPEC_COLD_CONTEXT):
+            command = 'python3 xnu_cold.py --context'
+        elif names & set(SPEC_QUEUE_CASES):
+            command = 'python3 xnu_cold.py --queue'
+        elif names & set(SPEC_TIMER_CASES):
+            command = 'python3 xnu_cold.py --timer'
+        elif names & set(SPEC_SAMPLES):
+            command = 'python3 xnu_cold.py --identify'
+        elif names & set(SPEC_COLD_PLATFORM):
+            command = 'python3 xnu_cold.py --platform'
+        else:
+            command = 'python3 xnu_cold.py'
+        cold_context = command.endswith('--context')
+        commands.append(command)
+    if 'smp' in flags and not cold_context:
+        commands.append(SPEC_SMP_COMMAND)
+    if 'early' in flags:
+        if SPEC_EARLY_XNU in selection:
+            commands.append('sh early/build.sh --xnu')
+        elif SPEC_EARLY_UPSTREAM in selection:
+            commands.append('sh early/build.sh --upstream')
+        else:
+            commands.append('sh early/build.sh')
+    if 'efi' in flags:
+        commands.append('sh build.sh')
+    return commands
+
+
+def spec_expected_refusal(root, selection):
+    """Expected complete diagnostic for one selection, derived from the spec."""
+    root = Path(root)
+    selection = list(selection)
+    problems = set()
+    by_stage = {stage: [] for stage in SPEC_STAGES}
+    for target in selection:
+        by_stage[spec_target_stage(target)].append(target)
+    deps = {target: spec_deps(root, target) for target in selection}
+    source_needed = set()
+    for target in selection:
+        for path in deps[target]:
+            if spec_stage_of_path(path) == 'sources':
+                source_needed.add(path)
+    source_needed.update(by_stage['sources'])
+    sources_required = bool(by_stage['sources'] or source_needed)
+    state = {'usable': False, 'output_bad': set(), 'inputs_stale': False, 'capability': False}
+    if sources_required:
+        state = spec_check_sources(root, selection, source_needed, problems)
+    for stage in SPEC_STAGES:
+        if stage == 'sources':
+            continue
+        targets = by_stage[stage]
+        if not targets:
+            continue
+        record = spec_load_record(root, stage, problems)
+        stage_deps = set()
+        for target in targets:
+            stage_deps |= deps[target]
+        source_deps = sorted(path for path in stage_deps
+                             if spec_stage_of_path(path) == 'sources')
+        if record is None:
+            if sources_required and (not state['usable'] or state['inputs_stale'] or
+                                     any(path in state['output_bad'] for path in source_deps)):
+                for path in source_deps:
+                    problems.add((stage, path, 'depends on stale sources'))
+            continue
+        spec_check_capability(stage, record['options'], targets, problems)
+        for target in targets:
+            if target not in record['outputs']:
+                continue
+            status, digest = spec_file_state(root / target)
+            if status == 'missing':
+                problems.add((stage, target, 'missing'))
+            elif status == 'unreadable':
+                problems.add((stage, target, 'unreadable'))
+            elif digest != record['outputs'][target]:
+                problems.add((stage, target, 'changed (recorded %s, found %s)' % (
+                    record['outputs'][target][:12], digest[:12])))
+        for path in sorted(stage_deps & set(record['inputs'])):
+            status, digest = spec_file_state(root / path)
+            if status == 'missing':
+                problems.add((stage, path, 'missing'))
+            elif status == 'unreadable':
+                problems.add((stage, path, 'unreadable'))
+            elif digest != record['inputs'][path]:
+                problems.add((stage, path, 'changed (recorded %s, found %s)' % (
+                    record['inputs'][path][:12], digest[:12])))
+        if sources_required:
+            for path in source_deps:
+                if state['usable'] and not state['inputs_stale'] and \
+                        path not in state['output_bad']:
+                    continue
+                if not any(item[0] == stage and item[1] == path for item in problems):
+                    problems.add((stage, path, 'depends on stale sources'))
+    if not problems:
+        return None
+    flags = {stage for stage, _path, _reason in problems}
+    if sources_required and state['capability']:
+        flags.add('sources')
+    spec_with_source_dependents(flags, selection)
+    ordered = sorted(problems, key=lambda item: (SPEC_STAGE_ORDER[item[0]], item[1], item[2]))
+    lines = [SPEC_RUN_HEADER]
+    lines.extend('  %s: %s %s' % item for item in ordered)
+    lines.append(SPEC_REBUILD_HEADER)
+    lines.extend('  ' + command for command in spec_commands(flags, selection))
+    return '\n'.join(lines)
+
 
 _TEMPLATE = None
 
@@ -664,6 +1101,49 @@ class ManifestInterface(ManifestTestCase):
         exc = self.catch(['out/integration/mock.adt'])
         self.assertIn('sources: out/manifest/sources.json unexpected key inputs',
                       problem_lines(exc))
+
+    def test_early_scan_uses_paths_relative_to_the_repository(self):
+        base = Path(tempfile.mkdtemp(prefix='bm-cache-')).resolve()
+        self.addCleanup(shutil.rmtree, base, True)
+        root = base / '__pycache__' / 'src'
+        root.mkdir(parents=True)
+        shutil.copytree(template(), root, dirs_exist_ok=True)
+        self.touch_in(root, 'early/__pycache__/cached.c', b'cache')
+        self.touch_in(root, 'early/nested/__pycache__/cached.c', b'cache')
+        module = load_manifest(root)
+        self.assertEqual(len(module.early_files(root)), 95)
+        self.assertNotIn('early/__pycache__/cached.c', module.early_files(root))
+        self.assertNotIn('early/nested/__pycache__/cached.c', module.early_files(root))
+        options = {'entry': True, 'source': 'vendored', 'xnu': False}
+        self.assertEqual(module.expected_inputs('sources', options, root),
+                         spec_inputs(root, 'sources', options))
+        self.assertEqual(module.source_files(root), spec_source_files(root))
+        bm, built = make_records(root)
+        self.assertNotIn('early/__pycache__/cached.c',
+                         json.loads((root / 'out/manifest/sources.json').read_text())['inputs'])
+        targets = []
+        for stage in bm.STAGES:
+            targets.extend(built[stage][1])
+        self.assertEqual(len(targets), 177)
+        self.assertEqual(len(bm.require(targets)), 177)
+        early_input = root / 'early/virt.c'
+        early_input.write_bytes(early_input.read_bytes() + b'\n// changed\n')
+        exc = catch_stale(bm, targets)
+        lines = problem_lines(exc)
+        stages = {line.split(':', 1)[0] for line in lines}
+        self.assertEqual(stages, {'sources', 'cold', 'smp', 'early'})
+        for stage in ('sources', 'cold', 'smp', 'early'):
+            self.assertTrue(any(line.startswith(stage + ': early/virt.c changed (recorded ')
+                                for line in lines), (stage, lines))
+        self.assertTrue(str(exc).startswith(bm.RUN_HEADER))
+        self.assertNotIn(str(root), str(exc))
+
+    @staticmethod
+    def touch_in(root, rel, data):
+        target = Path(root) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
 
 
 def ast_closure(root, name, stop=()):
@@ -1435,6 +1915,202 @@ class ManifestLifecycle(ManifestTestCase):
         self.assertEqual(command_lines(caught.exception), ['sh build.sh'])
         self.assertFalse((self.root / 'out/manifest/efi.pending.json').exists())
 
+    def test_early_scan_failures_are_relative_and_efi_reads_fixed_inputs(self):
+        self.build_all()
+        bad = self.root / 'early' / 'bad.c'
+        os.symlink('x' * 300, bad)
+        self.assertEqual(set(self.bm.require([SPEC_EFI])), {SPEC_EFI})
+        self.assertEqual(self.bm.expected_inputs('efi', {}, self.root),
+                         ['build.sh', 'early/fdt.c', 'early/fdt.h', 'probe.zig'])
+        result = self.run_cli(self.root, 'begin', 'efi')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.finish('efi', [SPEC_EFI])
+        self.assertIn('manifest efi image out/c2q.efi ', text)
+        for target, stage in (('out/virt/cold.elf', 'cold'), ('out/virt/virt.bin', 'early'),
+                              ('out/virt/smp2.elf', 'smp')):
+            with self.subTest(require=target):
+                exc = self.catch([target])
+                message = str(exc)
+                self.assertTrue(message.startswith(self.bm.RUN_HEADER), message)
+                lines = problem_lines(exc)
+                self.assertIn('%s: early/bad.c unreadable' % stage, lines)
+                if stage != 'early':
+                    self.assertIn('sources: early/bad.c unreadable', lines)
+                self.assertNotIn(str(self.root), message)
+                self.assertTrue(all(not line.startswith('/') for line in message.splitlines()))
+        with self.assertRaises(self.bm.StaleBuild) as caught:
+            self.begin('cold', {'context': True})
+        message = str(caught.exception)
+        self.assertTrue(message.startswith(self.bm.BUILD_HEADER), message)
+        lines = problem_lines(caught.exception)
+        self.assertIn('sources: early/bad.c unreadable', lines)
+        self.assertIn('cold: early/bad.c unreadable', lines)
+        self.assertNotIn(str(self.root), message)
+        self.assertFalse((self.root / 'out/manifest/cold.pending.json').exists())
+        self.assertFalse(self.record_path('cold').exists())
+        result = self.run_cli(self.root, 'begin', 'sources', '--entry')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+        self.assertIn('sources: early/bad.c unreadable', result.stderr)
+        self.assertEqual(result.stdout, '')
+        # finish rejects the scan failure too, without publishing.
+        os.unlink(bad)
+        self.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
+        os.symlink('x' * 300, bad)
+        options = spec_normalize('sources', {'entry': True, 'source': 'vendored', 'xnu': False},
+                                 promote=True)
+        outputs = spec_outputs('sources', options)
+        with self.assertRaises(self.bm.StaleBuild) as caught:
+            self.finish('sources', outputs)
+        message = str(caught.exception)
+        self.assertTrue(message.startswith(self.bm.BUILD_HEADER), message)
+        self.assertIn('sources: early/bad.c unreadable', problem_lines(caught.exception))
+        self.assertNotIn(str(self.root), message)
+        self.assertFalse(self.record_path('sources').exists())
+        self.assertFalse((self.root / 'out/manifest/sources.pending.json').exists())
+        os.unlink(bad)
+        result = self.run_cli(self.root, 'begin', 'sources', '--entry')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        os.symlink('x' * 300, bad)
+        result = self.run_cli(self.root, 'finish', 'sources', *outputs)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+        self.assertIn('sources: early/bad.c unreadable', result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertFalse(self.record_path('sources').exists())
+        self.assertFalse((self.root / 'out/manifest/sources.pending.json').exists())
+
+    def test_source_scan_failures_are_relative_diagnostics(self):
+        for rel in ('dts/bad.dts', 'feeds.toml'):
+            with self.subTest(rel=rel):
+                root = Path(tempfile.mkdtemp(prefix='bm-scan-')).resolve()
+                self.addCleanup(shutil.rmtree, root, True)
+                shutil.copytree(template(), root, dirs_exist_ok=True)
+                bm, built = make_records(root)
+                bad = root / rel
+                os.symlink('y' * 300, bad)
+                exc = catch_stale(bm, [SPEC_ADT])
+                message = str(exc)
+                self.assertTrue(message.startswith(bm.RUN_HEADER), message)
+                self.assertEqual(problem_lines(exc), ['sources: %s unreadable' % rel])
+                self.assertEqual(command_lines(exc), ['python3 diagnostic_sources.py'])
+                self.assertNotIn(str(root), message)
+                result = subprocess.run([sys.executable, str(root / 'build_manifest.py'),
+                                         'begin', 'sources', '--entry'], cwd=root,
+                                        env=dict(os.environ), capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.count(bm.BUILD_HEADER), 1)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertNotIn(str(root), result.stderr)
+                self.assertIn('sources: %s unreadable' % rel, result.stderr)
+                self.assertEqual(result.stdout, '')
+
+    def test_finish_without_readable_pending_derives_recovery_commands(self):
+        cases = [
+            ('sources', {'entry': True, 'source': 'vendored', 'xnu': False},
+             'python3 diagnostic_sources.py --entry'),
+            ('sources', {'entry': False, 'source': 'vendored', 'xnu': True},
+             'python3 diagnostic_sources.py --xnu'),
+            ('sources', {'entry': False, 'source': 'vendored', 'xnu': False},
+             'python3 diagnostic_sources.py'),
+            ('cold', {'context': True}, 'python3 xnu_cold.py --context'),
+            ('cold', {'queue': True}, 'python3 xnu_cold.py --queue'),
+            ('cold', {'timer': True}, 'python3 xnu_cold.py --timer'),
+            ('cold', {'identify': True}, 'python3 xnu_cold.py --identify'),
+            ('cold', {'platform': True}, 'python3 xnu_cold.py --platform'),
+            ('cold', {}, 'python3 xnu_cold.py'),
+            ('smp', {}, 'python3 -c "import xnu_smp; xnu_smp.build()"'),
+            ('early', {'mode': 'xnu'}, 'sh early/build.sh --xnu'),
+            ('early', {'mode': 'upstream'}, 'sh early/build.sh --upstream'),
+            ('early', {'mode': 'none'}, 'sh early/build.sh'),
+            ('efi', {}, 'sh build.sh'),
+        ]
+        for stage, raw, expected_command in cases:
+            for damage in ('missing', 'options'):
+                with self.subTest(stage=stage, raw=raw, damage=damage):
+                    root = Path(tempfile.mkdtemp(prefix='bm-pending-')).resolve()
+                    self.addCleanup(shutil.rmtree, root, True)
+                    shutil.copytree(template(), root, dirs_exist_ok=True)
+                    make_records(root)
+                    bm = load_manifest(root)
+                    bm.begin(stage, raw)
+                    options = spec_normalize(stage, raw, promote=True)
+                    outputs = spec_outputs(stage, options)
+                    pending = root / 'out/manifest' / (stage + '.pending.json')
+                    if damage == 'missing':
+                        pending.unlink()
+                    else:
+                        data = json.loads(pending.read_text())
+                        data['options'] = ['invalid']
+                        pending.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+                    with self.assertRaises(bm.StaleBuild) as caught:
+                        bm.finish(stage, outputs)
+                    message = str(caught.exception)
+                    self.assertTrue(message.startswith(bm.BUILD_HEADER), message)
+                    lines = problem_lines(caught.exception)
+                    self.assertIn('%s: out/manifest/%s.json %s' % (
+                        stage, stage, 'missing' if damage == 'missing'
+                        else 'invalid value options'), lines)
+                    self.assertEqual(command_lines(caught.exception), [expected_command])
+                    self.assertNotIn(str(root), message)
+                    self.assertFalse((root / 'out/manifest' / (stage + '.json')).exists())
+                    self.assertFalse(pending.exists())
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rebuild_commands(bm, command_lines(caught.exception), 'vendored')
+                    self.assertEqual(set(bm.require(outputs)), set(outputs))
+
+    def test_begin_rejections_recover_with_returned_commands(self):
+        self.build_all()
+        saved_adt = self.path(SPEC_ADT).read_bytes()
+        self.touch(SPEC_ADT, b'replaced adt')
+        with self.assertRaises(self.bm.StaleBuild) as caught:
+            self.begin('cold', {'context': True})
+        message = str(caught.exception)
+        self.assertTrue(message.startswith(self.bm.BUILD_HEADER), message)
+        self.assertNotIn(str(self.root), message)
+        commands = command_lines(caught.exception)
+        self.assertIn('sources: out/integration/mock.adt changed (recorded ', message)
+        self.assertIn('cold: out/integration/mock.adt depends on stale sources', message)
+        self.path(SPEC_ADT).write_bytes(saved_adt)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rebuild_commands(self.bm, commands, 'vendored')
+        cold_outputs = spec_outputs('cold', spec_normalize('cold', {'context': True},
+                                                           promote=True))
+        self.assertEqual(set(self.bm.require(cold_outputs)), set(cold_outputs))
+        (self.root / 'probe.zig').unlink()
+        with self.assertRaises(self.bm.StaleBuild) as caught:
+            self.begin('efi', {})
+        self.assertTrue(str(caught.exception).startswith(self.bm.BUILD_HEADER))
+        self.assertEqual(command_lines(caught.exception), ['sh build.sh'])
+        self.touch('probe.zig', (REPO / 'probe.zig').read_bytes())
+        with contextlib.redirect_stdout(io.StringIO()):
+            rebuild_commands(self.bm, command_lines(caught.exception), 'vendored')
+        self.assertTrue(self.bm.require([SPEC_EFI]))
+
+    def test_missing_or_corrupt_record_commands_recover(self):
+        self.build_all()
+        self.record_path('cold').unlink()
+        exc = self.catch(['out/virt/cold.elf'])
+        self.assertEqual(problem_lines(exc), ['cold: out/manifest/cold.json missing'])
+        self.assertEqual(command_lines(exc), ['python3 xnu_cold.py'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            rebuild_commands(self.bm, command_lines(exc), 'vendored')
+        self.assertEqual(set(self.bm.require(['out/virt/cold.elf'])), {'out/virt/cold.elf'})
+        self.record_path('sources').write_text('{broken')
+        exc = self.catch(['out/virt/cold.elf'])
+        lines = problem_lines(exc)
+        self.assertEqual(lines[0], 'sources: out/manifest/sources.json invalid manifest')
+        commands = command_lines(exc)
+        self.assertEqual(commands, ['python3 diagnostic_sources.py --entry',
+                                    'python3 xnu_cold.py'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            rebuild_commands(self.bm, commands, 'vendored')
+        self.assertEqual(set(self.bm.require(['out/virt/cold.elf'])), {'out/virt/cold.elf'})
+
     def run_cli(self, root, *argv):
         return subprocess.run([sys.executable, str(root / 'build_manifest.py'), *argv],
                               cwd=root, env=dict(os.environ), capture_output=True, text=True)
@@ -1686,22 +2362,23 @@ def complete_targets(bm=None):
 def check_real_records(bm, environ):
     """Require five complete, verified build records; strict in GitHub Actions."""
     targets = complete_targets(bm)
-    problems = []
+    problems = set()
     try:
         bm.require(targets)
     except bm.StaleBuild as exc:
-        problems = sorted({item[0] for item in exc.problems}, key=bm.STAGE_ORDER.get)
-    else:
-        for stage in ('sources', 'cold', 'smp', 'early', 'efi'):
-            try:
-                record = json.loads((bm.ROOT / 'out/manifest' / (stage + '.json')).read_text())
-            except (OSError, ValueError):
-                problems.append(stage)
-                continue
-            if record.get('options') != SPEC_REAL_OPTIONS[stage]:
-                problems.append(stage)
+        problems.update(item[0] for item in exc.problems)
+    for stage in ('sources', 'cold', 'smp', 'early', 'efi'):
+        try:
+            record = json.loads((bm.ROOT / 'out/manifest' / (stage + '.json')).read_text())
+        except (OSError, ValueError, RecursionError):
+            problems.add(stage)
+            continue
+        if not isinstance(record, dict) or record.get('options') != SPEC_REAL_OPTIONS[stage]:
+            problems.add(stage)
     if problems:
-        label = ', '.join(problems) if problems else 'unknown'
+        ordered = [stage for stage in ('sources', 'cold', 'smp', 'early', 'efi')
+                   if stage in problems]
+        label = ', '.join(ordered) if ordered else 'unknown'
         if environ.get('GITHUB_ACTIONS') == 'true':
             raise AssertionError('complete build records required: ' + label)
         raise unittest.SkipTest('complete build records required: ' + label)
@@ -1754,6 +2431,9 @@ def rebuild_commands(bm, commands, source_option):
         outputs = spec_outputs(stage, options)
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
+            if stage == 'cold' and options['context']:
+                bm.begin('smp', {})
+                bm.finish('smp', spec_outputs('smp', {}))
             bm.finish(stage, outputs)
         printed.extend(buffer.getvalue().splitlines())
     return printed
@@ -1814,7 +2494,7 @@ def run_copy_suite(case, root, bm):
     case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
     adt.write_bytes(saved_adt)
     printed = verify(cb, commands, targets, lines)
-    case.assertEqual(len(printed), 41 + 98 + 10)
+    case.assertEqual(len(printed), 41 + 27 + 98 + 10)
 
     copy_root, cb = fresh()
     adt = copy_root / 'out/integration/mock.adt'
@@ -1876,35 +2556,80 @@ def run_copy_suite(case, root, bm):
     (copy_root / smp_elf).write_bytes(saved_smp)
     verify(cb, commands, selection, lines)
 
-    # N3: objects from another configuration, narrow sources, single defconfig edit.
+    # N3: independent A/B configuration fixtures, cross-copied objects and consumers.
+    b_root = Path(tempfile.mkdtemp(prefix='bm-config-b-')).resolve()
+    case.addCleanup(shutil.rmtree, b_root, True)
+    for rel in files:
+        source = root / rel
+        target = b_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    shutil.copyfile(MANIFEST_SOURCE, b_root / 'build_manifest.py')
+    b_bm = load_manifest(b_root)
+    b_config = b_root / 'configs/c2q_diag_defconfig'
+    b_config.write_bytes(b_config.read_bytes() + b'\n# configuration B\n')
+    for rel in SPEC_O2:
+        path = b_root / rel
+        path.write_bytes(path.read_bytes() + b'# configuration B object\n')
+    for stage in ('cold', 'smp', 'early', 'efi'):
+        options = spec_normalize(stage, json.loads(originals_text[stage])['options'],
+                                 promote=True)
+        for rel in spec_outputs(stage, options):
+            path = b_root / rel
+            path.write_bytes(path.read_bytes() + b'# configuration B output\n')
+    with contextlib.redirect_stdout(io.StringIO()):
+        for stage in SPEC_STAGES:
+            raw = json.loads(originals_text[stage])['options']
+            b_bm.begin(stage, raw)
+            options = spec_normalize(stage, raw, promote=True)
+            b_bm.finish(stage, spec_outputs(stage, options))
+    b_targets = complete_targets(b_bm)
+    case.assertEqual(set(b_bm.require(b_targets)), set(b_targets))
+
+    # Cross-copy only the objects of B into A: sources, cold, IPC, SMP and xnu reject.
     copy_root, cb = fresh()
-    obj = 'out/xnu-objects/start.o'
-    saved_obj = (copy_root / obj).read_bytes()
-    other = saved_obj + b'# other configuration\n'
-    (copy_root / obj).write_bytes(other)
-    record = json.loads(originals_text['sources'])
-    record['outputs'][obj] = digest(other)
-    (copy_root / 'out/manifest/sources.json').write_text(
-        json.dumps(record, indent=2, sort_keys=True) + '\n')
-    (copy_root / 'out/manifest/sources.json').write_text(originals_text['sources'])
-    lines, commands, _ = refusal(cb, ['out/virt/cold.elf'])
-    old_obj = digest(saved_obj)[:12]
-    new_obj = digest(other)[:12]
-    case.assertEqual(lines, [
-        'sources: %s changed (recorded %s, found %s)' % (obj, old_obj, new_obj),
-        'cold: %s changed (recorded %s, found %s)' % (obj, old_obj, new_obj)])
-    case.assertEqual(commands, ['python3 diagnostic_sources.py --entry', 'python3 xnu_cold.py'])
-    case.assertEqual(set(cb.require(['out/virt/virt.bin'])), {'out/virt/virt.bin'})
+    selection = ['out/virt/cold.elf', 'out/virt/ctxrcvearly.elf', 'out/virt/smp2.elf',
+                 'out/virt/xnu.bin', 'out/virt/virt.bin', SPEC_EFI]
+    for rel in SPEC_O2:
+        shutil.copyfile(b_root / rel, copy_root / rel)
+    expected = spec_expected_refusal(copy_root, selection)
+    lines, commands, text = refusal(cb, selection)
+    case.assertEqual(text, expected)
+    case.assertIn('sources: out/xnu-objects/start.o changed (', text)
+    case.assertIn('cold: out/xnu-objects/start.o changed (', text)
+    case.assertIn('smp: out/xnu-objects/start.o changed (', text)
+    case.assertIn('early: out/xnu-objects/bcopy.o changed (', text)
+    case.assertEqual(len(cb.require(list(SPEC_EARLY_BINS))), 8)
+    case.assertEqual(set(cb.require([SPEC_EARLY_UPSTREAM])), {SPEC_EARLY_UPSTREAM})
     case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
-    case.assertEqual(set(cb.require([SPEC_EARLY_XNU])), {SPEC_EARLY_XNU})
-    smp_lines, smp_commands, _ = refusal(cb, ['out/virt/smp2.elf'])
-    case.assertIn('sources: %s changed (recorded %s, found %s)' % (obj, old_obj, new_obj),
-                  smp_lines)
-    case.assertIn('smp: %s changed (recorded %s, found %s)' % (obj, old_obj, new_obj),
-                  smp_lines)
-    case.assertEqual(smp_commands, ['python3 diagnostic_sources.py --entry', smp_command])
-    (copy_root / obj).write_bytes(saved_obj)
-    verify(cb, commands, ['out/virt/cold.elf'], lines)
+    for target in selection[:4]:
+        with case.subTest(cross_object=target):
+            case.assertTrue(catch_stale(cb, [target]))
+    for rel in SPEC_O2:
+        shutil.copyfile(root / rel, copy_root / rel)
+    printed = verify(cb, commands, selection, lines)
+    case.assertTrue(printed)
+
+    # Swap B's valid sources record, configuration and objects into A: only old
+    # consumers are stale; the rebuild commands omit the sources stage.
+    copy_root, cb = fresh()
+    shutil.copyfile(b_root / 'configs/c2q_diag_defconfig',
+                    copy_root / 'configs/c2q_diag_defconfig')
+    for rel in SPEC_O2:
+        shutil.copyfile(b_root / rel, copy_root / rel)
+    shutil.copyfile(b_root / 'out/manifest/sources.json',
+                    copy_root / 'out/manifest/sources.json')
+    case.assertEqual(set(cb.require([SPEC_ADT, 'out/xnu-objects/start.o'])),
+                     {SPEC_ADT, 'out/xnu-objects/start.o'})
+    expected = spec_expected_refusal(copy_root, selection)
+    lines, commands, text = refusal(cb, selection)
+    case.assertEqual(text, expected)
+    case.assertNotIn('python3 diagnostic_sources.py', commands)
+    case.assertEqual(len(cb.require(list(SPEC_EARLY_BINS))), 8)
+    case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
+    printed = rebuild_commands(cb, commands, source_option)
+    case.assertTrue(all(line.startswith('manifest ') for line in printed))
+    case.assertEqual(set(cb.require(selection)), set(selection))
 
     copy_root, cb = fresh()
     rebuild_commands(cb, ['python3 diagnostic_sources.py --xnu'], source_option)
@@ -1920,9 +2645,10 @@ def run_copy_suite(case, root, bm):
     copy_root, cb = fresh()
     bcopy = 'out/xnu-objects/bcopy.o'
     saved_bcopy = (copy_root / bcopy).read_bytes()
-    (copy_root / bcopy).write_bytes(b'other memmove object')
+    other_bcopy = (b_root / bcopy).read_bytes()
+    (copy_root / bcopy).write_bytes(other_bcopy)
     old_bcopy = digest(saved_bcopy)[:12]
-    new_bcopy = digest(b'other memmove object')[:12]
+    new_bcopy = digest(other_bcopy)[:12]
     lines, commands, _ = refusal(cb, [SPEC_EARLY_XNU])
     case.assertEqual(lines, [
         'sources: %s changed (recorded %s, found %s)' % (bcopy, old_bcopy, new_bcopy),
@@ -1955,7 +2681,7 @@ def run_copy_suite(case, root, bm):
     case.assertEqual(smp_commands, ['python3 diagnostic_sources.py --entry', smp_command])
     (copy_root / defconfig).write_bytes(saved_defconfig)
     printed = verify(cb, commands, targets, lines)
-    case.assertEqual(len(printed), 41 + 98 + 10)
+    case.assertEqual(len(printed), 41 + 27 + 98 + 10)
 
     # N4: both specification sha256 values and selected record input digests.
     for spec_rel in ('diagnostic-sources.json', 'xnu-source.json'):
@@ -2022,6 +2748,7 @@ def run_copy_suite(case, root, bm):
     case.assertEqual(commands, ['python3 xnu_cold.py'])
     verify(cb, commands, ['out/virt/cold.elf'], lines)
 
+    case.assertEqual(set(bm.require(targets)), set(targets))
     case.assertEqual(hash_tree(root, files), original)
     for stage, text in originals_text.items():
         case.assertEqual((root / 'out/manifest' / (stage + '.json')).read_text(), text)
@@ -2111,6 +2838,38 @@ class ManifestRealRecords(ManifestTestCase):
                 check_real_records(bm, environ)
             for stage in ('sources', 'cold', 'early'):
                 self.assertIn(stage, str(skipped.exception))
+
+    def test_environment_branch_lists_source_options_with_stale_consumers(self):
+        make_records(self.root, sources={'entry': True, 'source': 'vendored', 'xnu': False})
+        other = Path(tempfile.mkdtemp(prefix='bm-other-')).resolve()
+        self.addCleanup(shutil.rmtree, other, True)
+        shutil.copytree(template(), other, dirs_exist_ok=True)
+        make_records(other, sources={'entry': True, 'source': 'vendored', 'xnu': False})
+        other_bm = load_manifest(other)
+        config = other / 'configs/c2q_diag_defconfig'
+        config.write_bytes(config.read_bytes() + b'\n# second configuration\n')
+        obj = other / 'out/xnu-objects/start.o'
+        obj.write_bytes(obj.read_bytes() + b'# second configuration object\n')
+        other_bm.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
+        options = spec_normalize('sources', {'entry': True, 'source': 'vendored', 'xnu': False},
+                                 promote=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            other_bm.finish('sources', spec_outputs('sources', options))
+        self.assertEqual(set(other_bm.require([SPEC_ADT, obj.relative_to(other).as_posix()])),
+                         {SPEC_ADT, 'out/xnu-objects/start.o'})
+        (self.root / 'configs/c2q_diag_defconfig').write_bytes(config.read_bytes())
+        (self.root / 'out/xnu-objects/start.o').write_bytes(obj.read_bytes())
+        (self.root / 'out/manifest/sources.json').write_text(
+            (other / 'out/manifest/sources.json').read_text())
+        expected = 'complete build records required: sources, cold, smp'
+        with self.assertRaises(AssertionError) as caught:
+            check_real_records(self.bm, {'GITHUB_ACTIONS': 'true'})
+        self.assertEqual(str(caught.exception), expected)
+        for environ in ({}, {'GITHUB_ACTIONS': 'True'}, {'GITHUB_ACTIONS': '1'}):
+            with self.subTest(environ=environ):
+                with self.assertRaises(unittest.SkipTest) as skipped:
+                    check_real_records(self.bm, environ)
+                self.assertEqual(str(skipped.exception), expected)
 
     def make_copy_with(self, source):
         root = Path(tempfile.mkdtemp(prefix='bm-real-')).resolve()
@@ -2635,6 +3394,154 @@ print('RESULT_JSON:' + json.dumps(result))
                 self.assertEqual((root / 'diagnostic_sources.py').read_bytes(),
                                  (REPO / 'diagnostic_sources.py').read_bytes())
 
+    def test_source_kind_rejects_tree_links_and_special_items(self):
+        root = self._l1_fixture(component_archives=True)
+        variants_root = root / 'variants'
+        variants_root.mkdir()
+        original = root / 'fixture-tree'
+        external_dir = root / 'external-dir'
+        external_dir.mkdir()
+        (external_dir / 'extra.txt').write_text('outside tree\n')
+        empty_dir = root / 'external-empty'
+        empty_dir.mkdir()
+        external_file = root / 'external-file'
+        original_util = original / 'UniXNU/scripts/unixnu/util.py'
+        external_file.write_bytes(original_util.read_bytes())
+
+        def variant(name):
+            target = variants_root / name
+            shutil.copytree(original, target)
+            return target
+
+        clean = variant('clean')
+        expected_cases = [('clean', clean, 'archive')]
+        link_dir = variant('dir_link')
+        os.symlink(external_dir, link_dir / 'UniXNU' / 'extra')
+        expected_cases.append(('dir_link', link_dir, 'vendored'))
+        link_empty = variant('empty_dir_link')
+        os.symlink(empty_dir, link_empty / 'UniXNU' / 'extra')
+        expected_cases.append(('empty_dir_link', link_empty, 'vendored'))
+        link_file = variant('file_link')
+        link_path = link_file / 'UniXNU/scripts/unixnu/util.py'
+        link_path.unlink()
+        os.symlink(external_file, link_path)
+        expected_cases.append(('file_link', link_file, 'vendored'))
+        broken = variant('broken_link')
+        os.symlink(root / 'missing-target', broken / 'UniXNU' / 'broken')
+        expected_cases.append(('broken_link', broken, 'vendored'))
+        fifo = variant('fifo')
+        os.mkfifo(fifo / 'UniXNU' / 'pipe')
+        expected_cases.append(('fifo', fifo, 'vendored'))
+        if hasattr(os, 'geteuid') and os.geteuid() != 0:
+            locked = variant('locked_dir')
+            locked_dir = locked / 'UniXNU' / 'locked'
+            locked_dir.mkdir()
+            (locked_dir / 'inside.txt').write_text('locked\n')
+            locked_dir.chmod(0)
+            self.addCleanup(locked_dir.chmod, 0o700)
+            expected_cases.append(('locked_dir', locked, 'vendored'))
+        cases = [[name, (path / 'UniXNU').relative_to(root).as_posix(),
+                  (path / 'UniXNU-sm8250-common').relative_to(root).as_posix()]
+                 for name, path, _ in expected_cases]
+        driver = '''
+import json, os
+from pathlib import Path
+import upstream_check
+results = {}
+for name, upstream, soc in json.loads(os.environ['VARIANTS']):
+    try:
+        results[name] = upstream_check.source_kind(Path(upstream), Path(soc))
+    except BaseException as exc:
+        results[name] = 'error:' + type(exc).__name__
+print('RESULT_JSON:' + json.dumps(results))
+'''
+        payload = run_driver(self, root, driver, env={'VARIANTS': json.dumps(cases)})
+        for name, _path, expected in expected_cases:
+            with self.subTest(case=name):
+                self.assertEqual(payload[name], expected)
+
+    def test_source_kind_handles_malformed_specs_and_archives(self):
+        root = self._l1_fixture(component_archives=True)
+        specs_path = root / 'diagnostic-sources.json'
+        original = json.loads(specs_path.read_text())
+        archive = root / 'out/upstream/UniXNU.tgz'
+        archive_digest = digest(archive.read_bytes())
+        garbage = b'not a gzip archive'
+        (root / 'out/upstream/garbage.tgz').write_bytes(garbage)
+        truncated = archive.read_bytes()[:len(archive.read_bytes()) // 2]
+        (root / 'out/upstream/truncated.tgz').write_bytes(truncated)
+        malformed = {
+            'repo_null': original + [{'repo': None, 'ref': 'r', 'folder': 'x',
+                                      'sha256': '0' * 64}],
+            'repo_int': original + [{'repo': 7, 'ref': 'r', 'folder': 'x',
+                                     'sha256': '0' * 64}],
+            'folder_null': original + [{'repo': 'fixture/UniXNU', 'ref': 'r', 'folder': None,
+                                        'sha256': archive_digest}],
+            'folder_int': original + [{'repo': 'fixture/UniXNU', 'ref': 'r', 'folder': 7,
+                                       'sha256': archive_digest}],
+            'sha_int': original + [{'repo': 'fixture/UniXNU', 'ref': 'r', 'folder': 'UniXNU',
+                                    'sha256': 7}],
+            'item_null': original + [None],
+            'item_list': original + [['repo']],
+            'item_string': original + ['repo'],
+            'missing_keys': [{'repo': 'fixture/x'}],
+            'specs_object': {'repo': 'fixture/x'},
+            'specs_string': 'fixture',
+            'specs_empty': [],
+            'deep_nested': '[' * 11000 + ']' * 11000,
+            'bad_json': '{',
+            'garbage_archive': [dict(original[0], repo='fixture/garbage',
+                                     folder='UniXNU', sha256=digest(garbage))] + original[1:],
+            'truncated_archive': [dict(original[0], repo='fixture/truncated',
+                                       folder='UniXNU', sha256=digest(truncated))] + original[1:],
+            'missing_archive': [dict(original[0], repo='fixture/absent',
+                                     folder='UniXNU')] + original[1:],
+        }
+        driver = '''
+import json
+from pathlib import Path
+import upstream_check
+try:
+    results = {'kind': upstream_check.source_kind(
+        Path('fixture-tree/UniXNU'), Path('fixture-tree/UniXNU-sm8250-common'))}
+except BaseException as exc:
+    results = {'error': type(exc).__name__}
+print('RESULT_JSON:' + json.dumps(results))
+'''
+        saved = specs_path.read_text()
+        for name, value in malformed.items():
+            with self.subTest(case=name):
+                if isinstance(value, str):
+                    specs_path.write_text(value)
+                else:
+                    specs_path.write_text(json.dumps(value))
+                payload = run_driver(self, root, driver)
+                self.assertNotIn('error', payload)
+                self.assertEqual(payload['kind'], 'vendored')
+                specs_path.write_text(saved)
+
+    def test_source_probe_failure_still_invalidates_old_sources_record(self):
+        root, result, text = self._run_l1('direct', archives=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(text)
+        specs_path = root / 'diagnostic-sources.json'
+        specs = json.loads(specs_path.read_text())
+        specs.append({'repo': None, 'ref': 'r', 'folder': 'x', 'sha256': '0' * 64})
+        specs_path.write_text(json.dumps(specs))
+        (root / 'board.toml').unlink()
+        command = [sys.executable, 'upstream_check.py', '--upstream', 'out/upstream/UniXNU',
+                   '--soc', 'out/upstream/UniXNU-sm8250-common', '--entry']
+        result = subprocess.run(command, cwd=root, env=dict(os.environ),
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.count('Stale build products. Build stopped.'), 1)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(root), result.stderr)
+        self.assertIn('sources: board.toml missing', result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertFalse((root / 'out/manifest/sources.json').exists())
+        self.assertFalse((root / 'out/manifest/sources.pending.json').exists())
+
     def test_build_sh_order_efi_record_and_unittest(self):
         def run_build(zig='ok', test='pass', remove=None):
             root = self.make_copy()
@@ -2939,87 +3846,59 @@ class EntryPointTests(unittest.TestCase):
         return root
 
     def test_batch_entries_reject_before_any_process(self):
+        import xnu_context
         full_args = ['qemu_check.py', '--xnu', '--cold', '--platform', '--identify', '--timer',
                      '--queue', '--context', '--bios-dir', '/usr/share/seabios']
-        smp_command = 'python3 -c "import xnu_smp; xnu_smp.build()"'
-        # B1 first item corrupted.
-        root = self.make_copy()
-        (root / 'out/virt/smp2.elf').write_bytes(b'corrupted image')
-        payload = run_driver(self, root, cli_entry_driver(full_args))
-        self.assertEqual(payload['exit'], 1)
-        self.assertEqual(payload['calls'], [])
-        self.assertEqual(payload['stdout'], '')
-        self.assertNotIn('Traceback', payload['stderr'])
-        self.assertEqual(payload['stderr'].count('Stale build products. QEMU was not started.'), 1)
-        self.assertNotIn('Build stopped', payload['stderr'])
-        self.assertIn('smp: out/virt/smp2.elf changed (recorded ', payload['stderr'])
-        self.assertIn('  ' + smp_command, payload['stderr'])
-        # B1 last item missing.
-        root = self.make_copy()
-        (root / 'out/c2q.efi').unlink()
-        payload = run_driver(self, root, cli_entry_driver(full_args))
-        self.assertEqual(payload['exit'], 1)
-        self.assertEqual(payload['calls'], [])
-        self.assertEqual(payload['stdout'], '')
-        self.assertIn('efi: out/c2q.efi missing', payload['stderr'])
-        self.assertIn('  sh build.sh\n', payload['stderr'])
-        self.assertNotIn(smp_command, payload['stderr'])
-        # B1 both errors reported in stage order.
-        (root / 'out/virt/smp2.elf').write_bytes(b'corrupted image')
-        payload = run_driver(self, root, cli_entry_driver(full_args))
-        stderr = payload['stderr']
-        self.assertLess(stderr.index('smp: out/virt/smp2.elf changed'),
-                        stderr.index('efi: out/c2q.efi missing'))
-        self.assertLess(stderr.index('  ' + smp_command), stderr.index('  sh build.sh'))
-        # B2 SMP run first item corrupted and last item missing.
-        root = self.make_copy()
-        (root / 'out/virt/smp2.elf').write_bytes(b'corrupted image')
-        payload = run_driver(self, root, entry_driver(
-            '', 'import xnu_smp\nxnu_smp.run()'))
-        self.assertEqual(payload['calls'], [])
-        self.assertEqual(payload['stdout'], '')
-        self.assertEqual(payload['stderr'], '')
-        self.assertTrue(payload['error'].startswith('StaleBuild: '))
-        self.assertIn('smp: out/virt/smp2.elf changed (recorded ', payload['error'])
-        self.assertIn('  ' + smp_command, payload['error'])
-        (root / 'out/virt/smp2.elf').write_bytes(fake_content('out/virt/smp2.elf'))
-        (root / 'out/virt/hotplug8.elf').unlink()
-        payload = run_driver(self, root, entry_driver('', 'import xnu_smp\nxnu_smp.run()'))
-        self.assertEqual(payload['calls'], [])
-        self.assertIn('smp: out/virt/hotplug8.elf missing', payload['error'])
-        self.assertIn('  ' + smp_command, payload['error'])
-        payload = run_driver(self, root, cli_entry_driver(['xnu_smp.py']))
-        self.assertEqual(payload['exit'], 1)
-        self.assertEqual(payload['calls'], [])
-        self.assertEqual(payload['stdout'], '')
-        self.assertNotIn('Traceback', payload['stderr'])
-        self.assertEqual(payload['stderr'].count('Stale build products. QEMU was not started.'), 1)
-        self.assertIn('smp: out/virt/hotplug8.elf missing', payload['stderr'])
-        # B3 trace_ipc batch first item corrupted and last item missing.
-        root = self.make_copy()
-        (root / 'out/virt/ctxrcvearly.elf').write_bytes(b'corrupted image')
-        payload = run_driver(self, root, entry_driver(
-            '', 'import trace_ipc\ntrace_ipc.run()'))
-        self.assertEqual(payload['calls'], [])
-        self.assertEqual(payload['stdout'], '')
-        self.assertEqual(payload['stderr'], '')
-        self.assertTrue(payload['error'].startswith('StaleBuild: '))
-        self.assertIn('cold: out/virt/ctxrcvearly.elf changed (recorded ', payload['error'])
-        self.assertIn('  python3 xnu_cold.py --context', payload['error'])
-        (root / 'out/virt/ctxrcvearly.elf').write_bytes(fake_content('out/virt/ctxrcvearly.elf'))
-        (root / 'out/virt/ctxurgentirq.elf').unlink()
-        payload = run_driver(self, root, entry_driver(
-            '', 'import trace_ipc\ntrace_ipc.run()'))
-        self.assertEqual(payload['calls'], [])
-        self.assertIn('cold: out/virt/ctxurgentirq.elf missing', payload['error'])
-        payload = run_driver(self, root, cli_entry_driver(['trace_ipc.py']))
-        self.assertEqual(payload['exit'], 1)
-        self.assertEqual(payload['calls'], [])
-        self.assertEqual(payload['stdout'], '')
-        self.assertNotIn('Traceback', payload['stderr'])
-        self.assertEqual(payload['stderr'].count('Stale build products. QEMU was not started.'), 1)
-        self.assertIn('cold: out/virt/ctxurgentirq.elf missing', payload['stderr'])
-        self.assertIn('  python3 xnu_cold.py --context\n', payload['stderr'])
+        flags = {name: True for name in ('upstream', 'xnu', 'cold', 'platform', 'identify',
+                                         'timer', 'queue', 'context')}
+        qemu_selection = expected_qemu_targets(flags, efi=SPEC_DEFAULT_EFI,
+                                               bios_dir='/usr/share/seabios')
+        smp_selection = expected_smp_images()
+        ipc_cases = (tuple(xnu_context.TIMED_IPC) + tuple(xnu_context.IRQ_IPC) +
+                     tuple(xnu_context.DUAL) + tuple(xnu_context.CHAIN) +
+                     tuple(xnu_context.CONTENTION) + tuple(xnu_context.IRQ_CONTENTION))
+        ipc_selection = ['out/virt/' + case + '.elf' for case in ipc_cases]
+        scenarios = [
+            ('B1', qemu_selection,
+             lambda root: (root / 'out/virt/smp2.elf').write_bytes(b'corrupted image'),
+             lambda root: (root / 'out/c2q.efi').unlink(),
+             entry_driver('import qemu_check',
+                          'qemu_check.run(qemu_check.build_parser().parse_args(%r))'
+                          % full_args[1:]),
+             cli_entry_driver(full_args)),
+            ('B2', smp_selection,
+             lambda root: (root / 'out/virt/smp2.elf').write_bytes(b'corrupted image'),
+             lambda root: (root / 'out/virt/hotplug8.elf').unlink(),
+             entry_driver('', 'import xnu_smp\nxnu_smp.run()'),
+             cli_entry_driver(['xnu_smp.py'])),
+            ('B3', ipc_selection,
+             lambda root: (root / 'out/virt/ctxrcvearly.elf').write_bytes(b'corrupted image'),
+             lambda root: (root / 'out/virt/ctxurgentirq.elf').unlink(),
+             entry_driver('', 'import trace_ipc\ntrace_ipc.run()'),
+             cli_entry_driver(['trace_ipc.py'])),
+        ]
+        for name, selection, first, last, library_code, cli_code in scenarios:
+            for state in ('first', 'last', 'both'):
+                with self.subTest(scenario=name, state=state):
+                    root = self.make_copy()
+                    if state in ('first', 'both'):
+                        first(root)
+                    if state in ('last', 'both'):
+                        last(root)
+                    expected = spec_expected_refusal(root, selection)
+                    self.assertIsNotNone(expected)
+                    library = run_driver(self, root, library_code)
+                    self.assertEqual(library.get('error'), 'StaleBuild: ' + expected)
+                    self.assertEqual(library['calls'], [])
+                    self.assertEqual(library['stdout'], '')
+                    self.assertEqual(library['stderr'], '')
+                    cli = run_driver(self, root, cli_code)
+                    self.assertEqual(cli['exit'], 1)
+                    self.assertEqual(cli['calls'], [])
+                    self.assertEqual(cli['stdout'], '')
+                    self.assertEqual(cli['stderr'], expected + '\n')
+                    self.assertNotIn('Traceback', cli['stderr'])
+                    self.assertNotIn(str(root), cli['stderr'])
 
     def test_qemu_check_library_raises_without_printing_or_exiting(self):
         args = ['qemu_check.py', '--xnu', '--cold', '--platform', '--identify', '--timer',
@@ -3328,6 +4207,33 @@ print('RESULT_JSON:' + json.dumps(result))
         bcopy.write_bytes(saved_bcopy)
         self.assertEqual(len(bm.require(cold)), 98)
 
+    def make_alt_fixture(self):
+        root = self.make_copy()
+        bm = load_manifest(root)
+        originals = {}
+        for stage in SPEC_STAGES:
+            record = json.loads((root / 'out/manifest' / (stage + '.json')).read_text())
+            originals[stage] = record['options']
+        config = root / 'configs/c2q_diag_defconfig'
+        config.write_bytes(config.read_bytes() + b'\n# configuration B\n')
+        for rel in SPEC_O2:
+            path = root / rel
+            path.write_bytes(path.read_bytes() + b'\n# configuration B object\n')
+        for stage in ('cold', 'smp', 'early', 'efi'):
+            options = spec_normalize(stage, originals[stage], promote=True)
+            for rel in spec_outputs(stage, options):
+                path = root / rel
+                path.write_bytes(path.read_bytes() + b'\n# configuration B output\n')
+        with contextlib.redirect_stdout(io.StringIO()):
+            for stage in SPEC_STAGES:
+                raw = originals[stage]
+                bm.begin(stage, raw)
+                options = spec_normalize(stage, raw, promote=True)
+                bm.finish(stage, spec_outputs(stage, options))
+        targets = complete_targets(bm)
+        self.assertEqual(set(bm.require(targets)), set(targets))
+        return root
+
     def test_entry_matrix_faults_and_recovery(self):
         import xnu_context
         flags_order = ('upstream', 'xnu', 'cold', 'platform', 'identify', 'timer', 'queue',
@@ -3351,62 +4257,12 @@ print('RESULT_JSON:' + json.dumps(result))
         entry_names = ('qemu_batch', 'qemu_boot_cold', 'qemu_boot_virt', 'qemu_boot_efi',
                        'qemu_boot_upstream', 'qemu_boot_xnu', 'smp_run', 'smp_boot', 'ipc_run',
                        'ipc_check')
-        same_sources = {name: 'stale' for name in entry_names}
-        same_sources.update({'qemu_boot_virt': 'launched', 'qemu_boot_efi': 'launched'})
-        adt_only = dict(same_sources)
-        adt_only.update({'smp_run': 'launched', 'smp_boot': 'launched'})
-        statuses = {
-            'adt_replaced': adt_only,
-            'defconfig_changed': dict(same_sources),
-            'spec_changed': dict(same_sources),
-            'narrow_sources': {name: 'stale' for name in entry_names} | {
-                'qemu_boot_virt': 'launched', 'qemu_boot_efi': 'launched',
-                'qemu_boot_upstream': 'launched', 'qemu_boot_xnu': 'launched'},
-            'start_object_changed': {name: 'stale' for name in entry_names} | {
-                'qemu_boot_virt': 'launched', 'qemu_boot_efi': 'launched',
-                'qemu_boot_upstream': 'launched', 'qemu_boot_xnu': 'launched'},
-            'bcopy_changed': {name: 'stale' for name in entry_names} | {
-                'qemu_boot_virt': 'launched', 'qemu_boot_efi': 'launched',
-                'qemu_boot_upstream': 'launched'},
-            'smp_elf_missing': {name: 'launched' for name in entry_names} | {
-                'qemu_batch': 'stale', 'smp_run': 'stale', 'smp_boot': 'stale'},
-            'cold_elf_missing': {name: 'launched' for name in entry_names} | {
-                'qemu_batch': 'stale', 'ipc_run': 'stale', 'ipc_check': 'stale'},
-            'efi_record_digest': {name: 'launched' for name in entry_names} | {
-                'qemu_batch': 'stale', 'qemu_boot_efi': 'stale'},
-            'early_record_digest': {name: 'launched' for name in entry_names} | {
-                'qemu_batch': 'stale', 'qemu_boot_virt': 'stale',
-                'qemu_boot_upstream': 'stale', 'qemu_boot_xnu': 'stale'},
-            'cold_record_digest': {name: 'launched' for name in entry_names} | {
-                'qemu_batch': 'stale', 'qemu_boot_cold': 'stale', 'ipc_run': 'stale',
-                'ipc_check': 'stale'},
-            'smp_record_digest': {name: 'launched' for name in entry_names} | {
-                'qemu_batch': 'stale', 'smp_run': 'stale', 'smp_boot': 'stale'},
-        }
-        repair_commands = {
-            'adt_replaced': ['python3 diagnostic_sources.py --entry',
-                             'python3 xnu_cold.py --context', 'sh early/build.sh --xnu'],
-            'defconfig_changed': ['python3 diagnostic_sources.py --entry',
-                                  'python3 xnu_cold.py --context', 'sh early/build.sh --xnu'],
-            'spec_changed': ['python3 diagnostic_sources.py --entry',
-                             'python3 xnu_cold.py --context', 'sh early/build.sh --xnu'],
-            'narrow_sources': ['python3 diagnostic_sources.py --entry'],
-            'start_object_changed': ['python3 diagnostic_sources.py --entry',
-                                     'python3 xnu_cold.py --context'],
-            'bcopy_changed': ['python3 diagnostic_sources.py --entry',
-                              'python3 xnu_cold.py --context', 'sh early/build.sh --xnu'],
-            'smp_elf_missing': ['python3 -c "import xnu_smp; xnu_smp.build()"'],
-            'cold_elf_missing': ['python3 xnu_cold.py --context'],
-            'efi_record_digest': ['sh build.sh'],
-            'early_record_digest': ['sh early/build.sh --xnu'],
-            'cold_record_digest': ['python3 xnu_cold.py --context'],
-            'smp_record_digest': ['python3 -c "import xnu_smp; xnu_smp.build()"'],
-        }
+        alt_root = self.make_alt_fixture()
 
         def apply_fault(name, root):
             restores = []
 
-            def hide(rel, data=None):
+            def change(rel, data):
                 path = root / rel
                 saved = path.read_bytes()
                 if data is None:
@@ -3415,99 +4271,133 @@ print('RESULT_JSON:' + json.dumps(result))
                     path.write_bytes(data)
                 restores.append((path, saved))
 
-            def tamper_record(stage, key, value):
-                path = root / 'out/manifest' / (stage + '.json')
-                saved = path.read_text()
+            def tamper_input(stage, key, value):
+                rel = 'out/manifest/' + stage + '.json'
+                path = root / rel
+                saved = path.read_bytes()
                 record = json.loads(saved)
                 record['inputs'][key] = value
                 path.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
                 restores.append((path, saved))
 
+            def edit_record(stage, modifier):
+                rel = 'out/manifest/' + stage + '.json'
+                path = root / rel
+                saved = path.read_bytes()
+                record = json.loads(saved)
+                modifier(record)
+                path.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+                restores.append((path, saved))
+
             if name == 'adt_replaced':
-                hide(SPEC_ADT, b'replaced adt')
+                change(SPEC_ADT, b'replaced adt')
+            elif name == 'adt_missing':
+                change(SPEC_ADT, None)
+            elif name == 'valid_new_adt':
+                data = b'fresh valid adt'
+                change(SPEC_ADT, data)
+                edit_record('sources', lambda record: record['outputs'].__setitem__(
+                    SPEC_ADT, digest(data)))
             elif name == 'defconfig_changed':
-                hide('configs/c2q_diag_defconfig',
-                     (root / 'configs/c2q_diag_defconfig').read_bytes() + b'\n# changed\n')
+                rel = 'configs/c2q_diag_defconfig'
+                change(rel, (root / rel).read_bytes() + b'\n# changed\n')
             elif name == 'spec_changed':
-                data = json.loads((root / 'xnu-source.json').read_text())
+                rel = 'xnu-source.json'
+                data = json.loads((root / rel).read_text())
                 data['sha256'] = '0' * 64
-                (root / 'xnu-source.json').write_text(json.dumps(data, indent=2) + '\n')
+                change(rel, (json.dumps(data, indent=2) + '\n').encode())
+            elif name == 'spec2_changed':
+                rel = 'diagnostic-sources.json'
+                data = json.loads((root / rel).read_text())
+                data[0]['sha256'] = '0' * 64
+                change(rel, (json.dumps(data, indent=2) + '\n').encode())
             elif name == 'narrow_sources':
-                bm = load_manifest(root)
-                rebuild_commands(bm, ['python3 diagnostic_sources.py --xnu'], 'vendored')
+                path = root / 'out/manifest/sources.json'
+                saved = path.read_bytes()
+                source_option = json.loads(saved)['options']['source']
+                rebuild_commands(load_manifest(root),
+                                 ['python3 diagnostic_sources.py --xnu'], source_option)
+                restores.append((path, saved))
             elif name == 'start_object_changed':
-                hide('out/xnu-objects/start.o',
-                     (root / 'out/xnu-objects/start.o').read_bytes() + b'# config b\n')
+                rel = 'out/xnu-objects/start.o'
+                change(rel, (alt_root / rel).read_bytes())
             elif name == 'bcopy_changed':
-                hide('out/xnu-objects/bcopy.o', b'other memmove object')
+                rel = 'out/xnu-objects/bcopy.o'
+                change(rel, (alt_root / rel).read_bytes())
             elif name == 'smp_elf_missing':
-                hide('out/virt/smp2.elf')
+                change('out/virt/smp2.elf', None)
             elif name == 'cold_elf_missing':
-                hide('out/virt/ctxrcvearly.elf')
+                change('out/virt/ctxrcvearly.elf', None)
             elif name == 'efi_record_digest':
-                tamper_record('efi', 'probe.zig', 'd' * 64)
+                tamper_input('efi', 'probe.zig', 'd' * 64)
             elif name == 'early_record_digest':
-                tamper_record('early', 'early/cold.S', 'c' * 64)
+                tamper_input('early', 'early/cold.S', 'c' * 64)
             elif name == 'cold_record_digest':
-                tamper_record('cold', 'out/xnu-objects/start.o', 'b' * 64)
+                tamper_input('cold', 'out/xnu-objects/start.o', 'b' * 64)
             elif name == 'smp_record_digest':
-                tamper_record('smp', 'out/xnu-objects/start.o', 'f' * 64)
+                tamper_input('smp', 'out/xnu-objects/start.o', 'f' * 64)
             else:
                 raise AssertionError(name)
 
             def restore():
                 for path, data in restores:
-                    if isinstance(data, bytes):
-                        path.write_bytes(data)
-                    else:
-                        path.write_text(data)
+                    path.write_bytes(data)
             return restore
 
-        command_checks = {
-            ('adt_replaced', 'qemu_boot_cold'): ['python3 diagnostic_sources.py --entry',
-                                                 'python3 xnu_cold.py --timer'],
-            ('narrow_sources', 'qemu_boot_cold'): ['python3 diagnostic_sources.py --entry',
-                                                   'python3 xnu_cold.py --timer'],
-            ('spec_changed', 'qemu_boot_cold'): ['python3 diagnostic_sources.py --entry',
-                                                 'python3 xnu_cold.py --timer'],
-            ('smp_elf_missing', 'qemu_batch'): ['python3 -c "import xnu_smp; xnu_smp.build()"'],
-            ('smp_elf_missing', 'smp_run'): ['python3 -c "import xnu_smp; xnu_smp.build()"'],
-            ('efi_record_digest', 'qemu_batch'): ['sh build.sh'],
-            ('early_record_digest', 'qemu_boot_virt'): ['sh early/build.sh'],
-            ('bcopy_changed', 'qemu_boot_xnu'): ['python3 diagnostic_sources.py --xnu',
-                                                 'sh early/build.sh --xnu'],
-        }
-        for name in statuses:
+        faults = ('adt_replaced', 'adt_missing', 'valid_new_adt', 'defconfig_changed',
+                  'spec_changed', 'spec2_changed', 'narrow_sources', 'start_object_changed',
+                  'bcopy_changed', 'smp_elf_missing', 'cold_elf_missing', 'efi_record_digest',
+                  'early_record_digest', 'cold_record_digest', 'smp_record_digest')
+        for name in faults:
             with self.subTest(fault=name):
                 root = self.make_copy()
+                source_option = json.loads(
+                    (root / 'out/manifest/sources.json').read_text())['options']['source']
                 restore = apply_fault(name, root)
+                expected = {entry: spec_expected_refusal(root, selections[entry])
+                            for entry in entry_names}
+                self.assertTrue(any(message is not None for message in expected.values()),
+                                (name, expected))
                 payload = run_driver(self, root, ENTRY_MATRIX_DRIVER)
                 results = payload['results']
                 self.assertEqual(set(results), set(entry_names))
+                returned = {}
                 for entry in entry_names:
                     item = results[entry]
-                    expected = statuses[name][entry]
-                    self.assertEqual(item['status'], expected, (entry, item))
-                    self.assertEqual(item['requires'][0], selections[entry], entry)
-                    self.assertEqual(item['stdout'], '', entry)
-                    self.assertEqual(item['stderr'], '', entry)
-                    if expected == 'stale':
-                        self.assertEqual(item['calls'], [], entry)
-                        message = item['message']
-                        self.assertTrue(message.startswith(
-                            'Stale build products. QEMU was not started.'), message)
-                        self.assertNotIn(str(root), message)
-                        if (name, entry) in command_checks:
-                            found = [line[2:] for line in message.splitlines()[
-                                message.splitlines().index('Rebuild in this order:') + 1:]]
-                            self.assertEqual(found, command_checks[(name, entry)])
+                    self.assertEqual(item['requires'][0], selections[entry], (name, entry))
+                    self.assertEqual(item['stdout'], '', (name, entry))
+                    self.assertEqual(item['stderr'], '', (name, entry))
+                    if expected[entry] is None:
+                        self.assertEqual(item['status'], 'launched', (name, entry, item))
+                        self.assertEqual(item['calls'], ['process'], (name, entry))
+                        self.assertEqual(item['message'], '', (name, entry))
                     else:
-                        self.assertEqual(item['calls'], ['process'], entry)
-                        self.assertEqual(item['message'], '', entry)
+                        self.assertEqual(item['status'], 'stale', (name, entry, item))
+                        self.assertEqual(item['calls'], [], (name, entry))
+                        self.assertEqual(item['message'], expected[entry], (name, entry))
+                        self.assertNotIn(str(root), item['message'])
+                        returned[entry] = item['message']
                 restore()
                 bm = load_manifest(root)
-                with contextlib.redirect_stdout(io.StringIO()):
-                    rebuild_commands(bm, repair_commands[name], 'vendored')
+
+                def execute_returned(entry):
+                    lines = returned[entry].splitlines()
+                    index = lines.index(SPEC_REBUILD_HEADER)
+                    commands = [line[2:] for line in lines[index + 1:]]
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rebuild_commands(bm, commands, source_option)
+                    return commands
+
+                for entry in entry_names:
+                    if expected[entry] is None:
+                        continue
+                    commands = execute_returned(entry)
+                    self.assertEqual(set(bm.require(selections[entry])),
+                                     set(selections[entry]), (name, entry, commands))
+                if 'qemu_batch' in returned:
+                    execute_returned('qemu_batch')
+                self.assertEqual(set(bm.require(selections['qemu_batch'])),
+                                 set(selections['qemu_batch']), name)
                 payload = run_driver(self, root, ENTRY_MATRIX_DRIVER)
                 for entry in entry_names:
                     item = payload['results'][entry]
