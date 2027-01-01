@@ -50,16 +50,19 @@ SECTIONS {
     for count in SIZES:
         flags = ['-target','aarch64-freestanding-none','-DQEMU_VIRT_ONLY',f'-DCPU_COUNT={count}','-g0']
         obj = OUT/f'smp{count}.o'
-        code = OUT/f'smp{count}.c.o'
-        image = OUT/f'smp{count}.elf'
         subprocess.run([*zig,'cc',*flags,'-c',asm,'-o',obj],check=True)
-        subprocess.run([*zig,'cc',*flags,'-ffreestanding','-mgeneral-regs-only','-mstrict-align',
-                        '-fno-stack-protector','-fno-builtin','-O2','-Wall','-Werror','-I',OUT,
-                        '-c',ROOT/'early/smp.c','-o',code],check=True)
-        subprocess.run([*zig,'ld.lld','-T',ld,obj,code,'-o',image],check=True)
-        linked = image.read_bytes()
-        if any(data not in linked for data in pieces.values()):
-            raise ValueError('SMP image lacks pinned XNU code')
+        for kind in ('smp','migrate'):
+            code = OUT/f'{kind}{count}.c.o'
+            image = OUT/f'{kind}{count}.elf'
+            defines = ['-DMIGRATE'] if kind=='migrate' else []
+            extra = [OBJS/'migration.elf.o'] if kind=='migrate' else []
+            subprocess.run([*zig,'cc',*flags,*defines,'-ffreestanding','-mgeneral-regs-only','-mstrict-align',
+                            '-fno-stack-protector','-fno-builtin','-O2','-Wall','-Werror','-I',OUT,
+                            '-c',ROOT/'early/smp.c','-o',code],check=True)
+            subprocess.run([*zig,'ld.lld','-T',ld,obj,code,*extra,'--gc-sections','-o',image],check=True)
+            linked = image.read_bytes()
+            if any(data not in linked for data in pieces.values()):
+                raise ValueError('SMP image lacks pinned XNU code')
 
 
 def check_virt(tree,count,method):
@@ -127,26 +130,63 @@ def expected(count,method,hz):
     return fields
 
 
-def verify(text,count,method,hz):
-    fields = expected(count,method,hz)
+def migration_expected(count,method,hz):
+    if count not in SIZES or method not in METHODS or hz not in xnu_timer.RATES:
+        raise ValueError('Invalid migration profile')
+    fields = dict(magic=0x4332514d49470001,cpus=count,psci=range(2,0x80000000),cntfrq=hz)
+    order = int(''.join(str(n) for n in range(count,0,-1))*2,16)
+    for i in range(count):
+        token = 0xc200+i
+        for step in range(2*count):
+            token = ((token ^ ((step+1)*256+step%count))*0x100000001b3) & ((1<<64)-1)
+        values = dict(mpidr=i,entry_el=2 if method=='smc' else 1,
+                      senders=range(0x11,0x89),sent=range(2*count-1),
+                      irq=2,eoi=2,worker=2*count,restored=2*count,order=order,
+                      gap=1,offline=int(i!=0))
+        fields.update({f'cpu{i}.{key}':v for key,v in values.items()})
+        job = dict(phase=6*count,token=token,visited=(1<<count)-1,moves=2*count-1)
+        fields.update({f'job{i}.{key}':v for key,v in job.items()})
+    fields['end'] = 0x4d494720454e4400
+    return fields
+
+
+def verify(text,count,method,hz,migrate=False):
+    fields = (migration_expected if migrate else expected)(count,method,hz)
     lines = text.splitlines()
     if lines and re.fullmatch('bad[0-9a-f]{13}',lines[-1]):
         reason = int(lines[-1],16)
         raise ValueError(f'SMP failed on CPU {(reason>>32)&255} at line/vector {reason&0xffff}')
     if len(lines)!=len(fields) or any(not re.fullmatch('[0-9a-f]{16}',s) for s in lines):
         raise ValueError('Truncated or malformed SMP report: '+text[-100:])
+    record = {}
     for (name,limit),line in zip(fields.items(),lines):
-        value = int(line,16)
+        value = record[name] = int(line,16)
         if (value not in limit if isinstance(limit,range) else value != limit):
             raise ValueError(f'Unexpected {name}: {value:#x}')
 
+    if migrate:
+        # The enqueue winner may differ on every boot. Match both laps
+        # against the senders' independent counts and reject local wakeups.
+        sent = [0]*count
+        for dest in range(count):
+            pair = record[f'cpu{dest}.senders']
+            for sender in (pair>>4,pair&15):
+                if not 1<=sender<=count or sender==dest+1:
+                    raise ValueError(f'Invalid CPU {dest} wakeup source')
+                sent[sender-1] += 1
+        if sent != [record[f'cpu{i}.sent'] for i in range(count)]:
+            raise ValueError('Wakeup accounting mismatch')
 
-def trace_points(elf):
+
+def trace_points(elf,migrate=False):
     import shutil
     nm = shutil.which('llvm-nm') or shutil.which('nm')
     if not nm:
         raise RuntimeError('Install llvm-nm or GNU nm to trace the SMP ELF')
     names = {'install_cpu','machine_load_context','idle','receive_sgi','Switch_context','relay'}
+    if migrate:
+        names.update(('reserve_job','link_job','mpsc_queue_dequeue_batch','mpsc_queue_batch_next',
+                      'migration_gap','run_queue_enqueue','run_queue_dequeue','resume_job'))
     points = {}
     for line in subprocess.check_output([nm,elf],text=True).splitlines():
         parts = line.split()
@@ -172,23 +212,65 @@ def trace_order(count):
             yield i,'Switch_context'
 
 
-def verify_trace(text,points,count):
-    from itertools import zip_longest
+def migration_order(count):
+    """Sets stand for concurrent regions. The final reservation is always last."""
+    for i in range(count):
+        for name in ('install_cpu','machine_load_context','idle'):
+            yield i,name
+    for epoch in range(2*count):
+        dest = epoch%count
+        extra = (dest+1)%count
+        peers = set(range(count))-{dest}
+        yield peers,'reserve_job'
+        yield extra,'reserve_job'
+        if epoch<count:
+            yield extra,'link_job'
+        yield peers,'link_job'
+        yield dest,'IRQ'
+        yield dest,'receive_sgi'
+        yield dest,'mpsc_queue_dequeue_batch'
+        for k in range(count):
+            yield dest,'run_queue_enqueue'
+            yield dest,'mpsc_queue_batch_next'
+            if epoch>=count and k==count-2:
+                yield dest,'migration_gap'
+                yield extra,'link_job'
+        yield dest,'mpsc_queue_dequeue_batch'
+        for _ in range(count):
+            yield dest,'run_queue_dequeue'
+            yield dest,'Switch_context'
+            if not epoch:
+                yield dest,'relay'
+            yield dest,'resume_job'
+            yield dest,'Switch_context'
+
+
+def verify_trace(text,points,count,migrate=False):
     events = []
     for line in text.splitlines():
         if match := re.match(r'Taking exception \d+ \[IRQ\] on CPU (\d+)',line):
             events.append((int(match[1]),'IRQ'))
         elif match := re.match(r'Trace (\d+): .*?\[[0-9a-fA-F]+/([0-9a-fA-F]+)/',line):
             events.append((int(match[1]),points.get(int(match[2],16))))
-    for index,(actual,want) in enumerate(zip_longest(events,trace_order(count))):
-        if actual != want:
-            raise ValueError(f'SMP event {index}: got {actual}, expected {want}')
+    order = migration_order(count) if migrate else trace_order(count)
+    index = 0
+    for cpu,name in order:
+        pending = set(cpu) if isinstance(cpu,set) else {cpu}
+        while pending:
+            event = events[index] if index<len(events) else None
+            if not event or event[1]!=name or event[0] not in pending:
+                raise ValueError(f'SMP event {index}: got {event}, expected {name} on {pending}')
+            pending.remove(event[0])
+            index += 1
+    if index!=len(events):
+        raise ValueError(f'Extra SMP event {index}: {events[index]}')
 
 
-def boot(count,method,hz=19200000,trace=False):
-    expected(count,method,hz)
-    name = f'smp{count}-{method}-{hz}'
-    elf = OUT/f'smp{count}.elf'
+def boot(count,method,hz=19200000,trace=False,migrate=False):
+    (migration_expected if migrate else expected)(count,method,hz)
+    kind = 'migrate' if migrate else 'smp'
+    name = f'{kind}{count}-{method}-{hz}'
+    elf = OUT/f'{kind}{count}.elf'
     virt = 'on' if method=='smc' else 'off'
     command = ['qemu-system-aarch64','-machine',f'virt,acpi=off,gic-version=3,virtualization={virt}',
                '-cpu',f'cortex-a72,cntfrq={hz}','-smp',str(count),'-accel','tcg,thread=multi',
@@ -200,7 +282,7 @@ def boot(count,method,hz=19200000,trace=False):
         subprocess.run(dump,check=True,timeout=15,capture_output=True)
         check_virt(nodes(dtb.read_bytes()),count,method)
         if trace:
-            points = trace_points(elf)
+            points = trace_points(elf,migrate)
             filters = ','.join(f'{pc:#x}..{pc+3:#x}' for pc in points)
             log = Path(tmp)/'trace.log'
             command.extend(['-d','int,exec,nochain','-dfilter',filters,'-D',str(log)])
@@ -211,10 +293,11 @@ def boot(count,method,hz=19200000,trace=False):
         (OUT/(name+'.log')).write_text(result.stdout)
         if result.returncode:
             raise RuntimeError(name+' QEMU failed: '+result.stderr[-300:])
-        verify(result.stdout,count,method,hz)
+        verify(result.stdout,count,method,hz,migrate)
         if trace:
-            verify_trace(log.read_text(),points,count)
-    print(name,'PSCI, XNU contexts and SGI'+(' trace' if trace else ''),'OK')
+            verify_trace(log.read_text(),points,count,migrate)
+    label = 'XNU MPSC, run queue and migration' if migrate else 'PSCI, XNU contexts and SGI'
+    print(name,label+(' trace' if trace else ''),'OK')
 
 
 def run(trace=False,rates=xnu_timer.RATES):
@@ -222,6 +305,7 @@ def run(trace=False,rates=xnu_timer.RATES):
         for method in METHODS:
             for hz in rates:
                 boot(count,method,hz,trace)
+                boot(count,method,hz,trace,migrate=True)
 
 
 if __name__=='__main__':

@@ -91,6 +91,23 @@ static void init_gic(unsigned i)
     CHECK(!((MMIO(s+0x200)|MMIO(s+0x300))&1));
 }
 
+static void online_all(void)
+{
+    version = (uint32_t)psci_call(0x84000000,0,0,0,use_smc);
+    CHECK(version >= 2 && version < 0x80000000);
+    for (unsigned i=1;i<CPU_COUNT;i++) {
+        CHECK(affinity_info(i) == 1);
+        SYNC();
+        CHECK(!psci_call(0xc4000003,i,(uintptr_t)secondary,COOKIE(i),use_smc));
+        while (!LOAD(&cores[i].online)) __asm__ volatile("yield");
+        CHECK(affinity_info(i) == 0);
+    }
+}
+
+static void finish(unsigned i) __attribute__((noreturn));
+#ifdef MIGRATE
+#include "migration.h"
+#else
 static void identity(unsigned i, unsigned worker)
 {
     struct core *c = &cores[i];
@@ -153,19 +170,7 @@ static void relay(void *last)
     }
 }
 
-static void online_all(void)
-{
-    version = (uint32_t)psci_call(0x84000000,0,0,0,use_smc);
-    CHECK(version >= 2 && version < 0x80000000);
-    for (unsigned i=1;i<CPU_COUNT;i++) {
-        CHECK(affinity_info(i) == 1);
-        SYNC();
-        CHECK(!psci_call(0xc4000003,i,(uintptr_t)secondary,COOKIE(i),use_smc));
-        while (!LOAD(&cores[i].online)) __asm__ volatile("yield");
-        CHECK(affinity_info(i) == 0);
-    }
-}
-
+static void report(void) __attribute__((noreturn));
 static void report(void)
 {
     word(0x433251534d500001ULL);
@@ -215,6 +220,13 @@ static void idle(void *last)
         ++c->restored;
         if (i) send_sgi(i,round,c->digest);
     }
+    finish(i);
+}
+#endif
+
+static void finish(unsigned i)
+{
+    struct core *c = &cores[i];
     MMIO(SGI(i)+0x180) = 1;
     SYNC();
     CHECK(!((MMIO(SGI(i)+0x100)|MMIO(SGI(i)+0x200)|MMIO(SGI(i)+0x300))&1));
@@ -232,6 +244,9 @@ static void idle(void *last)
 void install_cpu(uint64_t cookie, uint64_t entered)
 {
     unsigned i = index_cpu();
+#ifdef MIGRATE
+    map_shared_ram(i);
+#endif
     if (!i) STORE(&use_smc,entered == 8);
     CHECK(entered == (LOAD(&use_smc) ? 8 : 4));
     CHECK(i < CPU_COUNT && cookie == COOKIE(i) && REG(CurrentEL) == 4);
@@ -243,10 +258,14 @@ void install_cpu(uint64_t cookie, uint64_t entered)
     c->cpu[CPU_TPIDR_EL0/8] = COOKIE(i);
     for (unsigned w=0;w<2;w++) {
         struct context *t = w ? &c->worker : &c->idle;
-        t->thread[TH_KSTACKPTR/8] = (uintptr_t)t->saved;
-        t->thread[TH_CTH_SELF/8] = 0x1000+2*i+w;
-        t->thread[TH_THREAD_ID/8] = 0x2000+2*i+w;
-        t->thread[ACT_CPUDATAP/8] = (uintptr_t)c->cpu;
+        uint64_t *thread = t->thread;
+#ifdef MIGRATE
+        if (w) thread = job_thread(i);
+#endif
+        thread[TH_KSTACKPTR/8] = (uintptr_t)t->saved;
+        thread[TH_CTH_SELF/8] = 0x1000+2*i+w;
+        thread[TH_THREAD_ID/8] = 0x2000+2*i+w;
+        thread[ACT_CPUDATAP/8] = (uintptr_t)c->cpu;
         t->stack[0] = 0xabc000+2*i+w;
         t->saved[SS64_KERNEL_SP/8] = (uintptr_t)(t->stack+512);
         t->saved[SS64_KERNEL_LR/8] = (uintptr_t)(w ? relay : idle);

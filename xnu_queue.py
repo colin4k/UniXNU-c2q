@@ -153,15 +153,7 @@ def compile_queue(src,work,compile_arm,kernel):
     thread = (src/'osfmk/kern/thread.c').read_text()
     traditional = (src/'osfmk/kern/sched_traditional.c').read_text()
     traditional = traditional[traditional.index('static inline run_queue_t\nrunq_for_processor('):]
-    switch = [
-        '#define C2Q_CONTEXT_PROBE 1',
-        *unit,
-        part(common,'ast_t *\nast_pending(void)', 'cpu_type_t\nslot_type('),
-        part(wait,'bool\nwaitq_wait_possible(', '__startup_func\nstatic void\nwaitq_bootstrap('),
-        part(ast,'void\nast_on(ast_t reasons)', 'void\nast_context(thread_t thread)'),
-        part(ast,'static void __attribute__((noinline, disable_tail_calls))\nthread_preempted_in_kernel',
-             'void\nast_taken_user('),
-        # The fixture owns one processor with IRQs masked during queue operations.
+    runq = [
         '#undef thread_lock_assert\n#define thread_lock_assert(...) check(!ml_get_interrupts_enabled())',
         '#undef pset_assert_locked\n#define pset_assert_locked(...) check(!ml_get_interrupts_enabled())',
         '#undef SCHED_STATS_RUNQ_CHANGE\n#define SCHED_STATS_RUNQ_CHANGE(...)',
@@ -171,6 +163,35 @@ def compile_queue(src,work,compile_arm,kernel):
         part(sched,'boolean_t\npriority_is_urgent(int priority)', '#endif /* CONFIG_SCHED_TIMESHARE_CORE */'),
         part(thread,'void\nthread_set_runq_locked(', 'void\nthread_set_honor_qlimit('),
         part(sched,'void\nrun_queue_init(', 'static bool\nrt_runq_enqueue('),
+    ]
+    # The migration probe uses the same run queue with exclusive local
+    # ownership. Only the MPSC inbox accepts concurrent producers.
+    mpsc = (src/'osfmk/kern/mpsc_queue.c').read_text()
+    migration = [
+        '#include <kern/thread.h>\n#include <kern/sched_prim.h>\n#include <kern/mpsc_queue.h>',
+        'extern void migration_gap(void);',
+        'static mpsc_queue_chain_t _mpsc_queue_wait_for_enqueuer(struct mpsc_queue_chain *_Atomic *ptr) {',
+        '    migration_gap();',
+        '    mpsc_queue_chain_t next;',
+        '    while (!(next = os_atomic_load(ptr, acquire))) __asm__ volatile("yield");',
+        '    return next;',
+        '}',
+        part(mpsc,'mpsc_queue_chain_t\nmpsc_queue_dequeue_batch(', '#pragma mark "GCD"'),
+        'extern void check(int);',
+        *runq,
+        (ROOT/'early/migration_queue.c').read_text(),
+    ]
+    (work/'migration.c').write_text('\n'.join(migration))
+    switch = [
+        '#define C2Q_CONTEXT_PROBE 1',
+        *unit,
+        part(common,'ast_t *\nast_pending(void)', 'cpu_type_t\nslot_type('),
+        part(wait,'bool\nwaitq_wait_possible(', '__startup_func\nstatic void\nwaitq_bootstrap('),
+        part(ast,'void\nast_on(ast_t reasons)', 'void\nast_context(thread_t thread)'),
+        part(ast,'static void __attribute__((noinline, disable_tail_calls))\nthread_preempted_in_kernel',
+             'void\nast_taken_user('),
+        # The fixture owns one processor with IRQs masked during queue operations.
+        *runq,
         'static const boolean_t sched_traditional_use_pset_runqueue = FALSE;',
         part(traditional,'static inline run_queue_t\nrunq_for_processor(', 'static thread_t\nsched_traditional_choose_thread('),
         part(traditional,'static thread_t\nsched_traditional_choose_thread_from_runq(', 'static sched_mode_t\nsched_traditional_initial_thread_sched_mode('),
@@ -213,6 +234,7 @@ def compile_queue(src,work,compile_arm,kernel):
                                ('resident',work/'resident.c','c'),
                                ('callouts',work/'callouts.c','c'),
                                ('switchcalls',work/'switchcalls.c','c'),
+                               ('migration',work/'migration.c','c'),
                                ('heap',src/'libkern/c++/priority_queue.cpp','c++')]:
         flags = ['-std=c++17','-fno-rtti','-fno-exceptions'] if language=='c++' else []
         defines = kernel

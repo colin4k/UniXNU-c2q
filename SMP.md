@@ -4,6 +4,8 @@
 
 **结果**　2 核、4 核、8 核均通过。在 QEMU virt 中，每个核心都执行了固定版本 XNU 的 `machine_load_context`、`current_thread` 和 `Switch_context`。启动入口、CPU 数据存储、GICv3 配置和线程切换时机由测试程序提供。尚未运行完整 XNU 多核调度器。
 
+本文描述串行接力镜像 `smp*.elf`。另见[跨核唤醒与线程迁移](MIGRATION.md)，其中 `migrate*.elf` 使用共享页表和并发入队。构建和测试命令同时覆盖两类镜像，各 12 组。
+
 ## 复测
 
 使用 [XNU 构建环境](XNU.md#在-linux-上复测)。首次构建依次执行以下命令。指令轨迹需要 GNU nm 或 llvm-nm。
