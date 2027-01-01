@@ -1,0 +1,235 @@
+"""Offline ARM64 PSCI, XNU context and GICv3 SGI checks for QEMU virt."""
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+
+import xnu_context
+import xnu_timer
+from board_scan import nodes
+
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT/'out/virt'
+OBJS = ROOT/'out/xnu-objects'
+SIZES = (2,4,8)
+METHODS = ('hvc','smc')
+ROUNDS = 8
+OFFSETS = dict(TH_KSTACKPTR=352, TH_CTH_SELF=336, TH_THREAD_ID=1296, ACT_CPUDATAP=472,
+               CPU_ACTIVE_THREAD=40, CPU_TPIDR_EL0=1264, SS64_KERNEL_SP=96, SS64_KERNEL_LR=88)
+
+
+def build():
+    OUT.mkdir(parents=True,exist_ok=True)
+    lines = (OBJS/'assym.s').read_text().splitlines()
+    layout = [f'#define {key} {value}' for key,value in OFFSETS.items()]
+    if any(line not in lines for line in layout):
+        raise ValueError('Unexpected XNU context offsets')
+    (OUT/'smp_layout.h').write_text('\n'.join(layout)+'\n')
+    routines = xnu_context.routines((OBJS/'cswitch.o').read_bytes())
+    pieces = {'load':routines['machine_load_context'],'switch':routines['Switch_context'],
+              'current':xnu_timer.routines(OBJS)['clock_block'][0x60:0x68]}
+    source = (ROOT/'early/smp.S').read_text()
+    for name,data in pieces.items():
+        source = source.replace(f'#include "smp_{name}.inc"', '.byte '+','.join(map(str,data)))
+    asm = OUT/'smp_source.S'
+    asm.write_text(source)
+    ld = OUT/'smp.ld'
+    ld.write_text('''ENTRY(_start)
+SECTIONS {
+    . = 0x40080000;
+    .text : { *(.text.entry) *(.text*) }
+    .rodata : { *(.rodata*) }
+    .data : { *(.data*) }
+    .bss : { *(.bss*) *(COMMON) }
+    ASSERT(. <= 0x40100000, "SMP probe overflow")
+}
+''')
+    zig = [sys.executable,'-m','ziglang']
+    for count in SIZES:
+        flags = ['-target','aarch64-freestanding-none','-DQEMU_VIRT_ONLY',f'-DCPU_COUNT={count}','-g0']
+        obj = OUT/f'smp{count}.o'
+        code = OUT/f'smp{count}.c.o'
+        image = OUT/f'smp{count}.elf'
+        subprocess.run([*zig,'cc',*flags,'-c',asm,'-o',obj],check=True)
+        subprocess.run([*zig,'cc',*flags,'-ffreestanding','-mgeneral-regs-only','-mstrict-align',
+                        '-fno-stack-protector','-fno-builtin','-O2','-Wall','-Werror','-I',OUT,
+                        '-c',ROOT/'early/smp.c','-o',code],check=True)
+        subprocess.run([*zig,'ld.lld','-T',ld,obj,code,'-o',image],check=True)
+        linked = image.read_bytes()
+        if any(data not in linked for data in pieces.values()):
+            raise ValueError('SMP image lacks pinned XNU code')
+
+
+def check_virt(tree,count,method):
+    """Reject other PSCI conduits, CPU affinities and MMIO windows before boot."""
+    if count not in SIZES or method not in METHODS:
+        raise ValueError('Unsupported SMP profile')
+    xnu_timer.check_virt(tree)
+    psci = tree.get('/psci',{})
+    if (psci.get('method') != method.encode()+b'\0' or
+            b'arm,psci-0.2' not in psci.get('compatible',b'').split(b'\0') or
+            psci.get('cpu_on') != struct.pack('>I',0xc4000003) or
+            psci.get('cpu_off') != struct.pack('>I',0x84000002)):
+        raise ValueError('Unexpected PSCI binding')
+    cpus = tree.get('/cpus',{})
+    if cpus.get('#address-cells') != struct.pack('>I',1) or cpus.get('#size-cells') != bytes(4):
+        raise ValueError('Unexpected CPU address format')
+    found = {p for p in tree if p.startswith('/cpus/cpu@')}
+    if found != {f'/cpus/cpu@{i:x}' for i in range(count)}:
+        raise ValueError('Expected contiguous virt CPU nodes')
+    for i in range(count):
+        cpu = tree[f'/cpus/cpu@{i:x}']
+        if (cpu.get('device_type') != b'cpu\0' or cpu.get('enable-method') != b'psci\0'
+                or cpu.get('reg') != struct.pack('>I',i)):
+            raise ValueError(f'CPU {i} affinity or enable method')
+    gic = tree['/intc@8000000']
+    if (gic.get('#redistributor-regions',struct.pack('>I',1)) != struct.pack('>I',1)
+            or 'redistributor-stride' in gic or struct.unpack('>4Q',gic['reg'])[3] < count*0x20000):
+        raise ValueError('Unexpected redistributor range')
+    uart = tree.get('/pl011@9000000',{})
+    if (b'arm,pl011' not in uart.get('compatible',b'').split(b'\0') or
+            uart.get('reg') != struct.pack('>QQ',0x9000000,0x1000)):
+        raise ValueError('Unexpected PL011 binding')
+    if tree.get('/memory@40000000',{}).get('reg') != struct.pack('>QQ',0x40000000,512<<20):
+        raise ValueError('Unexpected SMP RAM')
+    for p in ['/psci','/pl011@9000000','/memory@40000000',*found]:
+        if tree[p].get('status',b'okay\0') != b'okay\0':
+            raise ValueError('Disabled node '+p)
+
+
+def route(count,round_id):
+    peers = list(range(1,count))
+    if round_id % 2:
+        peers.reverse()
+    return peers + [0]
+
+
+def expected(count,method,hz):
+    if count not in SIZES or method not in METHODS or hz not in xnu_timer.RATES:
+        raise ValueError('Invalid SMP parameters')
+    fields = dict(magic=0x433251534d500001,cpus=count,psci=range(2,0x80000000),cntfrq=hz)
+    masks,digests = [0]*count,[0]*count
+    for r in range(ROUNDS):
+        sender,value = 0,0xc2a00000+r
+        for dest in route(count,r):
+            masks[dest] |= 1<<sender
+            value = ((value ^ ((r+1)*256+dest))*0x100000001b3) & ((1<<64)-1)
+            digests[dest] = (257*digests[dest]+value) & ((1<<64)-1)
+            sender = dest
+    for i in range(count):
+        values = dict(mpidr=i,entry_el=2 if method=='smc' else 1,cookie=0xc200+i,
+                      redistributor=i,sources=masks[i],sent=ROUNDS,irq=ROUNDS,eoi=ROUNDS,
+                      worker=ROUNDS,restored=ROUNDS,digest=digests[i],offline=int(i!=0))
+        fields.update({f'cpu{i}.{key}':value for key,value in values.items()})
+    fields['end'] = 0x534d5020454e4400
+    return fields
+
+
+def verify(text,count,method,hz):
+    fields = expected(count,method,hz)
+    lines = text.splitlines()
+    if lines and re.fullmatch('bad[0-9a-f]{13}',lines[-1]):
+        reason = int(lines[-1],16)
+        raise ValueError(f'SMP failed on CPU {(reason>>32)&255} at line/vector {reason&0xffff}')
+    if len(lines)!=len(fields) or any(not re.fullmatch('[0-9a-f]{16}',s) for s in lines):
+        raise ValueError('Truncated or malformed SMP report: '+text[-100:])
+    for (name,limit),line in zip(fields.items(),lines):
+        value = int(line,16)
+        if (value not in limit if isinstance(limit,range) else value != limit):
+            raise ValueError(f'Unexpected {name}: {value:#x}')
+
+
+def trace_points(elf):
+    import shutil
+    nm = shutil.which('llvm-nm') or shutil.which('nm')
+    if not nm:
+        raise RuntimeError('Install llvm-nm or GNU nm to trace the SMP ELF')
+    names = {'install_cpu','machine_load_context','idle','receive_sgi','Switch_context','relay'}
+    points = {}
+    for line in subprocess.check_output([nm,elf],text=True).splitlines():
+        parts = line.split()
+        if len(parts)==3 and parts[2] in names and parts[1] in ('t','T'):
+            points[int(parts[0],16)] = parts[2]
+    if set(points.values()) != names:
+        raise ValueError('SMP trace symbols missing')
+    return points
+
+
+def trace_order(count):
+    for i in range(count):
+        yield i,'install_cpu'
+        yield i,'machine_load_context'
+        yield i,'idle'
+    for r in range(ROUNDS):
+        for i in route(count,r):
+            yield i,'IRQ'
+            yield i,'receive_sgi'
+            yield i,'Switch_context'
+            if not r:
+                yield i,'relay'
+            yield i,'Switch_context'
+
+
+def verify_trace(text,points,count):
+    from itertools import zip_longest
+    events = []
+    for line in text.splitlines():
+        if match := re.match(r'Taking exception \d+ \[IRQ\] on CPU (\d+)',line):
+            events.append((int(match[1]),'IRQ'))
+        elif match := re.match(r'Trace (\d+): .*?\[[0-9a-fA-F]+/([0-9a-fA-F]+)/',line):
+            events.append((int(match[1]),points.get(int(match[2],16))))
+    for index,(actual,want) in enumerate(zip_longest(events,trace_order(count))):
+        if actual != want:
+            raise ValueError(f'SMP event {index}: got {actual}, expected {want}')
+
+
+def boot(count,method,hz=19200000,trace=False):
+    expected(count,method,hz)
+    name = f'smp{count}-{method}-{hz}'
+    elf = OUT/f'smp{count}.elf'
+    virt = 'on' if method=='smc' else 'off'
+    command = ['qemu-system-aarch64','-machine',f'virt,acpi=off,gic-version=3,virtualization={virt}',
+               '-cpu',f'cortex-a72,cntfrq={hz}','-smp',str(count),'-accel','tcg,thread=multi',
+               '-m','512','-nic','none','-nographic','-monitor','none','-no-reboot']
+    with tempfile.TemporaryDirectory() as tmp:
+        dtb = Path(tmp)/'virt.dtb'
+        dump = command.copy()
+        dump[dump.index('-machine')+1] += ',dumpdtb='+str(dtb)
+        subprocess.run(dump,check=True,timeout=15,capture_output=True)
+        check_virt(nodes(dtb.read_bytes()),count,method)
+        if trace:
+            points = trace_points(elf)
+            filters = ','.join(f'{pc:#x}..{pc+3:#x}' for pc in points)
+            log = Path(tmp)/'trace.log'
+            command.extend(['-d','int,exec,nochain','-dfilter',filters,'-D',str(log)])
+        try:
+            result = subprocess.run([*command,'-kernel',elf],capture_output=True,timeout=20,text=True)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(name+' timed out during PSCI or SGI handshake') from exc
+        (OUT/(name+'.log')).write_text(result.stdout)
+        if result.returncode:
+            raise RuntimeError(name+' QEMU failed: '+result.stderr[-300:])
+        verify(result.stdout,count,method,hz)
+        if trace:
+            verify_trace(log.read_text(),points,count)
+    print(name,'PSCI, XNU contexts and SGI'+(' trace' if trace else ''),'OK')
+
+
+def run(trace=False,rates=xnu_timer.RATES):
+    for count in SIZES:
+        for method in METHODS:
+            for hz in rates:
+                boot(count,method,hz,trace)
+
+
+if __name__=='__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--build',action='store_true',help='build from diagnostic_sources.py --entry objects')
+    parser.add_argument('--trace',action='store_true',help='verify QEMU per-CPU execution and IRQ order')
+    args = parser.parse_args()
+    if args.build:
+        build()
+    run(args.trace)

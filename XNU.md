@@ -18,6 +18,8 @@ python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --conte
 
 首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`、`--platform`、`--identify`、`--timer`、`--queue` 和 `--context`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
 
+上下文构建和回归还包含[多核启动与核间中断](SMP.md)。多核镜像独立运行，主机额外检查 12 组 PSCI、GICv3 和 XNU 上下文结果。运行 `python3 xnu_smp.py --trace` 可逐核核对指令轨迹。下文单核用例的数量单独统计。
+
 ## 补丁依赖
 
 配置 ipados-17.7.11-21H461 固定到 [XNU 10063.141.1](https://github.com/apple-oss-distributions/xnu/tree/d8b80295118ef25ac3a784134bcf95cd8e88109f)。原来解析出的 61 个补丁在第 59 个 zzz-boot-progress.patch 处失败。它依赖 bsd/kern/bsd_init.c 中的 PMGR 条件代码。

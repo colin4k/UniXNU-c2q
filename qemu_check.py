@@ -191,9 +191,11 @@ if __name__ == '__main__':
     parser.add_argument('--identify',action='store_true',help='include guarded XNU clock samples')
     parser.add_argument('--timer',action='store_true',help='exercise XNU native timer with GICv3')
     parser.add_argument('--queue',action='store_true',help='exercise XNU callouts and running timers')
-    parser.add_argument('--context',action='store_true',help='exercise XNU context switching and kernel ASTs')
+    parser.add_argument('--context',action='store_true',help='exercise XNU context switching, ASTs and SMP probes')
     args = parser.parse_args()
     if args.context:
+        import xnu_smp
+        xnu_smp.run()
         for rate in xnu_timer.RATES:
             for case in xnu_context.CASES:
                 boot(512,cold=case,timer_hz=rate)

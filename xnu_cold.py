@@ -191,6 +191,8 @@ SECTIONS {
             labels.append((name,lab.BASE,flags))
     if context:
         import xnu_context as ctx
+        import xnu_smp
+        xnu_smp.build()
         source = source.replace('#include "context.S"',(ROOT/'early/context.S').read_text())
         fragments.update(ctx.routines((OBJS/'cswitch.o').read_bytes()))
         for name in ctx.CASES:
