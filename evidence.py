@@ -23,6 +23,9 @@ HEX = re.compile(r'0x[0-9a-fA-F]+\Z')
 REQUEST_FIELDS = frozenset(('node', 'bytes', 'alignment', 'windows_half_open',
                             'reusable', 'no_map'))
 ITEMS5 = ('efi_memory_map', 'ram_banks', 'runtime_reserved', 'framebuffer', 'payload')
+ITEMS5_SET = frozenset(ITEMS5)
+FIXED_SEGMENTS = 29
+REQUEST_COUNT = 13
 FORBIDDEN = ('efi_memory_map', 'ram_banks', 'runtime_reserved')
 STAGES = ('bootloader', 'uefi', 'linux')
 STAGE_STATIC = 'firmware-image'
@@ -92,11 +95,30 @@ def _parse_hex(text, limit):
     return value
 
 
+def _decode_bytes(raw, source, reason):
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Invalid(source, reason)
+
+
+def _parse_json_text(text, source, reason):
+    try:
+        return parse_json(text)
+    except Exception:
+        raise Invalid(source, reason)
+
+
+def _read_fixed(name):
+    text = _read_text(BASE / name, 'global', 'repository', 'repository')
+    return _parse_json_text(text, 'global', 'repository')
+
+
 def _load_fixed():
     try:
-        c2q = parse_json((BASE / 'c2q.json').read_text(encoding='utf-8'))
-        static = parse_json((BASE / 'rev07c-reservations.json').read_text(encoding='utf-8'))
-        dynamic = parse_json((BASE / 'rev07c-dynamic.json').read_text(encoding='utf-8'))
+        c2q = _read_fixed('c2q.json')
+        static = _read_fixed('rev07c-reservations.json')
+        dynamic = _read_fixed('rev07c-dynamic.json')
         if type(c2q) is not dict or type(static) is not dict or type(dynamic) is not dict:
             raise ValueError('bad table')
         if set(static) != {'fixed', 'unresolved'}:
@@ -106,9 +128,12 @@ def _load_fixed():
         device, firmware = c2q['device'], c2q['bootloader']
         if type(device) is not str or type(firmware) is not str or not device or not firmware:
             raise ValueError('bad identity')
+        entries = static['fixed']
+        if type(entries) is not list or len(entries) != FIXED_SEGMENTS:
+            raise ValueError('bad fixed table')
         fixed = []
         fixed_nodes = set()
-        for entry in static['fixed']:
+        for entry in entries:
             if type(entry) is not dict or set(entry) != {'node', 'start', 'end_exclusive'}:
                 raise ValueError('bad fixed entry')
             node = entry['node']
@@ -121,10 +146,10 @@ def _load_fixed():
                 raise ValueError('bad fixed range')
             fixed.append(dict(node=node, start=start, end=end))
         unresolved = static['unresolved']
-        if type(unresolved) is not list or any(type(name) is not str or not name
-                                               for name in unresolved):
+        if (type(unresolved) is not list or len(unresolved) != REQUEST_COUNT
+                or any(type(name) is not str or not name for name in unresolved)):
             raise ValueError('bad unresolved')
-        if len(set(unresolved)) != len(unresolved):
+        if len(set(unresolved)) != len(unresolved) or set(unresolved) & ITEMS5_SET:
             raise ValueError('bad unresolved')
         if type(dynamic.get('unknown')) is not list or dynamic['unknown'] != []:
             raise ValueError('bad dynamic table')
@@ -132,7 +157,7 @@ def _load_fixed():
             raise ValueError('bad dynamic table')
         requests = {}
         request_list = dynamic['requests']
-        if type(request_list) is not list:
+        if type(request_list) is not list or len(request_list) != REQUEST_COUNT:
             raise ValueError('bad requests')
         for entry in request_list:
             if type(entry) is not dict or set(entry) != REQUEST_FIELDS:
@@ -163,6 +188,8 @@ def _load_fixed():
             requests[name] = dict(node=name, bytes=size, alignment=alignment,
                                   windows_half_open=pairs,
                                   reusable=entry['reusable'], no_map=entry['no_map'])
+        if set(requests) & ITEMS5_SET:
+            raise ValueError('bad request')
         if len(unresolved) != len(requests) or set(unresolved) != set(requests):
             raise ValueError('inconsistent requests')
         return dict(device=device, firmware=firmware, fixed=fixed,
@@ -175,7 +202,8 @@ def _load_fixed():
         raise Invalid('global', 'repository')
 
 
-def _read_fd(path):
+def _read_regular(path):
+    """Read a regular file non-blockingly, re-checking identity after open."""
     fd = -1
     result = None
     try:
@@ -206,19 +234,16 @@ def _read_fd(path):
     return result
 
 
-def _read_manifest(path):
-    read = _read_fd(path)
+def _read_text(path, source, unreadable, encoding):
+    read = _read_regular(path)
     if read is None:
-        raise Invalid('global', 'file')
-    raw = read[1]
-    try:
-        text = raw.decode('utf-8')
-    except UnicodeDecodeError:
-        raise Invalid('global', 'encoding')
-    try:
-        return parse_json(text)
-    except Exception:
-        raise Invalid('global', 'json')
+        raise Invalid(source, unreadable)
+    return _decode_bytes(read[1], source, encoding)
+
+
+def _read_manifest(path):
+    text = _read_text(path, 'global', 'file', 'encoding')
+    return _parse_json_text(text, 'global', 'json')
 
 
 def _validate_manifest(manifest, fixed):
@@ -306,7 +331,7 @@ class DataFiles:
         except (OSError, RuntimeError, ValueError):
             raise Invalid(source_id, 'file')
         try:
-            if os.path.commonpath([base, real]) != base or real == base:
+            if os.path.commonpath([base, real]) != base:
                 raise Invalid(source_id, 'path')
         except ValueError:
             raise Invalid(source_id, 'path')
@@ -330,7 +355,7 @@ class DataFiles:
         if identity in self.identities:
             raw = self.identities[identity]
         else:
-            read = _read_fd(real)
+            read = _read_regular(real)
             if read is None:
                 return None
             opened, raw = read
@@ -645,16 +670,9 @@ def _ranges_entries(data, source, fixed):
                 bank_segments=bank_segments)
 
 
-def _ranges_result(raw, source, fixed):
+def _ranges_result(text, source, fixed):
     source_id = source['id']
-    try:
-        text = raw.decode('utf-8')
-    except UnicodeDecodeError:
-        raise Invalid(source_id, 'encoding')
-    try:
-        data = parse_json(text)
-    except Exception:
-        raise Invalid(source_id, 'json')
+    data = _parse_json_text(text, source_id, 'json')
     parsed = _ranges_entries(data, source, fixed)
     intervals = parsed['intervals']
     positive = parsed['positive']
@@ -925,14 +943,11 @@ def _build(manifest, fixed, base, state):
         source_id = source['id']
         state['current'] = source_id
         raw = files.read(source)
+        text = _decode_bytes(raw, source_id, 'encoding')
         if source['type'] == 'efi-console':
-            try:
-                text = raw.decode('utf-8')
-            except UnicodeDecodeError:
-                raise Invalid(source_id, 'encoding')
             result = _console_result(text, source, fixed, source['complete'])
         else:
-            result = _ranges_result(raw, source, fixed)
+            result = _ranges_result(text, source, fixed)
         intervals.extend(result['intervals'])
         unchecked.extend(result['unchecked'])
         if result.get('map_values'):

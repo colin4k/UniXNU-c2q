@@ -44,6 +44,43 @@ def spec_json(value):
                       separators=(',', ':'), allow_nan=False)
 
 
+def run_script(script, *arguments, timeout=30):
+    return subprocess.run([sys.executable, str(script), *arguments],
+                          capture_output=True, timeout=timeout)
+
+
+def error_bytes(source, reason):
+    return (spec_json(dict(source=source, reason=reason)) + '\n').encode('ascii')
+
+
+def assert_error_raw(case, result, source, reason):
+    case.assertEqual(result.returncode, 1)
+    case.assertEqual(result.stdout, b'')
+    case.assertEqual(result.stderr, error_bytes(source, reason))
+
+
+TABLE_SENTINEL = '__FIXED_TABLE_TARGET__'
+
+
+def pick_path(document, path):
+    node = document
+    for part in path:
+        node = node[part]
+    return node
+
+
+def duplicate_key_text(document, key, path=()):
+    """Return JSON text with key duplicated in the object at path."""
+    document = copy.deepcopy(document)
+    if not path:
+        return '{"%s":%s,%s' % (key, json.dumps(document[key]), json.dumps(document)[1:])
+    parent = pick_path(document, path[:-1])
+    target = parent[path[-1]]
+    parent[path[-1]] = TABLE_SENTINEL
+    duplicate = '{"%s":%s,%s' % (key, json.dumps(target[key]), json.dumps(target)[1:])
+    return json.dumps(document).replace(json.dumps(TABLE_SENTINEL), duplicate)
+
+
 def fixed_intervals():
     """Expected static intervals derived from the fixed reservation table."""
     table = json.loads((ROOT / 'rev07c-reservations.json').read_text())
@@ -1692,29 +1729,40 @@ class ComparisonsAndStability(unittest.TestCase):
 
 
 class FixedTableValidation(unittest.TestCase):
+    TABLES = ('c2q.json', 'rev07c-reservations.json', 'rev07c-dynamic.json')
+
     def setUp(self):
         self.ws = Workspace(self)
         self.repo = copy_repo(self.ws.root / 'repo')
         self.script = self.repo / 'evidence.py'
+        self.originals = {name: (ROOT / name).read_bytes() for name in self.TABLES}
+        self.tables = {name: json.loads(self.originals[name].decode('utf-8'))
+                       for name in self.TABLES}
+        self.empty = self.ws.manifest([], name='empty.json')
 
     def reset_tables(self):
-        copy_repo(self.repo)
+        for name, data in self.originals.items():
+            (self.repo / name).write_bytes(data)
+
+    def write_table(self, name, data):
+        path = self.repo / name
+        if isinstance(data, str):
+            path.write_text(data)
+        else:
+            path.write_bytes(data)
 
     def mutate_json(self, name, mutate):
-        path = self.repo / name
-        table = json.loads(path.read_text())
+        table = json.loads(self.originals[name].decode('utf-8'))
         mutate(table)
-        path.write_text(json.dumps(table))
+        self.write_table(name, json.dumps(table))
 
-    def run_repo(self, manifest_path):
-        return subprocess.run([sys.executable, str(self.script), str(manifest_path)],
-                              capture_output=True, timeout=30)
+    def run_repo(self, manifest_path, timeout=30):
+        return run_script(self.script, str(manifest_path), timeout=timeout)
 
-    def assert_repository(self, manifest_path):
-        result = self.run_repo(manifest_path)
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, b'')
-        self.assertEqual(result.stderr, b'{"reason":"repository","source":"global"}\n')
+    def assert_repository(self, manifest_path, timeout=30):
+        result = self.run_repo(manifest_path, timeout=timeout)
+        assert_error_raw(self, result, 'global', 'repository')
+        return result
 
     def test_request_marker_key_and_missing_alignment_rejected(self):
         ws = self.ws
@@ -1835,6 +1883,315 @@ class FixedTableValidation(unittest.TestCase):
                 self.reset_tables()
                 self.mutate_json(name, mutate)
                 self.assert_repository(empty)
+
+    def contract_cases(self):
+        """Every top-level and inner contract field of the three fixed tables."""
+        tables = self.tables
+        cases = []
+
+        def add(label, changes):
+            cases.append((label, changes))
+
+        def mutated(name, mutate):
+            document = copy.deepcopy(tables[name])
+            mutate(document)
+            return json.dumps(document)
+
+        def single(name, label, mutate):
+            add('%s:%s' % (name, label), {name: mutated(name, mutate)})
+
+        def setter(path, value):
+            def mutate(document):
+                pick_path(document, path[:-1])[path[-1]] = value
+            return mutate
+
+        def remove(path):
+            def mutate(document):
+                del pick_path(document, path[:-1])[path[-1]]
+            return mutate
+
+        def field(name, path, label, values):
+            for suffix, value in values:
+                single(name, '%s:%s' % (label, suffix), setter(path, value))
+            single(name, '%s:delete' % label, remove(path))
+            add('%s:%s:duplicate_key' % (name, label),
+                {name: duplicate_key_text(tables[name], path[-1], path[:-1])})
+
+        for key in ('device', 'bootloader'):
+            field('c2q.json', (key,), key, [('type', 7), ('empty', '')])
+
+        field('rev07c-reservations.json', ('fixed',), 'fixed',
+              [('type_dict', {}), ('type_string', ''), ('empty', [])])
+        field('rev07c-reservations.json', ('unresolved',), 'unresolved',
+              [('type_dict', {}), ('type_string', ''), ('empty', [])])
+        field('rev07c-reservations.json', ('fixed', 0, 'node'), 'fixed[0].node',
+              [('type', 7), ('empty', '')])
+        field('rev07c-reservations.json', ('fixed', 0, 'start'), 'fixed[0].start',
+              [('type', 0x80000000), ('empty', ''), ('bad_hex', 'zz'), ('zero', '0x0')])
+        field('rev07c-reservations.json', ('fixed', 0, 'end_exclusive'),
+              'fixed[0].end_exclusive',
+              [('type', 0x80600000), ('empty', ''), ('bad_hex', 'zz'),
+               ('overflow', '0x10000000000000001'), ('reversed', '0x1')])
+        single('rev07c-reservations.json', 'fixed[0]:not_object',
+               setter(('fixed', 0), 7))
+        single('rev07c-reservations.json', 'fixed[0]:extra_key',
+               lambda d: d['fixed'][0].update(marker=1))
+        single('rev07c-reservations.json', 'fixed[1]:duplicate_node',
+               lambda d: d['fixed'][1].update(node=d['fixed'][0]['node']))
+        single('rev07c-reservations.json', 'fixed:pop_one',
+               lambda d: d['fixed'].pop())
+        single('rev07c-reservations.json', 'fixed:append_one',
+               lambda d: d['fixed'].append(
+                   dict(node='extra_region', start='0x1000', end_exclusive='0x2000')))
+        single('rev07c-reservations.json', 'unresolved[0]:not_string',
+               setter(('unresolved', 0), 7))
+        single('rev07c-reservations.json', 'unresolved[0]:empty',
+               setter(('unresolved', 0), ''))
+        single('rev07c-reservations.json', 'unresolved:pop_one',
+               lambda d: d['unresolved'].pop())
+        single('rev07c-reservations.json', 'unresolved:duplicate_entry',
+               lambda d: d['unresolved'].append(d['unresolved'][0]))
+        single('rev07c-reservations.json', 'unresolved:extra_name',
+               lambda d: d['unresolved'].append('extra_region'))
+
+        field('rev07c-dynamic.json', ('requests',), 'requests',
+              [('type_dict', {}), ('type_string', ''), ('empty', [])])
+        field('rev07c-dynamic.json', ('unknown',), 'unknown',
+              [('type_dict', {}), ('type_string', ''), ('nonempty', ['mystery']),
+               ('null', None), ('type_int', 0)])
+        field('rev07c-dynamic.json', ('addresses_confirmed',), 'addresses_confirmed',
+              [('type_int', 0), ('type_string', 'false'), ('value_true', True),
+               ('null', None)])
+        for key, values in (
+                ('node', [('type', 7), ('empty', ''), ('static_item', 'payload')]),
+                ('bytes', [('type_string', '12582912'), ('type_bool', True),
+                           ('type_float', 1.0), ('empty', 0), ('negative', -1)]),
+                ('alignment', [('type_string', '4194304'), ('type_bool', True),
+                               ('type_float', 1.0), ('empty', 0), ('negative', -2)]),
+                ('reusable', [('type_int', 1), ('type_string', 'true'), ('null', None)]),
+                ('no_map', [('type_int', 0), ('type_string', 'false'), ('null', None)]),
+        ):
+            field('rev07c-dynamic.json', ('requests', 0, key),
+                  'requests[0].' + key, values)
+        field('rev07c-dynamic.json', ('requests', 0, 'windows_half_open'),
+              'requests[0].windows_half_open',
+              [('type_dict', {}), ('type_string', ''), ('empty_elem', [[]]),
+               ('short_pair', [['0x0']]), ('nested_pair', [['0x0', ['0x1']]]),
+               ('pair_types', [[0, 1]]), ('bad_hex', [['0x0', 'zz']]),
+               ('empty_hex', [['', '0x1']]), ('reversed', [['0x2', '0x1']]),
+               ('equal', [['0x1', '0x1']]),
+               ('overflow', [['0x0', '0x10000000000000001']])])
+        single('rev07c-dynamic.json', 'requests[0].windows_half_open[0][0]:type',
+               setter(('requests', 0, 'windows_half_open', 0, 0), 0))
+        single('rev07c-dynamic.json', 'requests[0].windows_half_open[0][1]:empty',
+               setter(('requests', 0, 'windows_half_open', 0, 1), ''))
+        single('rev07c-dynamic.json', 'requests[0]:not_object',
+               setter(('requests', 0), 7))
+        single('rev07c-dynamic.json', 'requests[0]:extra_key',
+               lambda d: d['requests'][0].update(marker=1))
+        single('rev07c-dynamic.json', 'requests[1]:duplicate_node',
+               lambda d: d['requests'][1].update(node=d['requests'][0]['node']))
+        single('rev07c-dynamic.json', 'requests:pop_one',
+               lambda d: d['requests'].pop())
+        single('rev07c-dynamic.json', 'requests:append_extra_request',
+               lambda d: d['requests'].append(dict(
+                   node='extra_region', bytes=4096, alignment=4096,
+                   windows_half_open=[['0x0', '0xffffffff']],
+                   reusable=False, no_map=False)))
+
+        def pair(dynamic_mutate, static_mutate):
+            return {'rev07c-dynamic.json': mutated('rev07c-dynamic.json', dynamic_mutate),
+                    'rev07c-reservations.json': mutated('rev07c-reservations.json',
+                                                         static_mutate)}
+
+        add('pair:pop_matching', pair(lambda d: d['requests'].pop(0),
+                                      lambda d: d['unresolved'].pop(0)))
+        add('pair:pop_mismatched', pair(lambda d: d['requests'].pop(0),
+                                        lambda d: d['unresolved'].pop()))
+        add('pair:append_extra_both', pair(
+            lambda d: d['requests'].append(dict(
+                node='extra_region', bytes=4096, alignment=4096,
+                windows_half_open=[['0x0', '0xffffffff']],
+                reusable=False, no_map=False)),
+            lambda d: d['unresolved'].append('extra_region')))
+        add('pair:rename_both_payload', pair(
+            lambda d: d['requests'][0].update(node='payload'),
+            lambda d: d['unresolved'].__setitem__(0, 'payload')))
+        add('pair:rename_both_efi_map', pair(
+            lambda d: d['requests'][0].update(node='efi_memory_map'),
+            lambda d: d['unresolved'].__setitem__(0, 'efi_memory_map')))
+        add('pair:rename_unresolved_framebuffer', pair(
+            lambda d: None, lambda d: d['unresolved'].__setitem__(0, 'framebuffer')))
+
+        for name in self.TABLES:
+            add('%s:top_list' % name, {name: '[]'})
+            add('%s:top_string' % name, {name: '"x"'})
+            add('%s:top_null' % name, {name: 'null'})
+            add('%s:invalid_json' % name, {name: '{bad json'})
+            add('%s:empty_file' % name, {name: ''})
+            add('%s:trailing' % name,
+                {name: self.originals[name].decode('utf-8') + ' x'})
+            add('%s:bad_utf8' % name, {name: b'\xff\xfe'})
+            add('%s:duplicate_top_key' % name,
+                {name: duplicate_key_text(tables[name], next(iter(tables[name])))})
+        return cases
+
+    def test_every_fixed_table_field_mutation_rejected(self):
+        for label, changes in self.contract_cases():
+            with self.subTest(case=label):
+                self.reset_tables()
+                for name, data in changes.items():
+                    self.write_table(name, data)
+                self.assert_repository(self.empty)
+        self.reset_tables()
+
+    def test_fixed_table_type_and_count_regressions(self):
+        ws = self.ws
+        entries = z_entries() + [entry('reserved', 'r0002', 0x80000000, 0x1000)]
+        z_path, _, _ = ws.z(entries=entries)
+        result = self.run_repo(z_path)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, b'')
+        report = json.loads(result.stdout)
+        self.assertEqual(result.stdout, (spec_json(report) + '\n').encode('ascii'))
+        self.assertEqual([conflict['reason'] for conflict in report['conflicts']],
+                         ['overlap'])
+        for label, mutate in (
+                ('fixed_dict', lambda t: t.update(fixed={})),
+                ('fixed_string', lambda t: t.update(fixed='')),
+                ('fixed_empty', lambda t: t.update(fixed=[])),
+                ('fixed_short', lambda t: t['fixed'].pop())):
+            with self.subTest(mutation=label):
+                self.reset_tables()
+                self.mutate_json('rev07c-reservations.json', mutate)
+                self.assert_repository(z_path)
+        self.reset_tables()
+        result = self.run_repo(self.empty)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(len(json.loads(result.stdout)['items']), 18)
+        self.reset_tables()
+        self.mutate_json('rev07c-dynamic.json', lambda t: t['requests'].pop())
+        self.mutate_json('rev07c-reservations.json', lambda t: t['unresolved'].pop())
+        self.assert_repository(self.empty)
+        self.reset_tables()
+
+    def test_fixed_table_read_failures_map_to_repository(self):
+        for name in self.TABLES:
+            with self.subTest(table=name, case='missing'):
+                self.reset_tables()
+                (self.repo / name).unlink()
+                self.assert_repository(self.empty)
+            with self.subTest(table=name, case='directory'):
+                self.reset_tables()
+                path = self.repo / name
+                path.unlink()
+                path.mkdir()
+                try:
+                    self.assert_repository(self.empty)
+                finally:
+                    path.rmdir()
+            with self.subTest(table=name, case='pipe'):
+                self.reset_tables()
+                path = self.repo / name
+                path.unlink()
+                os.mkfifo(path)
+                try:
+                    self.assert_repository(self.empty, timeout=5)
+                finally:
+                    path.unlink()
+            with self.subTest(table=name, case='encoding'):
+                self.reset_tables()
+                self.write_table(name, b'\xff\xfe')
+                self.assert_repository(self.empty)
+            with self.subTest(table=name, case='json'):
+                self.reset_tables()
+                self.write_table(name, '{"a": 1} trailing')
+                self.assert_repository(self.empty)
+        self.reset_tables()
+
+    def test_fixed_table_identity_and_open_failures(self):
+        target = (ROOT / 'rev07c-reservations.json').resolve()
+        info = os.stat(target)
+        real_fstat = os.fstat
+        real_open = os.open
+
+        class FakeStat:
+            def __init__(self, base):
+                self.st_mode = base.st_mode
+                self.st_dev = base.st_dev
+                self.st_ino = base.st_ino + 1
+
+        def run_main():
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
+                code = evidence.main([str(self.empty)])
+            return code, out.getvalue(), err.getvalue()
+
+        def failing_fstat(fd):
+            current = real_fstat(fd)
+            if (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino):
+                raise OSError('simulated')
+            return current
+
+        def changed_fstat(fd):
+            current = real_fstat(fd)
+            if (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino):
+                return FakeStat(current)
+            return current
+
+        def denied_open(path, flags, *args, **kwargs):
+            if os.path.realpath(str(path)) == str(target):
+                raise PermissionError('simulated')
+            return real_open(path, flags, *args, **kwargs)
+
+        for label, patcher in (
+                ('fstat_error', mock.patch('os.fstat', side_effect=failing_fstat)),
+                ('identity_change', mock.patch('os.fstat', side_effect=changed_fstat)),
+                ('open_error', mock.patch('os.open', side_effect=denied_open))):
+            with self.subTest(case=label):
+                with patcher:
+                    code, out, err = run_main()
+                self.assertEqual(code, 1)
+                self.assertEqual(out, '')
+                self.assertEqual(err, spec_json(dict(source='global',
+                                                     reason='repository')) + '\n')
+                self.assertNotIn('simulated', err)
+
+        real_read, real_close = os.read, os.close
+        opened_fds = set()
+
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if os.path.realpath(str(path)) == str(target):
+                opened_fds.add(fd)
+            return fd
+
+        def failing_read(fd, size):
+            if fd in opened_fds:
+                raise OSError('simulated')
+            return real_read(fd, size)
+
+        def failing_close(fd):
+            real_close(fd)
+            if fd in opened_fds:
+                opened_fds.discard(fd)
+                raise OSError('simulated')
+
+        for label in ('read_error', 'close_error'):
+            with self.subTest(case=label):
+                read_patch = (mock.patch('os.read', side_effect=failing_read)
+                              if label == 'read_error'
+                              else mock.patch('os.read', side_effect=real_read))
+                with mock.patch('os.open', side_effect=tracking_open), \
+                        read_patch, \
+                        mock.patch('os.close', side_effect=failing_close):
+                    code, out, err = run_main()
+                self.assertEqual(code, 1)
+                self.assertEqual(out, '')
+                self.assertEqual(err, spec_json(dict(source='global',
+                                                     reason='repository')) + '\n')
+                self.assertNotIn('simulated', err)
 
     def test_constraint_uses_validated_request_shape(self):
         ws = self.ws
@@ -2014,8 +2371,8 @@ class ComparisonMatrix(unittest.TestCase):
         ws = self.ws
         repo = copy_repo(ws.root / 'repo')
         reservations = json.loads((repo / 'rev07c-reservations.json').read_text())
-        reservations['fixed'].append(dict(node='gx_fixed@4000', start='0x4000',
-                                          end_exclusive='0x5000'))
+        reservations['fixed'][0] = dict(node='gx_fixed@4000', start='0x4000',
+                                        end_exclusive='0x5000')
         (repo / 'rev07c-reservations.json').write_text(json.dumps(reservations))
         entries = [item for item in z_entries() if item['node'] != 'r0001']
         entries.append(entry('reserved', 'r0001', 0x9000, 0x1000))
@@ -2279,6 +2636,86 @@ class PathsAndErrors(unittest.TestCase):
                 self.assertEqual(case_ws.error_of(path), ('s0001', reason))
                 if name in ('escape.json', 'pipe'):
                     cli_error(self, case_ws.cli(path), 's0001', reason)
+
+    def test_path_boundaries_and_directory_alias(self):
+        ws = self.ws
+        ws.write('sub/a.json', self.payload)
+        os.symlink('.', ws.root / 'same')
+        os.symlink('sub', ws.root / 'same_sub')
+        (ws.root / 'folder').mkdir()
+        outside = ws.root.parent / (ws.root.name + '_outside_dir2')
+        outside.mkdir()
+        self.addCleanup(lambda: outside.rmdir() if outside.exists() else None)
+        outside_file = outside / 'escape.json'
+        outside_file.write_text(self.payload)
+        self.addCleanup(
+            lambda: outside_file.unlink() if outside_file.exists() else None)
+        os.symlink(str(outside_file), ws.root / 'escape_file')
+        os.symlink(str(outside), ws.root / 'escape_dir')
+        os.symlink('loop_b', ws.root / 'loop_a')
+        os.symlink('loop_a', ws.root / 'loop_b')
+        os.symlink('nowhere', ws.root / 'broken')
+        os.mkfifo(ws.root / 'pipe')
+        os.link(ws.root / 'sub' / 'a.json', ws.root / 'hard.json')
+        data = self.payload.encode()
+        for name, reason in [('same', 'file'), ('same_sub', 'file'), ('sub', 'file'),
+                             ('folder', 'file'), ('escape_file', 'path'),
+                             ('escape_dir', 'path'), ('loop_a', 'file'),
+                             ('broken', 'file'), ('pipe', 'file')]:
+            with self.subTest(name=name):
+                record = dict(id='s0001', stage='uefi', run=RUN, type='ranges',
+                              unit='bytes', complete=True, file=name, sha256=sha(data))
+                path = ws.manifest([record])
+                self.assertEqual(ws.error_of(path), ('s0001', reason))
+                cli_error(self, ws.cli(path), 's0001', reason)
+        for name in ('sub/a.json', 'hard.json'):
+            record = dict(id='s0001', stage='uefi', run=RUN, type='ranges', unit='bytes',
+                          complete=True, file=name, sha256=sha(data))
+            report = evidence.evaluate(str(ws.manifest([record])))
+            self.assertEqual(observations(report, 'payload')[0]['state'], 'located')
+
+    def test_non_regular_inputs_do_not_block(self):
+        ws = self.ws
+        os.mkfifo(ws.root / 'pipe')
+        record = dict(id='s0001', stage='uefi', run=RUN, type='ranges', unit='bytes',
+                      complete=True, file='pipe', sha256='0' * 64)
+        path = ws.manifest([record])
+        assert_error_raw(self, run_script(SCRIPT, str(path), timeout=10),
+                         's0001', 'file')
+        fifo_manifest = ws.root / 'manifest.pipe'
+        os.mkfifo(fifo_manifest)
+        assert_error_raw(self, run_script(SCRIPT, str(fifo_manifest), timeout=10),
+                         'global', 'file')
+
+    def test_identity_mismatch_is_file(self):
+        ws = self.ws
+        source = ws.source('s0001', 'ranges', 'a.json', self.payload)
+        path = ws.manifest([source])
+        real_fstat = os.fstat
+
+        class FakeStat:
+            def __init__(self, base):
+                self.st_mode = base.st_mode
+                self.st_dev = base.st_dev
+                self.st_ino = base.st_ino + 1
+
+        def make_changed(match):
+            def changed(fd):
+                current = real_fstat(fd)
+                if (current.st_dev, current.st_ino) == match:
+                    return FakeStat(current)
+                return current
+            return changed
+
+        data_info = os.stat(ws.root / 'a.json')
+        with mock.patch('os.fstat',
+                        side_effect=make_changed((data_info.st_dev, data_info.st_ino))):
+            self.assertEqual(ws.error_of(path), ('s0001', 'file'))
+        manifest_info = os.stat(path)
+        with mock.patch('os.fstat',
+                        side_effect=make_changed((manifest_info.st_dev,
+                                                  manifest_info.st_ino))):
+            self.assertEqual(ws.error_of(path), ('global', 'file'))
 
     def test_permission_failure(self):
         ws = self.ws
