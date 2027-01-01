@@ -16,6 +16,7 @@
 #undef KERNEL_DEBUG_CONSTANT_IST
 #define KERNEL_DEBUG_CONSTANT_IST(...)
 #define waitq_stats_count_clear_wakeup(...) ((void)0)
+#ifndef C2Q_INTERLOCK
 #define waitq_lock_wait(...) queue_failed()
 bool waitq_lock_reserve(waitq_t q, uint32_t *ticket)
 {
@@ -24,7 +25,9 @@ bool waitq_lock_reserve(waitq_t q, uint32_t *ticket)
     return true;
 }
 
-// Only the runnable transition of an off-core thread is supported here.
+#endif
+
+// Accounting adapters for thread_unblock.
 #undef CONFIG_SCHED_AUTO_JOIN
 #define CONFIG_SCHED_AUTO_JOIN 0
 #undef SCHED_TRACE_THREAD_WAKEUPS

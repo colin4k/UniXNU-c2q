@@ -98,16 +98,18 @@ def fifo_unit(wait):
     ]
 
 
-def smp_wait_unit(headers,wait,sched,timer):
-    """Shared FIFO. The stream scheduler serializes the lock adapters."""
+def smp_wait_unit(headers,wait,sched,timer,*,independent=False):
+    """Shared FIFO, with either a scheduler ticket or separate locks."""
     return [
         *headers,
         '#undef SCHED\n#define SCHED(name) name',
+        *(['#define C2Q_INTERLOCK 1',(ROOT/'early/interlock_env.h').read_text()]
+          if independent else []),
         '#undef thread_lock_assert',
         '#define thread_lock_assert(t,...) check(locked_waiter==(t))',
         (ROOT/'early/waitq_env.h').read_text(),
         (ROOT/'early/deadline_env.h').read_text(),
-        (ROOT/'early/smp_wait.c').read_text(),
+        (ROOT/('early/interlock.c' if independent else 'early/smp_wait.c')).read_text(),
         part(wait,'bool\nwaitq_wait_possible(', '__startup_func\nstatic void\nwaitq_bootstrap('),
         part(timer,'void\ntimer_start(', 'void\ntimer_stop('),
         part(sched,'void\ncheck_monotonic_time(', 'boolean_t\nthread_allowed_for_handoff('),
@@ -159,10 +161,13 @@ def compile_queue(src,work,compile_arm,kernel):
     arm = (src/'osfmk/arm/arm_timer.c').read_text()
     clock = (src/'osfmk/arm/rtclock.c').read_text()
     calls = (src/'osfmk/kern/timer_call.c').read_text()
-    unit = [
+    headers = [
         arm[:arm.index('/*\n *      Event timer interrupt.')],
         '#include <arm/rtclock.h>\n#include <arm/exception.h>',
         (ROOT/'early/queue_env.h').read_text(),
+    ]
+    unit = [
+        *headers,
         part(calls,'static mpqueue_head_t*\nmpqueue_for_timer_call','static __inline__ void\ntimer_call_entry_enqueue_tail'),
         part(calls,'static uint32_t timer_queue_expire_lock_skips;', 'extern int serverperfmode;'),
         part(calls,'bool\nrunning_timers_expire(', 'void\nrunning_timer_cancel('),
@@ -215,7 +220,8 @@ def compile_queue(src,work,compile_arm,kernel):
     ]
     (work/'migration.c').write_text('\n'.join(migration))
     timed = (src/'osfmk/kern/timer.c').read_text()
-    (work/'smpwait.c').write_text('\n'.join(smp_wait_unit(unit[:3],wait,sched,timed)))
+    (work/'smpwait.c').write_text('\n'.join(smp_wait_unit(headers,wait,sched,timed)))
+    (work/'interlock.c').write_text('\n'.join(smp_wait_unit(headers,wait,sched,timed,independent=True)))
     switch = [
         '#define C2Q_CONTEXT_PROBE 1',
         *unit,
@@ -267,6 +273,7 @@ def compile_queue(src,work,compile_arm,kernel):
                                ('resident',work/'resident.c','c'),
                                ('callouts',work/'callouts.c','c'),
                                ('switchcalls',work/'switchcalls.c','c'),
+                               ('interlock',work/'interlock.c','c'),
                                ('smpwait',work/'smpwait.c','c'),
                                ('migration',work/'migration.c','c'),
                                ('heap',src/'libkern/c++/priority_queue.cpp','c++')]:

@@ -30,14 +30,14 @@ static void map_shared_ram(unsigned i)
     CHECK((REG(sctlr_el1)&0x1005)==0x1005);
 }
 static uint64_t started;
-#if !defined(PARALLEL) && !defined(TIMESLICE) && !defined(STREAM)
+#if !defined(PARALLEL) && !defined(TIMESLICE) && !defined(STREAM) && !defined(INTERLOCK)
 struct gate {
     uint64_t entered, reserved, complete, winner, gap;
 } __attribute__((aligned(64)));
 static struct gate gates[CPU_COUNT];
 static uint64_t sealed;
 #endif
-#ifndef STREAM
+#if !defined(STREAM) && !defined(INTERLOCK)
 static struct {
     uint64_t phase, history, visited, moves;
 } jobs[CPU_COUNT];
@@ -48,7 +48,7 @@ static void wait_until(uint64_t *p, unsigned epoch)
     while (LOAD(p)<epoch) __asm__ volatile("yield");
 }
 
-#ifndef STREAM
+#if !defined(STREAM) && !defined(INTERLOCK)
 static void transition(unsigned id, uint64_t old)
 {
     CHECK(__atomic_compare_exchange_n(&jobs[id].phase,&old,old+1,0,
@@ -75,7 +75,9 @@ static void identity(unsigned i, unsigned id, unsigned working)
     CHECK(t->stack[0] == 0xabc000+tag && (REG(daif)&128));
 }
 
-#ifdef STREAM
+#ifdef INTERLOCK
+#include "interlock.h"
+#elif defined(STREAM)
 #include "stream.h"
 #elif defined(TIMESLICE)
 #include "timeslice.h"

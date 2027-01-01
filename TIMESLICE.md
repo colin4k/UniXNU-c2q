@@ -44,7 +44,7 @@ python3 -m unittest test_timeslice test_parallel test_migration test_xnu_smp
 python3 -c "from xnu_smp import boot; boot(8,'smc',19200000,trace=True,timeslice=True)"
 ~~~
 
-常规回归 `qemu_check.py --context` 检查六类多核镜像共 72 组串口结果，含[持续调度实验](STREAM.md)和[多核 WaitQ 事件与超时竞争](SMP-WAIT.md)。额外执行轨迹需要 GNU nm 或 llvm-nm。下列脚本复跑本实验的 120 次启动，并按轮次统计两类指标。相同配置再次运行会覆盖串口日志，因此脚本在每次运行后立即读取。
+常规回归 `qemu_check.py --context` 检查七类多核镜像共 84 组串口结果，含[持续调度实验](STREAM.md)、[多核 WaitQ 事件与超时竞争](SMP-WAIT.md)和[独立锁与提前唤醒](INTERLOCK.md)。额外执行轨迹需要 GNU nm 或 llvm-nm。下列脚本复跑本实验的 120 次启动，并按轮次统计两类指标。相同配置再次运行会覆盖串口日志，因此脚本在每次运行后立即读取。
 
 ~~~sh
 python3 - <<'PY'

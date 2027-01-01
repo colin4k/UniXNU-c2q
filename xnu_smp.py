@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 
+import xnu_interlock
 import xnu_context
 import xnu_parallel
 import xnu_stream
@@ -54,12 +55,15 @@ SECTIONS {
         flags = ['-target','aarch64-freestanding-none','-DQEMU_VIRT_ONLY',f'-DCPU_COUNT={count}','-g0']
         obj = OUT/f'smp{count}.o'
         subprocess.run([*zig,'cc',*flags,'-c',asm,'-o',obj],check=True)
-        for kind in ('smp','migrate','parallel','timeslice','stream','smpwait'):
+        for kind in ('smp','migrate','parallel','timeslice','stream','smpwait','interlock'):
             code = OUT/f'{kind}{count}.c.o'
             image = OUT/f'{kind}{count}.elf'
             defines = ['-DMIGRATE'] if kind!='smp' else []
             extra = [OBJS/'migration.elf.o'] if kind!='smp' else []
             entry = obj
+            if kind=='interlock':
+                defines.append('-DINTERLOCK')
+                extra.extend([OBJS/'interlock.elf.o',OBJS/'heap.elf.o'])
             if kind in ('parallel','timeslice','stream','smpwait'):
                 defines.append('-D'+kind.upper())
                 if kind=='smpwait':
@@ -198,7 +202,7 @@ def verify(text,count,method,hz,migrate=False):
             raise ValueError('Wakeup accounting mismatch')
 
 
-def trace_points(elf,migrate=False,parallel=False,timeslice=False,stream=False,smpwait=False):
+def trace_points(elf,migrate=False,parallel=False,timeslice=False,stream=False,smpwait=False,interlock=False):
     import shutil
     nm = shutil.which('llvm-nm') or shutil.which('nm')
     if not nm:
@@ -217,6 +221,9 @@ def trace_points(elf,migrate=False,parallel=False,timeslice=False,stream=False,s
         names.update(xnu_stream.SYMBOLS)
     if smpwait:
         names.update(xnu_stream.WAIT_SYMBOLS)
+    if interlock:
+        names.remove('receive_sgi')
+        names.update(xnu_interlock.SYMBOLS)
     points = {}
     for line in subprocess.check_output([nm,elf],text=True).splitlines():
         parts = line.split()
@@ -301,8 +308,8 @@ def verify_trace(text,points,count,migrate=False):
         raise ValueError(f'Extra SMP event {index}: {events[index]}')
 
 
-def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,timeslice=False,stream=False,smpwait=False):
-    if sum((parallel,migrate,timeslice,stream,smpwait))>1:
+def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,timeslice=False,stream=False,smpwait=False,interlock=False):
+    if sum((parallel,migrate,timeslice,stream,smpwait,interlock))>1:
         raise ValueError('Choose only one SMP image')
     (migration_expected if migrate else expected)(count,method,hz)
     kind = 'parallel' if parallel else 'migrate' if migrate else 'smp'
@@ -310,6 +317,8 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
         kind = 'timeslice'
     if stream or smpwait:
         kind = 'smpwait' if smpwait else 'stream'
+    if interlock:
+        kind = 'interlock'
     name = f'{kind}{count}-{method}-{hz}'
     elf = OUT/f'{kind}{count}.elf'
     virt = 'on' if method=='smc' else 'off'
@@ -323,7 +332,7 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
         subprocess.run(dump,check=True,timeout=15,capture_output=True)
         check_virt(nodes(dtb.read_bytes()),count,method)
         if trace:
-            points = trace_points(elf,migrate,parallel,timeslice,stream,smpwait)
+            points = trace_points(elf,migrate,parallel,timeslice,stream,smpwait,interlock)
             filters = ','.join(f'{pc:#x}..{pc+3:#x}' for pc in points)
             log = Path(tmp)/'trace.log'
             command.extend(['-d','int,exec,nochain','-dfilter',filters,'-D',str(log)])
@@ -342,6 +351,12 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
             label = f"continuous scheduling, {stats['WAKE']} wakes, {stats['steals']} steals"
             if smpwait:
                 label = f"XNU FIFO, {stats['event_wins']} event wins, {stats['timeout_wins']} timeout wins"
+        elif interlock:
+            record = read_record(result.stdout,xnu_interlock.fields(count,method,hz))
+            stats = xnu_interlock.verify(record,count)
+            if trace:
+                xnu_interlock.verify_trace(record,count,trace_events(log.read_text(),points))
+            label = f"XNU independent locks, {stats['deferred']} reservations, {stats['inline']} inline wakes"
         elif parallel or timeslice:
             model = xnu_timeslice if timeslice else xnu_parallel
             data = read_record(result.stdout,model.fields(count,method,hz))
@@ -367,6 +382,7 @@ def run(trace=False,rates=xnu_timer.RATES):
                 boot(count,method,hz,trace,timeslice=True)
                 boot(count,method,hz,trace,stream=True)
                 boot(count,method,hz,trace,smpwait=True)
+                boot(count,method,hz,trace,interlock=True)
 
 
 if __name__=='__main__':

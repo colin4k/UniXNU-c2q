@@ -15,7 +15,7 @@ python3 xnu_smp.py --build --trace
 python3 -m unittest test_parallel test_migration test_xnu_smp
 ~~~
 
-第三条命令覆盖串行接力、批量迁移、并行调度、[时间片抢占](TIMESLICE.md)、[持续调度](STREAM.md)和[多核 WaitQ 事件与超时竞争](SMP-WAIT.md)。已有镜像时，单独复测八核 SMC 可执行以下命令。
+第三条命令覆盖串行接力、批量迁移、并行调度、[时间片抢占](TIMESLICE.md)、[持续调度](STREAM.md)、[多核 WaitQ 事件与超时竞争](SMP-WAIT.md)和[独立锁与提前唤醒](INTERLOCK.md)。已有镜像时，单独复测八核 SMC 可执行以下命令。
 
 ~~~sh
 python3 -c "from xnu_smp import boot; boot(8,'smc',19200000,trace=True,parallel=True)"

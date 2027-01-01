@@ -44,7 +44,7 @@ python3 xnu_smp.py --build --trace
 python3 -m unittest test_stream
 ~~~
 
-常规回归通过 `qemu_check.py --context` 覆盖六类多核镜像的 72 组串口结果。上述第三条命令还通过 GNU nm 或 llvm-nm 定位函数并比对 QEMU 执行轨迹。已有镜像时，只运行一次八核实验并读取日志可用以下代码。
+常规回归通过 `qemu_check.py --context` 覆盖七类多核镜像的 84 组串口结果。上述第三条命令还通过 GNU nm 或 llvm-nm 定位函数并比对 QEMU 执行轨迹。已有镜像时，只运行一次八核实验并读取日志可用以下代码。
 
 ~~~sh
 python3 - <<'PY'

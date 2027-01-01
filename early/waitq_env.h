@@ -4,6 +4,7 @@ static struct waitq channel;
 static struct turnstile port_ts, relay_ts;
 static struct waitq *wait_port;
 static bool in_port_lock;
+#ifndef C2Q_INTERLOCK
 static thread_t locked_waiter;
 static struct waitq *local_safeq(waitq_t q)
 {
@@ -52,6 +53,8 @@ void waitq_unlock(waitq_t q)
     locked_queue = NULL;
     drop(&channel_lock);
 }
+
+#endif
 
 #undef hw_lck_ticket_init
 #define hw_lck_ticket_init(ticket,...) init_ticket(ticket)
