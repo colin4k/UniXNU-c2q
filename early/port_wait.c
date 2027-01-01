@@ -1,3 +1,6 @@
+static struct port_clock ipc_clock;
+static void arm_ipc_timer(thread_t);
+static void check_ipc_heap(thread_t);
 int ipc_mqueue_full; // XNU uses the address as its queue-space wait event.
 
 // One blocked sender or receiver. The port is locked by the caller during waitq operations.
@@ -40,6 +43,7 @@ static thread_t port_event(enum port_action op, struct waitq *q, thread_t t)
         check(port_ts.ts_priority==b->base_pri && !priority_queue_empty(&safe->waitq_prio_queue));
         check(b->block_hint==(send ? kThreadWaitPortSend : kThreadWaitPortReceive) && !b->pending_block_hint);
         check(b->at_safe_point==send && b->wait_event==(send ? IPC_MQUEUE_FULL : NO_EVENT64));
+        if (timed_ipc()) check_ipc_heap(b);
         b->state &= ~TH_RUN;
         ++blocked;
         thread_t next = sched_traditional_choose_thread(&test_proc,NOPRI,AST_NONE);
@@ -50,7 +54,12 @@ static thread_t port_event(enum port_action op, struct waitq *q, thread_t t)
         audit_ready();
         balanced();
         check(last==c && previous==c && current_thread()==b && switches%5==3);
-        check(b->state==TH_RUN && b->wait_result==THREAD_AWAKENED && waitq_wait_possible(b));
+        check(b->state==TH_RUN && waitq_wait_possible(b));
+        check(b->wait_result==(port_expires() ? THREAD_TIMED_OUT : THREAD_AWAKENED));
+        if (timed_ipc()) {
+            check_disarmed(b);
+            b->wait_timer = NULL;
+        }
         check(!b->block_hint && !b->pending_block_hint);
         probe_stack(slots[1].area,(uintptr_t)__builtin_frame_address(0));
         ++visits[1];
@@ -60,12 +69,14 @@ static thread_t port_event(enum port_action op, struct waitq *q, thread_t t)
     thread_t result = NULL;
     if (op == PORT_WAIT) {
         check(t==b && t==current_thread() && !wait_preempt);
+        if (timed_ipc()) arm_ipc_timer(t);
+        uint64_t deadline = timed_ipc() ? ipc_clock.deadline : 0;
         if (send) {
             check(waitq_assert_wait64_leeway(safe,IPC_MQUEUE_FULL,THREAD_ABORTSAFE,
-                TIMEOUT_URGENCY_USER_NORMAL,0,TIMEOUT_NO_LEEWAY)==THREAD_WAITING);
+                TIMEOUT_URGENCY_USER_NORMAL,deadline,TIMEOUT_NO_LEEWAY)==THREAD_WAITING);
         } else {
             check(waitq_assert_wait64_locked(q,NO_EVENT64,THREAD_UNINT,TIMEOUT_URGENCY_USER_NORMAL,
-                                             0,TIMEOUT_NO_LEEWAY,t)==THREAD_WAITING);
+                                             deadline,TIMEOUT_NO_LEEWAY,t)==THREAD_WAITING);
         }
     } else if (op == PORT_SPACE) {
         check(send && current_thread()==c && !wait_preempt);

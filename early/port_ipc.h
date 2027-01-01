@@ -4,6 +4,17 @@ static port_callback_t bridge;
 static thread_t sleeper;
 static unsigned sleeps, woken, direct, retries, space_misses;
 static bool sending, detached;
+static struct port_clock *ipc_time;
+static unsigned timeouts, timed_waits;
+
+static void ipc_deadline(unsigned ms, unsigned scale, uint64_t *deadline)
+{
+    task_check(ipc_time && !ipc_time->deadline && port_locked && bridge);
+    task_check(ms == PORT_TIMEOUT_MS && scale == 1000000 && ipc_time->ticks_per_ms);
+    *deadline = ipc_time->deadline = ipc_time->now() + ms*ipc_time->ticks_per_ms;
+    ++timed_waits;
+}
+#define clock_interval_to_deadline ipc_deadline
 
 static struct turnstile **wait_slot(void)
 {
@@ -25,7 +36,7 @@ static wait_result_t begin_receive(struct waitq *q, event64_t event, int intr,
                                    unsigned urgency, uint64_t deadline, uint64_t leeway, thread_t t)
 {
     task_check(bridge && q == &endpoint.ip_waitq && port_locked && t == sleeper);
-    task_check(event == IPC_MQUEUE_RECEIVE && intr == THREAD_UNINT && !deadline);
+    task_check(event == IPC_MQUEUE_RECEIVE && intr == THREAD_UNINT && deadline == (ipc_time ? ipc_time->deadline : 0));
     task_check(urgency == TIMEOUT_URGENCY_USER_NORMAL && leeway == TIMEOUT_NO_LEEWAY);
     bridge(PORT_WAIT,q,t);
     return t->wait_result;
@@ -37,6 +48,11 @@ static wait_result_t block_waiter(thread_continue_t continuation)
     ++sleeps;
     thread_t t = bridge(PORT_BLOCK,&endpoint.ip_waitq,NULL);
     task_check(t == sleeper && current_thread() == t && !port_locked);
+    if (t->wait_result == THREAD_TIMED_OUT) {
+        task_check(ipc_time && !t->wait_timer_active && !t->wait_timer_armed);
+        ++timeouts;
+    }
+    task_check(woken+timeouts == sleeps);
     return t->wait_result;
 }
 
@@ -85,7 +101,7 @@ static wait_result_t begin_send(struct waitq *q, event64_t event, int intr,
 {
     task_check(sending && bridge && port_locked && endpoint.ip_fullwaiters);
     task_check(*wait_slot() && q == &(*wait_slot())->ts_waitq && current_thread() == sleeper);
-    task_check(event == IPC_MQUEUE_FULL && intr == THREAD_ABORTSAFE && !deadline);
+    task_check(event == IPC_MQUEUE_FULL && intr == THREAD_ABORTSAFE && deadline == (ipc_time ? ipc_time->deadline : 0));
     task_check(urgency == TIMEOUT_URGENCY_USER_NORMAL && leeway == TIMEOUT_NO_LEEWAY);
     bridge(PORT_WAIT,&endpoint.ip_waitq,sleeper);
     return sleeper->wait_result;
@@ -102,7 +118,8 @@ static kern_return_t wake_sender(struct waitq *q, event64_t event, wait_result_t
         ++woken;
         return KERN_SUCCESS;
     }
-    task_check(woken == sleeps);
+    if (ipc_time) task_check(sleeper->wait_result == THREAD_TIMED_OUT && timeouts+1 == sleeps);
+    else task_check(woken == sleeps);
     ++space_misses;
     return KERN_NOT_WAITING;
 }
@@ -111,7 +128,7 @@ static void finish_send(uintptr_t owner, struct turnstile **slot, struct turnsti
 {
     task_check(sending && bridge && port_locked && !detached && sleeper == current_thread());
     task_check(owner == (uintptr_t)&endpoint && slot == wait_slot() && *slot);
-    task_check(!out && type == TURNSTILE_SYNC_IPC && woken == sleeps);
+    task_check(!out && type == TURNSTILE_SYNC_IPC && woken+timeouts == sleeps);
     bridge(PORT_FINISH,&endpoint.ip_waitq,NULL);
     task_check(!*slot);
     detached = true;

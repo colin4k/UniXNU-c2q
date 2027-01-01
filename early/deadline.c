@@ -39,7 +39,7 @@ static void timed_sleep(thread_t t, event64_t event, uint64_t deadline)
     check(alarm_call.tc_soft_deadline == deadline && alarm_call.tc_pqlink.deadline == deadline);
 }
 
-static void start_deadlines(thread_t t)
+static void init_timer_queue(void)
 {
     rtclock_timer_t *rt = &local_cpu->rtclock_timer;
     local_cpu->cpu_running = true;
@@ -53,6 +53,12 @@ static void start_deadlines(thread_t t)
     rt->queue.count = 0;
     rt->queue.earliest_soft_deadline = EndOfAllTime;
     timer_scan_limit_abs = rate;
+}
+
+static void start_deadlines(thread_t t)
+{
+    init_timer_queue();
+    rtclock_timer_t *rt = &local_cpu->rtclock_timer;
     t->wait_timer = &alarm_call;
     timer_call_setup(&alarm_call,thread_timer_expire,t);
     origin = mach_absolute_time();

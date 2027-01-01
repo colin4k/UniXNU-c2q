@@ -73,8 +73,13 @@ static thread_t pool_dispatch(thread_t old)
     } else {
         if (blocking_ipc()) {
             if (switches%5 != 4) {
-                ipc_call(active,true,sending_ipc() ? MACH_PORT_QLIMIT_DEFAULT : 0,
-                         scenario == CTX_REQUEUE || scenario == CTX_SEND_SHORT,port_event);
+                if (timed_ipc()) {
+                    if (active == 1) start_ipc_wait();
+                    else service_ipc_timers();
+                } else {
+                    ipc_call(active,true,sending_ipc() ? MACH_PORT_QLIMIT_DEFAULT : 0,
+                             scenario == CTX_REQUEUE || scenario == CTX_SEND_SHORT,port_event,NULL);
+                }
                 identity();
                 if (active == 2) {
                     check(switches%5 == 2 && run_queue_peek(&READY_QUEUE) == &slots[1].thread);
@@ -84,7 +89,7 @@ static thread_t pool_dispatch(thread_t old)
             }
         } else if (ipc_case()) {
             unsigned count = scenario == CTX_MSG ? 2 : scenario == CTX_FULL ? 5 : scenario == CTX_SHORT ? 3 : 0;
-            ipc_call(active,scenario != CTX_IPC,count,scenario == CTX_SHORT,NULL);
+            ipc_call(active,scenario != CTX_IPC,count,scenario == CTX_SHORT,NULL,NULL);
             identity();
         }
         // Leave the object resident across B -> C, with its PTE absent.

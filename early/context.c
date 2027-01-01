@@ -20,7 +20,9 @@ enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_
                 CTX_TIE_EVENT, CTX_TIE_TIMEOUT, CTX_POOL, CTX_PAGES, CTX_HEAP, CTX_VMSTACK,
                 CTX_RESIDENT, CTX_RESLOW, CTX_RESSTACK, CTX_PMAP, CTX_PVALIAS, CTX_PMAPSTACK,
                 CTX_VMBOOT, CTX_ZONE, CTX_MAP, CTX_FAULT, CTX_HASH, CTX_REFAULT, CTX_KTASK, CTX_KTASKVM,
-                CTX_KTHREAD, CTX_KTHREADVM, CTX_KREAP, CTX_NATIVE, CTX_RETRY, CTX_IPC, CTX_RIGHTS, CTX_MSG, CTX_FULL, CTX_SHORT, CTX_DIRECT, CTX_REQUEUE, CTX_SEND, CTX_SEND_SHORT };
+                CTX_KTHREAD, CTX_KTHREADVM, CTX_KREAP, CTX_NATIVE, CTX_RETRY, CTX_IPC, CTX_RIGHTS, CTX_MSG, CTX_FULL, CTX_SHORT, CTX_DIRECT, CTX_REQUEUE, CTX_SEND, CTX_SEND_SHORT,
+                CTX_RCV_EARLY, CTX_RCV_LATE, CTX_RCV_TIE_WIN, CTX_RCV_TIE_LOSE,
+                CTX_SND_EARLY, CTX_SND_LATE, CTX_SND_TIE_WIN, CTX_SND_TIE_LOSE };
 _Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
 static struct slot slots[3];
@@ -29,13 +31,20 @@ static thread_t previous;
 #define READY_QUEUE (test_proc.runq)
 static unsigned queue_levels;
 extern void taskboot_call(uintptr_t,uint64_t *,uintptr_t,uintptr_t);
-extern void ipc_call(unsigned,bool,unsigned,bool,port_callback_t);
-static bool sending_ipc(void) { return scenario == CTX_SEND || scenario == CTX_SEND_SHORT; }
-static bool blocking_ipc(void) { return sending_ipc() || scenario == CTX_DIRECT || scenario == CTX_REQUEUE; }
+extern void ipc_call(unsigned,bool,unsigned,bool,port_callback_t,struct port_clock *);
+static bool timed_ipc(void) { return scenario >= CTX_RCV_EARLY && scenario <= CTX_SND_TIE_LOSE; }
+static bool port_expires(void)
+{
+    return scenario == CTX_RCV_LATE || scenario == CTX_SND_LATE ||
+           scenario == CTX_RCV_TIE_LOSE || scenario == CTX_SND_TIE_LOSE;
+}
+static void check_ipc_timers(void);
+static bool sending_ipc(void) { return scenario == CTX_SEND || scenario == CTX_SEND_SHORT || scenario >= CTX_SND_EARLY; }
+static bool blocking_ipc(void) { return timed_ipc() || sending_ipc() || scenario == CTX_DIRECT || scenario == CTX_REQUEUE; }
 static int port_wait_state(void) { return sending_ipc() ? TH_WAIT : (TH_WAIT|TH_UNINT); }
-static bool ipc_case(void) { return scenario >= CTX_IPC && scenario <= CTX_SEND_SHORT; }
+static bool ipc_case(void) { return scenario >= CTX_IPC && scenario <= CTX_SND_TIE_LOSE; }
 static void *worker_base;
-static bool kernel_workers(void) { return scenario >= CTX_KTHREAD && scenario <= CTX_SEND_SHORT; }
+static bool kernel_workers(void) { return scenario >= CTX_KTHREAD && scenario <= CTX_SND_TIE_LOSE; }
 static int dynamic_stack(void) { return scenario == CTX_VMSTACK || scenario == CTX_RESSTACK || scenario == CTX_PMAPSTACK || kernel_workers(); }
 static int pool_case(void) { return scenario == CTX_POOL || dynamic_stack(); }
 static int resident_only(void) { return scenario == CTX_RESIDENT || scenario == CTX_RESLOW; }
@@ -188,7 +197,7 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_SEND_SHORT);
+    check(which <= CTX_SND_TIE_LOSE);
     scenario = which;
     native_pmap = scenario >= CTX_PMAP;
     if (scenario == CTX_RESSTACK || native_pmap) {
@@ -716,6 +725,7 @@ void ctx_report(void)
             } else {
                 check(probe_samples == 16 && awakened == 16 && serviced == (refault_case() ? 2 : 0));
             }
+            if (timed_ipc()) check_ipc_timers();
             taskboot_call(0,ipc_case() ? worker_report : NULL,0,0);
             check(probe_free(worker_base) && guard_checks == 68 && installs == 40+serviced);
         }

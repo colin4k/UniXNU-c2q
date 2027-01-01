@@ -51,7 +51,9 @@ static mach_msg_return_t post_one(ipc_space_t s, mach_port_name_t name, unsigned
     struct payload body = { destroyed, i };
     __builtin_memcpy(hdr+1,&body,sizeof(body));
     ipc_kmsg_init_trailer_and_sign(k,TASK_NULL);
-    mach_msg_return_t mr = ipc_mqueue_send_locked(&dest->ip_messages,k,wait ? 0 : MACH_SEND_TIMEOUT,0);
+    unsigned timeout = wait && ipc_time ? PORT_TIMEOUT_MS : 0;
+    mach_msg_return_t mr = ipc_mqueue_send_locked(&dest->ip_messages,k,
+        wait && !timeout ? 0 : MACH_SEND_TIMEOUT,timeout);
     task_check(!port_locked);
     return mr;
 }
@@ -152,7 +154,8 @@ static void blocking_receive(ipc_space_t s, mach_port_name_t name, port_callback
     __builtin_memset(&t->saved.receive,0,sizeof(t->saved.receive));
     t->ith_option = small ? MACH_RCV_LARGE : 0;
     t->ith_recv_bufs.recv_msg_size = RECEIVE_BYTES-small;
-    ipc_mqueue_receive(&p->ip_waitq,0,THREAD_UNINT,t,false);
+    if (ipc_time) t->ith_option |= MACH_RCV_TIMEOUT;
+    ipc_mqueue_receive(&p->ip_waitq,ipc_time ? PORT_TIMEOUT_MS : 0,THREAD_UNINT,t,false);
     task_check(bridge == callback && sleeper == t && !port_locked);
     ip_mq_lock(p);
     bridge(PORT_FINISH,&p->ip_waitq,NULL);
@@ -160,7 +163,12 @@ static void blocking_receive(ipc_space_t s, mach_port_name_t name, port_callback
     sleeper = THREAD_NULL;
     ip_mq_unlock(p);
     ip_release(p);
-    if (small) {
+    if (t->wait_result == THREAD_TIMED_OUT) {
+        task_check(ipc_time && t->ith_state == MACH_RCV_TIMED_OUT && !t->ith_kmsg);
+        check_queue(0,1);
+        receive_one(s,name,t,RECEIVE_BYTES,false);
+        ++retries;
+    } else if (small) {
         task_check(t->ith_state == MACH_RCV_TOO_LARGE && !t->ith_kmsg && !t->ith_seqno);
         task_check(t->ith_receiver_name == name && t->ith_msize == USER_BYTES && !t->ith_asize);
         check_queue(0,1);
@@ -179,15 +187,19 @@ static void blocking_receive(ipc_space_t s, mach_port_name_t name, port_callback
 static void send_to_waiter(ipc_space_t s, mach_port_name_t name, port_callback_t callback, bool small)
 {
     task_check(bridge == callback && sleeper && sleeper != current_thread());
-    task_check(sleeper->ith_state == MACH_RCV_IN_PROGRESS && sleeper->state == (TH_WAIT|TH_UNINT));
+    bool late = sleeper->wait_result == THREAD_TIMED_OUT;
+    task_check(sleeper->ith_state == MACH_RCV_IN_PROGRESS);
+    if (late) task_check(ipc_time && sleeper->state == TH_RUN && !small);
+    else task_check(sleeper->state == (TH_WAIT|TH_UNINT));
     task_check(post_one(s,name,0,false) == MACH_MSG_SUCCESS);
-    task_check(sleeper->state == TH_RUN && woken == sleeps && sleeps == destroyed+1);
+    task_check(sleeper->state == TH_RUN && woken+timeouts+late == sleeps && sleeps == destroyed+1);
+    bool queued = small || late;
     ip_mq_lock(&endpoint);
     ipc_mqueue_t mq = &endpoint.ip_messages;
     task_check(endpoint.ip_srights == 2 && os_atomic_load(&endpoint.ip_object.io_references,relaxed) == 3);
-    task_check(mq->imq_msgcount == small && mq->imq_seqno == !small);
-    task_check(ipc_kmsg_queue_first(&mq->imq_messages) == (small ? &packets[0] : IKM_NULL));
-    task_check(sleeper->ith_kmsg == (small ? IKM_NULL : &packets[0]));
+    task_check(mq->imq_msgcount == queued && mq->imq_seqno == !queued);
+    task_check(ipc_kmsg_queue_first(&mq->imq_messages) == (queued ? &packets[0] : IKM_NULL));
+    task_check(sleeper->ith_kmsg == (queued ? IKM_NULL : &packets[0]));
     ip_mq_unlock(&endpoint);
 }
 
@@ -198,7 +210,10 @@ static void release_space(ipc_space_t s, mach_port_name_t name, port_callback_t 
     const unsigned limit = MACH_PORT_QLIMIT_DEFAULT;
     thread_t t = current_thread();
     __typeof__(t->saved) saved = t->saved;
-    task_check(bridge == callback && sending && sleeper && sleeper != t && sleeper->state == TH_WAIT);
+    task_check(bridge == callback && sending && sleeper && sleeper != t);
+    bool late = sleeper->wait_result == THREAD_TIMED_OUT;
+    if (late) task_check(ipc_time && sleeper->state == TH_RUN && !small);
+    else task_check(sleeper->state == TH_WAIT);
     audit_queue(0,limit,true,false,true);
     if (small) {
         receive_one(s,name,t,RECEIVE_BYTES-1,true);
@@ -209,9 +224,15 @@ static void release_space(ipc_space_t s, mach_port_name_t name, port_callback_t 
         ++short_reads;
     }
     receive_one(s,name,t,RECEIVE_BYTES,false);
-    task_check(t->ith_state == MACH_MSG_SUCCESS && sleeper->state == TH_RUN && woken == sleeps);
+    task_check(t->ith_state == MACH_MSG_SUCCESS && sleeper->state == TH_RUN && woken+timeouts+late == sleeps);
     consume_packet(t,0,limit);
     ++delivered;
+    if (late) {
+        // The pending sender has already left the heap. There is no reservation.
+        audit_queue(1,limit-1,true,false,false);
+        t->saved = saved;
+        return;
+    }
     audit_queue(1,limit-1,true,true,true);
     // The first packet has been consumed, so slot 0 is safe to reuse.
     task_check(post_one(s,name,0,false) == MACH_SEND_TIMED_OUT);
@@ -241,21 +262,31 @@ static void blocking_send(ipc_space_t s, mach_port_name_t name, port_callback_t 
     }
     bridge = callback;
     sending = true;
-    task_check(post_one(s,name,limit,true) == MACH_MSG_SUCCESS);
+    mach_msg_return_t mr = post_one(s,name,limit,true);
+    bool late = t->wait_result == THREAD_TIMED_OUT;
+    task_check(mr == (late ? MACH_SEND_TIMED_OUT : MACH_MSG_SUCCESS));
     task_check(bridge == callback && !sleeper && !detached && !port_send_turnstile(&endpoint));
-    task_check(woken == sleeps && sleeps == destroyed+1 && full_timeouts == sleeps);
+    task_check(woken+timeouts == sleeps && sleeps == destroyed+1 && full_timeouts == woken);
     sending = false;
     bridge = NULL;
+    if (late) {
+        task_check(ipc_time && !small && space_misses == timeouts);
+        // A timed-out send returns ownership. Drop the extra right before retrying.
+        ipc_port_release_send(&endpoint);
+        check_queue(1,limit-1);
+        task_check(post_one(s,name,limit,false) == MACH_MSG_SUCCESS);
+        ++retries;
+    }
     // ip_fullwaiters is a hint. It stays set unless C actually looked for
     // another waiter before the send turnstile was detached.
     unsigned first = small ? 2 : 1;
-    audit_queue(first,limit+1-first,false,false,!small);
+    audit_queue(first,limit+1-first,false,false,!small && !late);
     for (unsigned i=first;i<=limit;i++) {
         receive_one(s,name,t,RECEIVE_BYTES,false);
         task_check(t->ith_state == MACH_MSG_SUCCESS);
         consume_packet(t,i,limit+1);
         ++delivered;
-        audit_queue(i+1,limit-i,false,false,!small);
+        audit_queue(i+1,limit-i,false,false,!small && !late);
     }
     t->saved = saved;
 }

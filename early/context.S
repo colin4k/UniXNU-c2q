@@ -84,11 +84,12 @@ kthread_call:
 .global ipc_call
 ipc_call:
 #ifdef TEST_KWORKER
-    ldr x5,=KVA
+    // Preserve x5, the optional clock shared with the scheduler.
+    ldr x8,=KVA
     mov x7,#RAM
-    sub x5,x5,x7
+    sub x8,x8,x7
     adr x6,ipc_dispatch
-    add x6,x6,x5
+    add x6,x6,x8
     br x6
 #else
     b timer_failed

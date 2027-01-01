@@ -72,12 +72,18 @@ static void check_stale(ipc_space_t s, mach_port_name_t name)
     ++stale;
 }
 
-void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, port_callback_t callback)
+void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, port_callback_t callback, struct port_clock *clock)
 {
     thread_t t = current_thread();
     task_check((index == 1 || index == 2) && t->t_tro->tro_task == kernel_task);
     task_check(t->thread_id == 100 + 2*destroyed + index && t->active);
     ipc_space_t s = kernel_task->itk_space;
+    if (index == 1) {
+        task_check(!ipc_time && (!clock || (callback && !small && !clock->deadline)));
+        ipc_time = clock;
+    } else {
+        task_check(ipc_time == clock);
+    }
     if (callback) task_check(with_send && (!count || count == MACH_PORT_QLIMIT_DEFAULT));
     task_check(s->is_task == kernel_task && is_active(s));
     ipc_port_t p = IP_NULL;
@@ -125,6 +131,7 @@ void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, po
         task_check(IE_BITS_UREFS(entry->ie_bits) == with_send);
         task_check(ipc_right_destroy(s,live_name,entry,true,0) == KERN_SUCCESS);
         task_check(!port_live && destroyed == receives && sends == no_senders);
+        ipc_time = NULL;
         previous_name = live_name;
         live_name = MACH_PORT_NULL;
         check_stale(s,previous_name);
@@ -149,6 +156,22 @@ static void close_space(task_t t, volatile uint64_t *report)
     task_check(space_freed && !os_atomic_load(&namespace.is_bits,relaxed));
     if (report) {
         task_check(destroyed == 8 && receives == 8 && sends + denied == 8 && stale == 15);
+        if (timed_waits) {
+            task_check(timed_waits == sleeps && sleeps == 8 && woken+timeouts == sleeps);
+            task_check(!bridge && !sleeper && !sending && !detached && !ipc_time);
+            task_check(posted == delivered && retries == timeouts && !short_reads);
+            if (posted == 8) {
+                task_check(removed == retries && direct == woken && !space_misses && !full_timeouts);
+            } else {
+                task_check(posted == 8*(MACH_PORT_QLIMIT_DEFAULT+1) && removed == posted);
+                task_check(!direct && full_timeouts == woken && space_misses == timeouts);
+            }
+            report[0] = woken;
+            report[1] = timeouts;
+            report[2] = retries;
+            report[3] = delivered;
+            return;
+        }
         if (sleeps) {
             task_check(!bridge && !sleeper && sleeps == 8 && woken == sleeps);
             if (full_timeouts) {

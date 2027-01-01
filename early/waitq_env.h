@@ -4,9 +4,12 @@ static struct waitq channel;
 static struct turnstile port_ts;
 static struct waitq *wait_port;
 static bool in_port_lock;
+static thread_t locked_waiter;
 static struct waitq *local_safeq(waitq_t q)
 {
-    check(in_port_lock && q.wq_q == wait_port && waitq_type(q) == WQT_PORT);
+    // A timeout may pull the thread under its own lock without the port lock.
+    check(wait_port && q.wq_q == wait_port && waitq_type(q) == WQT_PORT);
+    check(in_port_lock || (locked_waiter && locked_waiter->waitq.wq_q == wait_port));
     check(q.wq_q->waitq_ts == &port_ts);
     return &port_ts.ts_waitq;
 }
@@ -15,7 +18,6 @@ static bool local_queue(struct waitq *q)
     return q == &channel || q == &port_ts.ts_waitq;
 }
 static int channel_lock, wait_preempt;
-static thread_t locked_waiter;
 static void lock_waiter(thread_t t)
 {
     check(!ml_get_interrupts_enabled() && !locked_waiter && t);

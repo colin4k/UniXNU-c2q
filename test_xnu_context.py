@@ -21,6 +21,15 @@ def record(case,hz):
         return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
     if case=='ctxrefault':
         return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    timed = {
+        'ctxrcvearly':(47,8,0,8), 'ctxrcvlate':(48,0,8,8),
+        'ctxrcvtiewin':(49,8,0,8), 'ctxrcvtielose':(50,0,8,8),
+        'ctxsndearly':(51,8,0,48), 'ctxsndlate':(52,0,8,48),
+        'ctxsndtiewin':(53,8,0,48), 'ctxsndtielose':(54,0,8,48),
+    }
+    if case in timed:
+        mode,woken,expired,delivered = timed[case]
+        return header + [mode,40,0,9,16,32,42,woken,expired,expired,delivered,0xffffffff,5,108]
     if case=='ctxsend':
         return header + [45,40,0,9,16,32,42,8,8,8,0,0xffffffff,5,108]
     if case=='ctxsendshort':
@@ -231,6 +240,27 @@ class ThreadContext(unittest.TestCase):
                     words[index] ^= 1
                     with self.subTest(case=case,hz=hz,field=field),self.assertRaisesRegex(ValueError,field):
                         verify(serial(words),case,hz)
+
+    def test_ipc_trace_rejects_reordered_or_duplicate_callbacks(self):
+        from trace_ipc import round_events, verify_events
+        case = 'ctxsndtielose'
+        events = round_events(case)*8
+        verify_events(case,events)
+        pos = events.index('peer_fire')
+        with self.assertRaises(ValueError):
+            verify_events(case,events[:pos]+events[pos-1:])
+        events[pos],events[pos-2] = events[pos-2],events[pos]
+        with self.assertRaises(ValueError):
+            verify_events(case,events)
+
+    def test_ipc_ties_cannot_swap_outcomes(self):
+        for prefix in ('ctxrcv','ctxsnd'):
+            for hz in RATES:
+                win,lose = prefix+'tiewin',prefix+'tielose'
+                words = record(win,hz)
+                words[18:21] = record(lose,hz)[18:21]
+                with self.assertRaisesRegex(ValueError,'woken'):
+                    verify(serial(words),win,hz)
 
     def test_sender_reservation(self):
         for case in ('ctxsend','ctxsendshort'):

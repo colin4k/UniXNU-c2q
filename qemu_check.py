@@ -28,7 +28,7 @@ def verify_abort(label, text):
         raise ValueError('Unexpected MMU exception: ' + text[-400:])
 
 
-def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None, badargs=False, upstream=False, xnu=False, cold=None, timer_hz=None):
+def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None, badargs=False, upstream=False, xnu=False, cold=None, timer_hz=None, *, trace=None):
     if sum(map(bool, (efi, trap, split, fault, badargs, upstream, xnu, cold))) > 1 or (fault and fault not in FAULTS):
         raise ValueError('Invalid QEMU scenario')
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
@@ -67,6 +67,9 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
             # Host stalls must not collapse distinct guest deadlines into one IRQ.
             command.extend(['-icount','shift=3,align=off,sleep=off'])
         xnu_timer.check_machine(command)
+    if trace is not None:
+        path,filters = trace
+        command.extend(['-d','exec,nochain','-dfilter',filters,'-D',str(path)])
     if efi:
         command.extend(['-bios',efi,'-kernel','out/c2q.efi'])
         if display:

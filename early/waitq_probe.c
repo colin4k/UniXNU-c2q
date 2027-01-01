@@ -24,13 +24,26 @@ void thread_go(thread_t t, wait_result_t result, bool handoff)
     if (kernel_workers()) {
         check(t->thread_magic == THREAD_MAGIC);
         if (t->started) {
-            check(blocking_ipc() && in_port_lock && wait_preempt && t == &slots[1].thread);
+            check(blocking_ipc() && t == &slots[1].thread);
+            if (result == THREAD_TIMED_OUT) {
+                check(timed_ipc() && port_expires() && !in_port_lock && !wait_preempt);
+                check(!t->wait_timer_armed && t->wait_timer_active == 1);
+                check(mach_absolute_time() >= t->wait_timer->tc_soft_deadline);
+                ++expirations;
+            } else {
+                check(result == THREAD_AWAKENED && in_port_lock && wait_preempt);
+                if (timed_ipc()) {
+                    check(!port_expires() && t->wait_timer_armed && t->wait_timer_active == 1);
+                    check(t->wait_timer->tc_queue != NULL);
+                    ++cancellations;
+                }
+            }
             check(t->state == (port_wait_state()|TH_WAKING) && waitq_is_null(t->waitq));
-            check(!!(t->sched_flags & TH_SFLAG_WAITQ_PROMOTED) == sending_ipc());
+            check(!!(t->sched_flags & TH_SFLAG_WAITQ_PROMOTED) == (sending_ipc() && result == THREAD_AWAKENED));
         } else {
-            check(t->state == (TH_WAIT|TH_UNINT));
+            check(result == THREAD_AWAKENED && t->state == (TH_WAIT|TH_UNINT));
         }
-        check(result == THREAD_AWAKENED && t->wait_result == THREAD_WAITING && t->kernel_stack);
+        check(t->wait_result == THREAD_WAITING && t->kernel_stack);
         xnu_thread_go(t,result,handoff);
         check(t->state == TH_RUN && t->wait_result == result);
         return;

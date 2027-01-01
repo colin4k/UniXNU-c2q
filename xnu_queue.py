@@ -178,6 +178,7 @@ def compile_queue(src,work,compile_arm,kernel):
         (ROOT/'early/waitq_probe.c').read_text(),
         (ROOT/'early/deadline.c').read_text(),
         (ROOT/'early/port_wait.c').read_text(),
+        (ROOT/'early/port_timer.c').read_text(),
         (ROOT/'early/worker_pool.c').read_text(),
     ]
     (work/'switchcalls.c').write_text('\n'.join(switch))
