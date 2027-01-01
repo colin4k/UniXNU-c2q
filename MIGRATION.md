@@ -13,13 +13,13 @@ python3 xnu_smp.py --build --trace
 python3 -m unittest test_migration test_xnu_smp
 ~~~
 
-第三条命令同时运行[串行接力](SMP.md)、迁移实验、[并行调度实验](PARALLEL.md)、[时间片实验](TIMESLICE.md)和[持续调度实验](STREAM.md)。仅追踪单次八核迁移可执行以下命令。
+第三条命令同时运行[串行接力](SMP.md)、迁移实验、[并行调度实验](PARALLEL.md)、[时间片实验](TIMESLICE.md)、[持续调度实验](STREAM.md)和[多核 WaitQ 事件与超时竞争](SMP-WAIT.md)。仅追踪单次八核迁移可执行以下命令。
 
 ~~~sh
 python3 -c "from xnu_smp import boot; boot(8,'smc',19200000,trace=True,migrate=True)"
 ~~~
 
-常规回归 `qemu_check.py --context` 检查五类镜像的串口报告。额外的 `--trace` 由 `xnu_smp.py` 提供，使用 GNU nm 或 llvm-nm 定位函数。每次启动前主机核对 QEMU 生成的设备树。超时、异常向量、串口记录不完整或校验不符都会使测试失败。
+常规回归 `qemu_check.py --context` 检查六类镜像的串口报告。额外的 `--trace` 由 `xnu_smp.py` 提供，使用 GNU nm 或 llvm-nm 定位函数。每次启动前主机核对 QEMU 生成的设备树。超时、异常向量、串口记录不完整或校验不符都会使测试失败。
 
 ## 一个批次的执行过程
 

@@ -81,6 +81,12 @@ def waitq_unit(wait,sched,arm,calls,timer,ts,priority):
             'turnstile_update_thread_promotion_locked',
             'thread_add_turnstile_promotion','thread_update_turnstile_promotion_locked',
             'thread_remove_turnstile_promotion')),
+        *fifo_unit(wait),
+    ]
+
+
+def fifo_unit(wait):
+    return [
         part(wait,'#define _CAST_TO_EVENT_MASK(', 'static inline uint32_t\nwaitq_hash('),
         part(wait,'static inline void\nwaitq_thread_insert(', 'bool\nwaitq_wait_possible('),
         part(wait,'struct waitq_select_args {', '/**\n * @function do_waitq_select_n_locked_queue'),
@@ -89,6 +95,26 @@ def waitq_unit(wait,sched,arm,calls,timer,ts,priority):
         part(wait,'void\nwaitq_init(', 'void\nwaitq_deinit('),
         part(wait,'static void\n__waitq_validate(', 'kern_return_t\nwaitq_link_locked('),
         part(wait,'wait_result_t\nwaitq_assert_wait64(', 'kern_return_t\nwaitq_wakeup64_thread('),
+    ]
+
+
+def smp_wait_unit(headers,wait,sched,timer):
+    """Shared FIFO. The stream scheduler serializes the lock adapters."""
+    return [
+        *headers,
+        '#undef SCHED\n#define SCHED(name) name',
+        '#undef thread_lock_assert',
+        '#define thread_lock_assert(t,...) check(locked_waiter==(t))',
+        (ROOT/'early/waitq_env.h').read_text(),
+        (ROOT/'early/deadline_env.h').read_text(),
+        (ROOT/'early/smp_wait.c').read_text(),
+        part(wait,'bool\nwaitq_wait_possible(', '__startup_func\nstatic void\nwaitq_bootstrap('),
+        part(timer,'void\ntimer_start(', 'void\ntimer_stop('),
+        part(sched,'void\ncheck_monotonic_time(', 'boolean_t\nthread_allowed_for_handoff('),
+        part(sched,'void\nthread_go(', '/*\n *\tRoutine:\tthread_mark_wait_locked'),
+        part(sched,'wait_result_t\nthread_mark_wait_locked(', '/*\n *\tRoutine:\tthread_interrupt_level'),
+        part(sched,'__private_extern__ kern_return_t\nclear_wait_internal(', '/*\n *\tthread_wakeup_prim:'),
+        *fifo_unit(wait),
     ]
 
 
@@ -188,6 +214,8 @@ def compile_queue(src,work,compile_arm,kernel):
         (ROOT/'early/migration_queue.c').read_text(),
     ]
     (work/'migration.c').write_text('\n'.join(migration))
+    timed = (src/'osfmk/kern/timer.c').read_text()
+    (work/'smpwait.c').write_text('\n'.join(smp_wait_unit(unit[:3],wait,sched,timed)))
     switch = [
         '#define C2Q_CONTEXT_PROBE 1',
         *unit,
@@ -204,7 +232,7 @@ def compile_queue(src,work,compile_arm,kernel):
         part(traditional,'static boolean_t\nsched_traditional_processor_enqueue(', 'static boolean_t\nsched_traditional_processor_queue_empty('),
         csw,
         *worker_unit(src,thread),
-        *waitq_unit(wait,sched,arm,calls,(src/'osfmk/kern/timer.c').read_text(),(src/'osfmk/kern/turnstile.c').read_text(),
+        *waitq_unit(wait,sched,arm,calls,timed,(src/'osfmk/kern/turnstile.c').read_text(),
                     (src/'osfmk/kern/priority.c').read_text()),
         (ROOT/'early/resident.h').read_text(),
         (ROOT/'early/pmap_probe.h').read_text(),
@@ -239,6 +267,7 @@ def compile_queue(src,work,compile_arm,kernel):
                                ('resident',work/'resident.c','c'),
                                ('callouts',work/'callouts.c','c'),
                                ('switchcalls',work/'switchcalls.c','c'),
+                               ('smpwait',work/'smpwait.c','c'),
                                ('migration',work/'migration.c','c'),
                                ('heap',src/'libkern/c++/priority_queue.cpp','c++')]:
         flags = ['-std=c++17','-fno-rtti','-fno-exceptions'] if language=='c++' else []

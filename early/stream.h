@@ -93,6 +93,10 @@ static void enqueue(unsigned i,unsigned id,unsigned target,unsigned why)
     event(why,i,id,target);
 }
 
+#ifdef SMPWAIT
+#include "smp_wait.h"
+#endif
+
 static void due(unsigned i)
 {
     uint64_t now = NOW();
@@ -104,10 +108,14 @@ static void due(unsigned i)
         added=1;
     }
     for (unsigned id=0;id<NT;id++) {
+#ifdef SMPWAIT
+        if (task[id].state==ASLEEP) added |= contend(i,id,now);
+#else
         if (task[id].state==ASLEEP && now>=task[id].due) {
             enqueue(i,id,(id+task[id].step)%CPU_COUNT,WAKE);
             added=1;
         }
+#endif
     }
     if (added) notify(i);
 }
@@ -115,10 +123,18 @@ static void due(unsigned i)
 static uint64_t earliest(void)
 {
     uint64_t deadline=next_arrival;
-    for (unsigned id=0;id<NT;id++)
-        if (task[id].state==ASLEEP && (!deadline || task[id].due<deadline))
-            deadline=task[id].due;
+    for (unsigned id=0;id<NT;id++) {
+        if (task[id].state!=ASLEEP) continue;
+#ifdef SMPWAIT
+        uint64_t d=pending_deadline(id);
+#else
+        uint64_t d=task[id].due;
+#endif
+        if (d && (!deadline || d<deadline)) deadline=d;
+    }
+#ifndef SMPWAIT
     CHECK(deadline);
+#endif
     return deadline;
 }
 
@@ -126,9 +142,10 @@ static uint64_t earliest(void)
 // A pending interrupt wakes WFI even if delivery is still masked.
 static void wait_idle(unsigned i)
 {
-    if (started && !active && !alarm_cpu) {
+    uint64_t deadline=started && !active && !alarm_cpu ? earliest() : 0;
+    if (deadline) {
         alarm_cpu=i+1;
-        alarm_time=earliest();
+        alarm_time=deadline;
         event(ARM,i,0,0);
         WRITE(cntv_cval_el0,alarm_time);
         WRITE(cntv_ctl_el0,1);
@@ -241,6 +258,9 @@ static void relay(void *last)
         uint64_t count=low_compute(unit,&task[id].release,step+1,id);
         unsigned dest=here();
         returned(dest,id,count);
+#ifdef SMPWAIT
+        if (step+1<STEPS) prepare_wait(dest,id);
+#endif
         stop_running(dest,id,step+1==STEPS ? DONE : SLEEP);
     }
     smp_fail(__LINE__);
@@ -260,8 +280,12 @@ static void retire(unsigned i,unsigned id)
     } else if (why==SLEEP) {
         CHECK(++t->step<STEPS);
         t->state=ASLEEP;
+#ifdef SMPWAIT
+        commit_wait(i,id);
+#else
         uint64_t delay=unit*(2+(id+t->step)%5);
         t->due=event(SLEEP,i,id,delay)+delay;
+#endif
     } else {
         CHECK(why==DONE && ++t->step==STEPS);
         t->state=FINISHED;
@@ -274,7 +298,12 @@ static void report(void) __attribute__((noreturn));
 static void report(void)
 {
     CHECK(!active && !alarm_cpu && !parked && !notified && done==NT);
-    word(0x433251464c4f0001ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
+#ifdef SMPWAIT
+    word(0x433251464c4f0002ULL);
+#else
+    word(0x433251464c4f0001ULL);
+#endif
+    word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
     word(length);
     for (unsigned k=0;k<length;k++) {
         word(journal[k].time);
@@ -319,6 +348,9 @@ static void idle(void *last)
             if (parked==EVERYONE-1) break;
             unlock();
         }
+#ifdef SMPWAIT
+        fifo_start(CPU_COUNT);
+#endif
         started=1;
         enqueue(0,0,0,ARRIVE);
         unlock();
