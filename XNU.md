@@ -18,7 +18,7 @@ python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --conte
 
 首次运行需下载 [上游组件](diagnostic-sources.json) 和 [XNU 源码](xnu-source.json)。每次校验压缩包的 SHA-256，在临时目录展开并应用补丁。无需 IPSW、三星固件、手机或解锁操作。生成文件位于 out，勿提交或分发实验镜像。只验证独立函数时可用 `--xnu` 替换第二步的 `--entry`，跳过 xnu_cold.py 并去掉最后的 `--cold`、`--platform`、`--identify`、`--timer`、`--queue` 和 `--context`。单独运行 sh build.sh 时，缺少目标文件会跳过对应测试。对比不同版本时请使用干净工作目录，避免复用旧的 out/xnu-objects。
 
-上下文构建和回归还包含[多核启动与核间中断](SMP.md)和[跨核唤醒与线程迁移](MIGRATION.md)。每类独立镜像各有 12 组测试，覆盖 PSCI、GICv3、XNU 上下文、多生产者队列和优先级运行队列。运行 `python3 xnu_smp.py --trace` 可逐核核对指令轨迹。下文单核用例的数量单独统计。
+上下文构建和回归还包含[多核启动与核间中断](SMP.md)、[跨核唤醒与线程迁移](MIGRATION.md)和[并行调度与跨核抢占](PARALLEL.md)。每类独立镜像各有 12 组测试，覆盖 PSCI、GICv3、XNU 上下文、多生产者队列、优先级运行队列及抢占恢复。运行 `python3 xnu_smp.py --trace` 可逐核核对指令轨迹。下文单核用例的数量单独统计。
 
 ## 补丁依赖
 

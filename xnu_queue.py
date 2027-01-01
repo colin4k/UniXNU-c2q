@@ -164,6 +164,12 @@ def compile_queue(src,work,compile_arm,kernel):
         part(thread,'void\nthread_set_runq_locked(', 'void\nthread_set_honor_qlimit('),
         part(sched,'void\nrun_queue_init(', 'static bool\nrt_runq_enqueue('),
     ]
+    runq_for_cpu = [
+        'static const boolean_t sched_traditional_use_pset_runqueue = FALSE;',
+        part(traditional,'static inline run_queue_t\nrunq_for_processor(', 'static thread_t\nsched_traditional_choose_thread('),
+    ]
+    csw = part(traditional,'static ast_t\nsched_traditional_processor_csw_check(',
+               'static boolean_t\nsched_traditional_processor_queue_has_priority(')
     # The migration probe uses the same run queue with exclusive local
     # ownership. Only the MPSC inbox accepts concurrent producers.
     mpsc = (src/'osfmk/kern/mpsc_queue.c').read_text()
@@ -178,7 +184,7 @@ def compile_queue(src,work,compile_arm,kernel):
         '}',
         part(mpsc,'mpsc_queue_chain_t\nmpsc_queue_dequeue_batch(', '#pragma mark "GCD"'),
         'extern void check(int);',
-        *runq,
+        *runq, *runq_for_cpu, csw,
         (ROOT/'early/migration_queue.c').read_text(),
     ]
     (work/'migration.c').write_text('\n'.join(migration))
@@ -192,12 +198,11 @@ def compile_queue(src,work,compile_arm,kernel):
              'void\nast_taken_user('),
         # The fixture owns one processor with IRQs masked during queue operations.
         *runq,
-        'static const boolean_t sched_traditional_use_pset_runqueue = FALSE;',
-        part(traditional,'static inline run_queue_t\nrunq_for_processor(', 'static thread_t\nsched_traditional_choose_thread('),
+        *runq_for_cpu,
         part(traditional,'static thread_t\nsched_traditional_choose_thread_from_runq(', 'static sched_mode_t\nsched_traditional_initial_thread_sched_mode('),
         part(traditional,'static thread_t\nsched_traditional_choose_thread(', '/*\n *\tsched_traditional_choose_thread_from_runq:'),
         part(traditional,'static boolean_t\nsched_traditional_processor_enqueue(', 'static boolean_t\nsched_traditional_processor_queue_empty('),
-        part(traditional,'static ast_t\nsched_traditional_processor_csw_check(', 'static boolean_t\nsched_traditional_processor_queue_has_priority('),
+        csw,
         *worker_unit(src,thread),
         *waitq_unit(wait,sched,arm,calls,(src/'osfmk/kern/timer.c').read_text(),(src/'osfmk/kern/turnstile.c').read_text(),
                     (src/'osfmk/kern/priority.c').read_text()),

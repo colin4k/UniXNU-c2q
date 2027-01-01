@@ -80,6 +80,7 @@ irq:
     mrs x1,spsr_el1
     stp x0,x1,[sp,#160]
     mrs x0,icc_iar1_el1
+    mov x1,sp  // Optional saved frame for the parallel probe
     bl receive_sgi
     ldp x0,x1,[sp,#160]
     msr elr_el1,x0

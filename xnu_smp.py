@@ -7,6 +7,7 @@ import sys
 import tempfile
 
 import xnu_context
+import xnu_parallel
 import xnu_timer
 from board_scan import nodes
 
@@ -51,11 +52,15 @@ SECTIONS {
         flags = ['-target','aarch64-freestanding-none','-DQEMU_VIRT_ONLY',f'-DCPU_COUNT={count}','-g0']
         obj = OUT/f'smp{count}.o'
         subprocess.run([*zig,'cc',*flags,'-c',asm,'-o',obj],check=True)
-        for kind in ('smp','migrate'):
+        for kind in ('smp','migrate','parallel'):
             code = OUT/f'{kind}{count}.c.o'
             image = OUT/f'{kind}{count}.elf'
-            defines = ['-DMIGRATE'] if kind=='migrate' else []
-            extra = [OBJS/'migration.elf.o'] if kind=='migrate' else []
+            defines = ['-DMIGRATE'] if kind!='smp' else []
+            extra = [OBJS/'migration.elf.o'] if kind!='smp' else []
+            if kind=='parallel':
+                defines.append('-DPARALLEL')
+                extra.append(OUT/f'loop{count}.o')
+                subprocess.run([*zig,'cc',*flags,'-c',ROOT/'early/parallel.S','-o',extra[-1]],check=True)
             subprocess.run([*zig,'cc',*flags,*defines,'-ffreestanding','-mgeneral-regs-only','-mstrict-align',
                             '-fno-stack-protector','-fno-builtin','-O2','-Wall','-Werror','-I',OUT,
                             '-c',ROOT/'early/smp.c','-o',code],check=True)
@@ -150,8 +155,7 @@ def migration_expected(count,method,hz):
     return fields
 
 
-def verify(text,count,method,hz,migrate=False):
-    fields = (migration_expected if migrate else expected)(count,method,hz)
+def read_record(text,fields):
     lines = text.splitlines()
     if lines and re.fullmatch('bad[0-9a-f]{13}',lines[-1]):
         reason = int(lines[-1],16)
@@ -164,6 +168,12 @@ def verify(text,count,method,hz,migrate=False):
         if (value not in limit if isinstance(limit,range) else value != limit):
             raise ValueError(f'Unexpected {name}: {value:#x}')
 
+    return record
+
+
+def verify(text,count,method,hz,migrate=False):
+    fields = (migration_expected if migrate else expected)(count,method,hz)
+    record = read_record(text,fields)
     if migrate:
         # The enqueue winner may differ on every boot. Match both laps
         # against the senders' independent counts and reject local wakeups.
@@ -178,7 +188,7 @@ def verify(text,count,method,hz,migrate=False):
             raise ValueError('Wakeup accounting mismatch')
 
 
-def trace_points(elf,migrate=False):
+def trace_points(elf,migrate=False,parallel=False):
     import shutil
     nm = shutil.which('llvm-nm') or shutil.which('nm')
     if not nm:
@@ -187,6 +197,8 @@ def trace_points(elf,migrate=False):
     if migrate:
         names.update(('reserve_job','link_job','mpsc_queue_dequeue_batch','mpsc_queue_batch_next',
                       'migration_gap','run_queue_enqueue','run_queue_dequeue','resume_job'))
+    if parallel:
+        names.update(xnu_parallel.SYMBOLS)
     points = {}
     for line in subprocess.check_output([nm,elf],text=True).splitlines():
         parts = line.split()
@@ -245,13 +257,18 @@ def migration_order(count):
             yield dest,'Switch_context'
 
 
-def verify_trace(text,points,count,migrate=False):
+def trace_events(text,points):
     events = []
     for line in text.splitlines():
         if match := re.match(r'Taking exception \d+ \[IRQ\] on CPU (\d+)',line):
             events.append((int(match[1]),'IRQ'))
         elif match := re.match(r'Trace (\d+): .*?\[[0-9a-fA-F]+/([0-9a-fA-F]+)/',line):
             events.append((int(match[1]),points.get(int(match[2],16))))
+    return events
+
+
+def verify_trace(text,points,count,migrate=False):
+    events = trace_events(text,points)
     order = migration_order(count) if migrate else trace_order(count)
     index = 0
     for cpu,name in order:
@@ -266,9 +283,11 @@ def verify_trace(text,points,count,migrate=False):
         raise ValueError(f'Extra SMP event {index}: {events[index]}')
 
 
-def boot(count,method,hz=19200000,trace=False,migrate=False):
+def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False):
+    if parallel and migrate:
+        raise ValueError('Choose only one SMP image')
     (migration_expected if migrate else expected)(count,method,hz)
-    kind = 'migrate' if migrate else 'smp'
+    kind = 'parallel' if parallel else 'migrate' if migrate else 'smp'
     name = f'{kind}{count}-{method}-{hz}'
     elf = OUT/f'{kind}{count}.elf'
     virt = 'on' if method=='smc' else 'off'
@@ -282,7 +301,7 @@ def boot(count,method,hz=19200000,trace=False,migrate=False):
         subprocess.run(dump,check=True,timeout=15,capture_output=True)
         check_virt(nodes(dtb.read_bytes()),count,method)
         if trace:
-            points = trace_points(elf,migrate)
+            points = trace_points(elf,migrate,parallel)
             filters = ','.join(f'{pc:#x}..{pc+3:#x}' for pc in points)
             log = Path(tmp)/'trace.log'
             command.extend(['-d','int,exec,nochain','-dfilter',filters,'-D',str(log)])
@@ -293,10 +312,17 @@ def boot(count,method,hz=19200000,trace=False,migrate=False):
         (OUT/(name+'.log')).write_text(result.stdout)
         if result.returncode:
             raise RuntimeError(name+' QEMU failed: '+result.stderr[-300:])
-        verify(result.stdout,count,method,hz,migrate)
-        if trace:
-            verify_trace(log.read_text(),points,count,migrate)
-    label = 'XNU MPSC, run queue and migration' if migrate else 'PSCI, XNU contexts and SGI'
+        if parallel:
+            data = read_record(result.stdout,xnu_parallel.fields(count,method,hz))
+            rows = xnu_parallel.verify(data,count)
+            if trace:
+                xnu_parallel.verify_trace(trace_events(log.read_text(),points),rows)
+            label = 'XNU parallel scheduling and SGI preemption'
+        else:
+            verify(result.stdout,count,method,hz,migrate)
+            if trace:
+                verify_trace(log.read_text(),points,count,migrate)
+            label = 'XNU MPSC, run queue and migration' if migrate else 'PSCI, XNU contexts and SGI'
     print(name,label+(' trace' if trace else ''),'OK')
 
 
@@ -306,6 +332,7 @@ def run(trace=False,rates=xnu_timer.RATES):
             for hz in rates:
                 boot(count,method,hz,trace)
                 boot(count,method,hz,trace,migrate=True)
+                boot(count,method,hz,trace,parallel=True)
 
 
 if __name__=='__main__':

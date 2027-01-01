@@ -29,11 +29,14 @@ static void map_shared_ram(unsigned i)
     SYNC();
     CHECK((REG(sctlr_el1)&0x1005)==0x1005);
 }
+static uint64_t started;
+#ifndef PARALLEL
 struct gate {
     uint64_t entered, reserved, complete, winner, gap;
 } __attribute__((aligned(64)));
 static struct gate gates[CPU_COUNT];
-static uint64_t started, sealed;
+static uint64_t sealed;
+#endif
 static struct {
     uint64_t phase, history, visited, moves;
 } jobs[CPU_COUNT];
@@ -67,6 +70,9 @@ static void identity(unsigned i, unsigned id, unsigned working)
     CHECK(t->stack[0] == 0xabc000+tag && (REG(daif)&128));
 }
 
+#ifdef PARALLEL
+#include "parallel.h"
+#else
 void receive_sgi(uint64_t iar)
 {
     unsigned i = index_cpu();
@@ -226,6 +232,8 @@ static void idle(void *last)
     for (unsigned p=0;p<CPU_COUNT;p++) wait_until(&gates[p].entered,EPOCHS+1);
     finish(i);
 }
+
+#endif
 
 // Fatal XNU diagnostics have no console service in this bare-metal image.
 void Assert(const char *file, int line, const char *expr) { smp_fail(0x5000+line); }

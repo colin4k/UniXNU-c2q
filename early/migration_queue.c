@@ -5,7 +5,7 @@ static struct mpsc_queue_head inbox[8];
 static struct mpsc_queue_chain link_node[8];
 static struct run_queue ready[8];
 static struct processor owner[8];
-static struct thread workers[8];
+static struct thread workers[16];
 
 void *job_thread(unsigned id) { return &workers[id]; }
 
@@ -64,4 +64,71 @@ void *next_job(unsigned cpu, unsigned remaining)
     REQUIRE(t == run_queue_dequeue(rq, SCHED_HEADQ) && !t->__runq.runq);
     REQUIRE(rq->count == remaining-1 && (remaining > 1 || !run_queue_peek(rq)));
     return t;
+}
+
+// Parallel image only. Each CPU owns its local queue except while remote
+// consumers hold the donor's ticket lock. All calls have IRQs masked.
+void parallel_init(unsigned cpu)
+{
+    workers[cpu].thread_magic = workers[8+cpu].thread_magic = THREAD_MAGIC;
+    workers[cpu].sched_pri = 24;
+    owner[cpu].first_timeslice = TRUE;
+    owner[cpu].current_pri = workers[cpu].sched_pri;
+    owner[cpu].active_thread = &workers[cpu];
+    run_queue_init(&owner[cpu].runq);
+}
+
+void parallel_empty(unsigned cpu)
+{
+    REQUIRE(!owner[cpu].runq.count && !run_queue_peek(&owner[cpu].runq));
+    REQUIRE(sched_traditional_processor_csw_check(&owner[cpu]) == AST_NONE);
+}
+
+static void push_high(unsigned cpu, thread_t t)
+{
+    REQUIRE(!t->__runq.runq);
+    thread_set_runq_locked(t, &owner[cpu]);
+    run_queue_enqueue(&owner[cpu].runq, t, SCHED_TAILQ);
+}
+
+void parallel_seed(unsigned cpu, unsigned count)
+{
+    parallel_empty(cpu);
+    for (unsigned j=0;j<count;j++) {
+        thread_t t = &workers[8+j];
+        t->sched_pri = 32+j;
+        push_high(cpu,t);
+    }
+    REQUIRE(owner[cpu].runq.count==count && owner[cpu].runq.highq==31+count);
+}
+
+// Steal exactly one runnable context. The donor keeps the final one.
+void parallel_pull(unsigned cpu, unsigned donor, unsigned remaining)
+{
+    run_queue_t rq = &owner[donor].runq;
+    REQUIRE(cpu!=donor && remaining>1 && rq->count==remaining);
+    REQUIRE(rq->highq==31+remaining && !owner[cpu].runq.count);
+    thread_t t = run_queue_dequeue(rq,SCHED_HEADQ);
+    REQUIRE(t==&workers[8+remaining-1] && rq->count==remaining-1);
+    push_high(cpu,t);
+}
+
+void *parallel_choose(unsigned cpu)
+{
+    processor_t p = &owner[cpu];
+    REQUIRE(p->active_thread==&workers[cpu] && p->runq.count==1);
+    REQUIRE(sched_traditional_processor_csw_check(p) & AST_PREEMPT);
+    thread_t t = run_queue_dequeue(&p->runq,SCHED_HEADQ);
+    REQUIRE(!t->__runq.runq && !p->runq.count && t->sched_pri>p->current_pri);
+    p->active_thread = t;
+    p->current_pri = t->sched_pri;
+    return t;
+}
+
+void parallel_restore(unsigned cpu, void *old)
+{
+    processor_t p = &owner[cpu];
+    REQUIRE(p->active_thread==old && !p->runq.count);
+    p->active_thread = &workers[cpu];
+    p->current_pri = workers[cpu].sched_pri;
 }
