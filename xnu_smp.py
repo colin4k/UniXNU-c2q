@@ -92,6 +92,9 @@ SECTIONS {
     build_manifest.finish('smp', outputs)
 
 
+def images():
+    return ['out/virt/'+kind+str(count)+'.elf' for count in SIZES for kind in KINDS]
+
 
 def check_virt(tree,count,method):
     """Reject other PSCI conduits, CPU affinities and MMIO windows before boot."""
@@ -346,7 +349,8 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
     if hotplug:
         kind = 'hotplug'
     name = f'{kind}{count}-{method}-{hz}'
-    elf = OUT/f'{kind}{count}.elf'
+    target = f'out/virt/{kind}{count}.elf'
+    elf = build_manifest.require([target])[target]
     virt = 'on' if method=='smc' else 'off'
     command = ['qemu-system-aarch64','-machine',f'virt,acpi=off,gic-version=3,virtualization={virt}',
                '-cpu',f'cortex-a72,cntfrq={hz}','-smp',str(count),'-accel','tcg,thread=multi',
@@ -363,7 +367,7 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
             log = Path(tmp)/'trace.log'
             command.extend(['-d','int,exec,nochain','-dfilter',filters,'-D',str(log)])
         try:
-            result = subprocess.run([*command,'-kernel',elf],capture_output=True,timeout=20,text=True)
+            result = subprocess.run([*command,'-kernel',str(elf)],capture_output=True,timeout=20,text=True)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(name+' timed out during SMP execution') from exc
         (OUT/(name+'.log')).write_text(result.stdout)
@@ -429,6 +433,7 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
 
 
 def run(trace=False,rates=xnu_timer.RATES):
+    build_manifest.require(images())
     for count in SIZES:
         for method in METHODS:
             for hz in rates:

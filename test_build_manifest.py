@@ -1939,3 +1939,628 @@ print('RESULT_JSON:' + json.dumps(result))
                       payload['stderr'])
         self.assertFalse((root / 'out/manifest/smp.json').exists())
 
+
+def entry_driver(body, call):
+    return library_driver(body, call)
+
+
+def cli_entry_driver(argv):
+    return library_driver('sys.argv = ' + repr(list(argv)),
+                          'runpy.run_path(%r, run_name="__main__")' % argv[0])
+
+
+@NEEDS_BUILD
+class EntryPointTests(unittest.TestCase):
+    def make_copy(self, records=True):
+        root = Path(tempfile.mkdtemp(prefix='bm-entry-')).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        copy_repository(root)
+        if records:
+            make_records(root)
+        return root
+
+    def test_batch_entries_reject_before_any_process(self):
+        full_args = ['qemu_check.py', '--xnu', '--cold', '--platform', '--identify', '--timer',
+                     '--queue', '--context', '--bios-dir', '/usr/share/seabios']
+        smp_command = 'python3 -c "import xnu_smp; xnu_smp.build()"'
+        # B1 first item corrupted.
+        root = self.make_copy()
+        (root / 'out/virt/smp2.elf').write_bytes(b'corrupted image')
+        payload = run_driver(self, root, cli_entry_driver(full_args))
+        self.assertEqual(payload['exit'], 1)
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertNotIn('Traceback', payload['stderr'])
+        self.assertEqual(payload['stderr'].count('Stale build products. QEMU was not started.'), 1)
+        self.assertNotIn('Build stopped', payload['stderr'])
+        self.assertIn('smp: out/virt/smp2.elf changed (recorded ', payload['stderr'])
+        self.assertIn('  ' + smp_command, payload['stderr'])
+        # B1 last item missing.
+        root = self.make_copy()
+        (root / 'out/c2q.efi').unlink()
+        payload = run_driver(self, root, cli_entry_driver(full_args))
+        self.assertEqual(payload['exit'], 1)
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertIn('efi: out/c2q.efi missing', payload['stderr'])
+        self.assertIn('  sh build.sh\n', payload['stderr'])
+        self.assertNotIn(smp_command, payload['stderr'])
+        # B1 both errors reported in stage order.
+        (root / 'out/virt/smp2.elf').write_bytes(b'corrupted image')
+        payload = run_driver(self, root, cli_entry_driver(full_args))
+        stderr = payload['stderr']
+        self.assertLess(stderr.index('smp: out/virt/smp2.elf changed'),
+                        stderr.index('efi: out/c2q.efi missing'))
+        self.assertLess(stderr.index('  ' + smp_command), stderr.index('  sh build.sh'))
+        # B2 SMP run first item corrupted and last item missing.
+        root = self.make_copy()
+        (root / 'out/virt/smp2.elf').write_bytes(b'corrupted image')
+        payload = run_driver(self, root, entry_driver(
+            '', 'import xnu_smp\nxnu_smp.run()'))
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertEqual(payload['stderr'], '')
+        self.assertTrue(payload['error'].startswith('StaleBuild: '))
+        self.assertIn('smp: out/virt/smp2.elf changed (recorded ', payload['error'])
+        self.assertIn('  ' + smp_command, payload['error'])
+        (root / 'out/virt/smp2.elf').write_bytes(fake_content('out/virt/smp2.elf'))
+        (root / 'out/virt/hotplug8.elf').unlink()
+        payload = run_driver(self, root, entry_driver('', 'import xnu_smp\nxnu_smp.run()'))
+        self.assertEqual(payload['calls'], [])
+        self.assertIn('smp: out/virt/hotplug8.elf missing', payload['error'])
+        self.assertIn('  ' + smp_command, payload['error'])
+        payload = run_driver(self, root, cli_entry_driver(['xnu_smp.py']))
+        self.assertEqual(payload['exit'], 1)
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertNotIn('Traceback', payload['stderr'])
+        self.assertEqual(payload['stderr'].count('Stale build products. QEMU was not started.'), 1)
+        self.assertIn('smp: out/virt/hotplug8.elf missing', payload['stderr'])
+        # B3 trace_ipc batch first item corrupted and last item missing.
+        root = self.make_copy()
+        (root / 'out/virt/ctxrcvearly.elf').write_bytes(b'corrupted image')
+        payload = run_driver(self, root, entry_driver(
+            '', 'import trace_ipc\ntrace_ipc.run()'))
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertEqual(payload['stderr'], '')
+        self.assertTrue(payload['error'].startswith('StaleBuild: '))
+        self.assertIn('cold: out/virt/ctxrcvearly.elf changed (recorded ', payload['error'])
+        self.assertIn('  python3 xnu_cold.py --context', payload['error'])
+        (root / 'out/virt/ctxrcvearly.elf').write_bytes(fake_content('out/virt/ctxrcvearly.elf'))
+        (root / 'out/virt/ctxurgentirq.elf').unlink()
+        payload = run_driver(self, root, entry_driver(
+            '', 'import trace_ipc\ntrace_ipc.run()'))
+        self.assertEqual(payload['calls'], [])
+        self.assertIn('cold: out/virt/ctxurgentirq.elf missing', payload['error'])
+        payload = run_driver(self, root, cli_entry_driver(['trace_ipc.py']))
+        self.assertEqual(payload['exit'], 1)
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertNotIn('Traceback', payload['stderr'])
+        self.assertEqual(payload['stderr'].count('Stale build products. QEMU was not started.'), 1)
+        self.assertIn('cold: out/virt/ctxurgentirq.elf missing', payload['stderr'])
+        self.assertIn('  python3 xnu_cold.py --context\n', payload['stderr'])
+
+    def test_single_entries_reject_and_keep_validation(self):
+        root = self.make_copy()
+        (root / 'out/virt/virt.bin').write_bytes(b'corrupted')
+        payload = run_driver(self, root, entry_driver('import qemu_check',
+                                                      'qemu_check.boot(512)'))
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertEqual(payload['stderr'], '')
+        self.assertIn('early: out/virt/virt.bin changed (recorded ', payload['error'])
+        self.assertIn('  sh early/build.sh', payload['error'])
+        (root / 'out/virt/virt.bin').write_bytes(fake_content('out/virt/virt.bin'))
+        (root / 'out/virt/irq.elf').write_bytes(b'corrupted')
+        payload = run_driver(self, root, entry_driver(
+            'import qemu_check',
+            "qemu_check.boot(512, cold='irq', timer_hz=19200000)"))
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertEqual(payload['stderr'], '')
+        self.assertIn('cold: out/virt/irq.elf changed (recorded ', payload['error'])
+        self.assertIn('  python3 xnu_cold.py --timer', payload['error'])
+        (root / 'out/virt/ctxpair.elf').unlink()
+        payload = run_driver(self, root, entry_driver(
+            'import qemu_check',
+            "qemu_check.boot(512, cold='ctxpair', timer_hz=62500000)"))
+        self.assertEqual(payload['calls'], [])
+        self.assertIn('cold: out/virt/ctxpair.elf missing', payload['error'])
+        self.assertIn('  python3 xnu_cold.py --context', payload['error'])
+        (root / 'out/virt/smp4.elf').write_bytes(b'corrupted')
+        payload = run_driver(self, root, entry_driver('import xnu_smp',
+                                                      "xnu_smp.boot(4, 'hvc')"))
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertIn('smp: out/virt/smp4.elf changed (recorded ', payload['error'])
+        self.assertIn('  python3 -c "import xnu_smp; xnu_smp.build()"', payload['error'])
+        (root / 'out/virt/hotplug8.elf').unlink()
+        payload = run_driver(self, root, entry_driver(
+            'import xnu_smp', "xnu_smp.boot(8, 'smc', hotplug=True)"))
+        self.assertEqual(payload['calls'], [])
+        self.assertIn('smp: out/virt/hotplug8.elf missing', payload['error'])
+        (root / 'out/virt/ctxrcvearly.elf').write_bytes(b'corrupted')
+        payload = run_driver(self, root, entry_driver(
+            'import trace_ipc', "trace_ipc.check_trace('ctxrcvearly', 19200000)"))
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertEqual(payload['stderr'], '')
+        self.assertIn('cold: out/virt/ctxrcvearly.elf changed (recorded ', payload['error'])
+        code = '''
+import qemu_check, xnu_smp
+outcome = {}
+def attempt(name, call):
+    try:
+        call()
+        outcome[name] = 'ok'
+    except Exception as exc:
+        outcome[name] = type(exc).__name__
+attempt('two', lambda: qemu_check.boot(512, trap=True, split=True))
+attempt('fault', lambda: qemu_check.boot(512, fault='bogus'))
+attempt('cold', lambda: qemu_check.boot(512, cold='nope'))
+attempt('upstream_xnu', lambda: qemu_check.boot(512, upstream=True, xnu=True))
+attempt('counter', lambda: qemu_check.boot(512, timer_hz=5))
+attempt('rate', lambda: qemu_check.boot(512, cold='irq', timer_hz=7))
+attempt('smp_flags', lambda: xnu_smp.boot(4, 'hvc', parallel=True, interlock=True))
+attempt('smp_count', lambda: xnu_smp.boot(3, 'hvc'))
+print('RESULT_JSON:' + json.dumps({'outcome': outcome, 'calls': calls}))
+'''
+        empty = self.make_copy(records=False)
+        payload = run_driver(self, empty, 'import contextlib, io, json, os, subprocess, sys\n' +
+                             DENY_PROCESS + '\n' + code)
+        self.assertEqual(payload['calls'], [])
+        for name in ('two', 'fault', 'cold', 'upstream_xnu', 'counter', 'rate', 'smp_flags',
+                     'smp_count'):
+            self.assertEqual(payload['outcome'][name], 'ValueError', name)
+
+    def test_consistent_entries_reach_launch_calls(self):
+        root = self.make_copy()
+        driver = '''
+import contextlib, io, json, os, shutil, subprocess, sys
+import qemu_check, xnu_smp, trace_ipc
+out = io.StringIO()
+result = {}
+brk_offset = 0x10
+serial = (b'FAULT slot=0004 esr=00000000f20000c2 offset=0000000000000010 '
+          b'far_raw=0000000000000000\\nFAULT END\\n')
+commands = []
+class FakeChild:
+    def __init__(self, cmd, **kwargs):
+        commands.append([str(part) for part in cmd])
+        r, w = os.pipe()
+        os.write(w, serial)
+        os.close(w)
+        self.stdout = os.fdopen(r, 'rb', buffering=0)
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self.stdout.close()
+    def poll(self):
+        return 0
+    def terminate(self):
+        pass
+    def wait(self, timeout=None):
+        return 0
+    def kill(self):
+        pass
+subprocess.Popen = FakeChild
+trace_path = os.path.join(os.path.dirname(os.getcwd()), 'external.trace')
+with contextlib.redirect_stdout(out):
+    qemu_check.boot(512, trap=True)
+    qemu_check.boot(512, trap=True, trace=(trace_path, '0x10..0x13'))
+result['printed'] = out.getvalue()
+result['commands'] = commands
+class Sentinel(Exception):
+    pass
+runs = []
+def capture_run(args, **kwargs):
+    runs.append([str(part) for part in args])
+    raise Sentinel('run')
+subprocess.run = capture_run
+try:
+    qemu_check.boot(512, cold='irqrun', timer_hz=19200000)
+except Sentinel:
+    pass
+result['timer_dump'] = runs[-1]
+outputs = []
+def fake_run(args, **kwargs):
+    text = ' '.join(str(a) for a in args)
+    if 'dumpdtb=' in text:
+        for part in args:
+            if 'dumpdtb=' in str(part):
+                path = str(part).split('dumpdtb=', 1)[1]
+                open(path, 'wb').write(b'')
+        return subprocess.CompletedProcess(args, 0, b'', b'')
+    outputs.append([str(part) for part in args])
+    raise Sentinel('qemu')
+xnu_smp.subprocess.run = fake_run
+xnu_smp.nodes = lambda blob: {}
+xnu_smp.check_virt = lambda tree, count, method: None
+shutil.which = lambda name: 'nm'
+def capture_nm(args, **kwargs):
+    outputs.append(['nm', str(args[1])])
+    raise Sentinel('nm')
+subprocess.check_output = capture_nm
+try:
+    xnu_smp.boot(2, 'hvc', trace=True)
+except Sentinel:
+    pass
+result['smp_trace'] = outputs[-1]
+outputs2 = []
+def capture_nm2(args, **kwargs):
+    outputs2.append(['nm', str(args[1])])
+    raise Sentinel('nm')
+subprocess.check_output = capture_nm2
+try:
+    trace_ipc.check_trace('ctxrcvearly', 19200000)
+except Sentinel:
+    pass
+result['ipc_nm'] = outputs2[-1]
+print('RESULT_JSON:' + json.dumps(result))
+'''
+        payload = run_driver(self, root, 'import contextlib\n' + driver)
+        self.assertIn('EL1 trap OK 0x10', payload['printed'])
+        kernel = str(root / 'out/virt/trap.bin')
+        self.assertEqual(payload['commands'][0][-2:], ['-kernel', kernel])
+        self.assertEqual(payload['commands'][1][-2:], ['-kernel', kernel])
+        self.assertIn('-d', payload['commands'][1])
+        self.assertIn('0x10..0x13', payload['commands'][1])
+        self.assertTrue(payload['commands'][1][payload['commands'][1].index('-D') + 1]
+                        .endswith('external.trace'))
+        self.assertTrue((root / 'out/trap-512.log').exists())
+        dump = ' '.join(payload['timer_dump'])
+        self.assertIn('dumpdtb=', dump)
+        self.assertIn('virt,acpi=off,gic-version=3', dump)
+        self.assertIn('cortex-a72,cntfrq=19200000', dump)
+        self.assertIn('-icount shift=3,align=off,sleep=off', dump)
+        self.assertEqual(payload['smp_trace'], ['nm', str(root / 'out/virt/smp2.elf')])
+        self.assertEqual(payload['ipc_nm'], ['nm', str(root / 'out/virt/ctxrcvearly.elf')])
+
+    def test_other_working_directory_uses_repository_paths(self):
+        root = self.make_copy()
+        decoy = Path(tempfile.mkdtemp(prefix='bm-decoy-')).resolve()
+        self.addCleanup(shutil.rmtree, decoy, True)
+        (decoy / 'out/virt').mkdir(parents=True)
+        (decoy / 'out/virt/trap.bin').write_bytes(b'decoy without breakpoint')
+        (decoy / 'out/virt/ctxrcvearly.elf').write_bytes(b'decoy elf')
+        (decoy / 'out/c2q.efi').write_bytes(b'decoy efi')
+        (decoy / 'out/virt/virt.bin').write_bytes(b'decoy bin')
+        driver = '''
+import contextlib, io, json, os, shutil, subprocess
+import qemu_check, trace_ipc
+serial_file = os.path.join(os.environ['DECOY'], 'serial')
+serial = (b'FAULT slot=0004 esr=00000000f20000c2 offset=0000000000000010 '
+          b'far_raw=0000000000000000\\nFAULT END\\n')
+commands = []
+class FakeChild:
+    def __init__(self, cmd, **kwargs):
+        commands.append([str(part) for part in cmd])
+        r, w = os.pipe()
+        os.write(w, serial)
+        os.close(w)
+        self.stdout = os.fdopen(r, 'rb', buffering=0)
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self.stdout.close()
+    def poll(self):
+        return 0
+    def terminate(self):
+        pass
+    def wait(self, timeout=None):
+        return 0
+    def kill(self):
+        pass
+subprocess.Popen = FakeChild
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    qemu_check.boot(512, trap=True)
+result = {'printed': out.getvalue(), 'commands': commands}
+trace_path = os.path.join(os.environ['DECOY'], 'external.trace')
+with contextlib.redirect_stdout(out):
+    qemu_check.boot(512, trap=True, trace=(trace_path, '0x10..0x13'))
+result['trace_command'] = commands[-1]
+result['trace_path'] = trace_path
+try:
+    qemu_check.boot(512, efi='/external/fw.fd', bios_dir='/opt/bios')
+except ValueError as exc:
+    result['efi_error'] = str(exc)
+except Exception as exc:
+    result['efi_error'] = type(exc).__name__
+result['efi_command'] = commands[-1]
+class Sentinel(Exception):
+    pass
+def capture_nm(args, **kwargs):
+    raise Sentinel(str(args[1]))
+subprocess.check_output = capture_nm
+shutil.which = lambda name: 'nm'
+try:
+    trace_ipc.check_trace('ctxrcvearly', 19200000)
+except Sentinel as exc:
+    result['nm_path'] = str(exc)
+print('RESULT_JSON:' + json.dumps(result))
+'''
+        payload = run_driver(self, root, 'import contextlib\n' + driver, cwd=decoy,
+                             env={'DECOY': str(decoy)})
+        self.assertIn('EL1 trap OK 0x10', payload['printed'])
+        self.assertEqual(payload['commands'][0][-2:],
+                         ['-kernel', str(root / 'out/virt/trap.bin')])
+        self.assertEqual(payload['trace_command'][-2:],
+                         ['-kernel', str(root / 'out/virt/trap.bin')])
+        self.assertIn(payload['trace_path'], payload['trace_command'])
+        efi_command = payload['efi_command']
+        self.assertIn('-bios', efi_command)
+        self.assertEqual(efi_command[efi_command.index('-bios') + 1], '/external/fw.fd')
+        self.assertIn('-L', efi_command)
+        self.assertEqual(efi_command[efi_command.index('-L') + 1], '/opt/bios')
+        self.assertEqual(efi_command[-2:], ['-kernel', str(root / 'out/c2q.efi')])
+        self.assertEqual(payload['nm_path'], str(root / 'out/virt/ctxrcvearly.elf'))
+        self.assertTrue((root / 'out/trap-512.log').exists())
+        self.assertFalse((decoy / 'out/trap-512.log').exists())
+        self.assertEqual((decoy / 'out/virt/trap.bin').read_bytes(),
+                         b'decoy without breakpoint')
+        self.assertEqual((decoy / 'out/virt/ctxrcvearly.elf').read_bytes(), b'decoy elf')
+
+    def test_dependency_isolation_on_records(self):
+        root = self.make_copy()
+        bm = load_manifest(root)
+        normal = list(bm.EARLY_NORMAL_BINS)
+        smp = sorted(bm.SMP_TARGETS)
+        cold = sorted(bm.COLD_TARGETS)
+        self.assertEqual((len(normal), len(smp), len(cold)), (8, 27, 98))
+        adt = root / bm.ADT
+        saved = adt.read_bytes()
+        adt.write_bytes(b'replaced adt')
+        self.assertEqual(len(bm.require(normal)), 8)
+        self.assertEqual(len(bm.require(smp)), 27)
+        self.assertEqual(set(bm.require([bm.EFI])), {bm.EFI})
+        for target in cold:
+            with self.subTest(target=target):
+                exc = catch_stale(bm, [target])
+                self.assertTrue(any(line.startswith('cold: ' + bm.ADT + ' changed (recorded ')
+                                    for line in problem_lines(exc)), problem_lines(exc))
+        for target in (bm.EARLY_UPSTREAM, bm.EARLY_XNU):
+            exc = catch_stale(bm, [target])
+            self.assertTrue(any(line.startswith('early: ' + bm.ADT + ' changed (recorded ')
+                                for line in problem_lines(exc)))
+        adt.unlink()
+        self.assertEqual(len(bm.require(normal)), 8)
+        self.assertEqual(len(bm.require(smp)), 27)
+        self.assertEqual(set(bm.require([bm.EFI])), {bm.EFI})
+        for target in cold[:10] + cold[-5:]:
+            with self.subTest(missing=target):
+                exc = catch_stale(bm, [target])
+                self.assertIn('cold: ' + bm.ADT + ' missing', problem_lines(exc))
+        for target in (bm.EARLY_UPSTREAM, bm.EARLY_XNU):
+            exc = catch_stale(bm, [target])
+            self.assertIn('early: ' + bm.ADT + ' missing', problem_lines(exc))
+        adt.write_bytes(saved)
+        self.assertEqual(len(bm.require(cold)), 98)
+        obj = root / 'out/xnu-objects/start.o'
+        saved_obj = obj.read_bytes()
+        obj.write_bytes(b'other configuration')
+        self.assertEqual(set(bm.require([bm.EARLY_XNU])), {bm.EARLY_XNU})
+        self.assertEqual(len(bm.require(normal)), 8)
+        self.assertEqual(set(bm.require([bm.EFI])), {bm.EFI})
+        self.assertEqual(set(bm.require([bm.EARLY_UPSTREAM])), {bm.EARLY_UPSTREAM})
+        for target in ('out/virt/cold.elf', 'out/virt/smp2.elf'):
+            with self.subTest(object_target=target):
+                exc = catch_stale(bm, [target])
+                joined = ' '.join(problem_lines(exc))
+                self.assertIn('out/xnu-objects/start.o changed (recorded ', joined)
+        obj.write_bytes(saved_obj)
+        bcopy = root / 'out/xnu-objects/bcopy.o'
+        saved_bcopy = bcopy.read_bytes()
+        bcopy.write_bytes(b'other memmove object')
+        exc = catch_stale(bm, [bm.EARLY_XNU])
+        self.assertTrue(any(line.startswith(
+            'early: out/xnu-objects/bcopy.o changed (recorded ')
+            for line in problem_lines(exc)), problem_lines(exc))
+        self.assertEqual(set(bm.require([bm.EARLY_UPSTREAM])), {bm.EARLY_UPSTREAM})
+        self.assertEqual(len(bm.require(normal)), 8)
+        self.assertEqual(set(bm.require([bm.EFI])), {bm.EFI})
+        bcopy.write_bytes(saved_bcopy)
+        self.assertEqual(len(bm.require(cold)), 98)
+
+    def test_cli_scenario_orders_and_counts(self):
+        root = self.make_copy()
+        qemu_log = '''
+import json, subprocess, sys
+import build_manifest, qemu_check, xnu_smp
+log = []
+original_require = build_manifest.require
+def require(targets):
+    log.append(['require', list(targets)])
+    return original_require(targets)
+build_manifest.require = require
+def fake_boot(*args, **kwargs):
+    log.append(['boot', list(args), kwargs])
+qemu_check.boot = fake_boot
+def fake_run(*args, **kwargs):
+    log.append(['smp_run', list(args), kwargs])
+xnu_smp.run = fake_run
+args = qemu_check.build_parser().parse_args(ARGS)
+qemu_check.run(args)
+print('RESULT_JSON:' + json.dumps({'log': log}))
+'''
+        def invoke(argv):
+            code = qemu_log.replace('ARGS', repr(list(argv)))
+            return run_driver(self, root, code)['log']
+
+        log = invoke([])
+        self.assertEqual(len(log), 12)
+        self.assertEqual(log[0][0], 'require')
+        self.assertEqual(log[0][1], list(log[0][1]))
+        boots = log[1:]
+        self.assertEqual(log[1][2], {'mib': 512, 'trap': True})
+        expected_tail = [
+            (512, {'mib': 512, 'trap': True}),
+            (512, {'mib': 512, 'split': True}),
+            (512, {'mib': 512, 'badargs': True}),
+            (6144, {'mib': 6144}),
+            (512, {'mib': 512, 'fault': 'ro'}),
+            (512, {'mib': 512, 'fault': 'gap'}),
+            (512, {'mib': 512, 'fault': 'xn'}),
+            (512, {'mib': 512}),
+            (512, {'mib': 512, 'efi': '/usr/share/qemu-efi-aarch64/QEMU_EFI.fd',
+                   'display': True, 'bios_dir': None}),
+            (768, {'mib': 768}),
+            (768, {'mib': 768, 'efi': '/usr/share/qemu-efi-aarch64/QEMU_EFI.fd',
+                   'display': False, 'bios_dir': None}),
+        ]
+        self.assertEqual([(entry[1], entry[2]) for entry in boots],
+                         [([], kwargs) for _mib, kwargs in expected_tail])
+        self.assertEqual(log[0][1], [
+            'out/virt/trap.bin', 'out/virt/split.bin', 'out/virt/badargs.bin',
+            'out/virt/high.bin', 'out/virt/ro.bin', 'out/virt/gap.bin', 'out/virt/xn.bin',
+            'out/virt/virt.bin', 'out/c2q.efi'])
+
+        counts = {'--queue': 17, '--identify': 17, '--platform': 13, '--cold': 13,
+                  '--xnu': 13, '--upstream': 12, '--timer': 15}
+        for flag, total in counts.items():
+            with self.subTest(flag=flag):
+                log = invoke([flag])
+                self.assertEqual(log[0][0], 'require')
+                self.assertEqual(len(log) - 1, total)  # require + boots (no smp run)
+                self.assertFalse(any(entry[0] == 'smp_run' for entry in log))
+
+        log = invoke(['--context'])
+        self.assertEqual(log[0][0], 'require')
+        self.assertEqual(log[0][1][:27], xnu_smp_images())
+        self.assertEqual(len(log[0][1]), 119)
+        self.assertEqual(log[1], ['smp_run', [], {}])
+        self.assertEqual(len(log) - 2, 177)
+        self.assertEqual(sum(1 for entry in log if entry[0] == 'boot'), 177)
+
+        log = invoke(['--xnu', '--cold', '--platform', '--identify', '--timer', '--queue',
+                      '--context'])
+        self.assertEqual(log[0][0], 'require')
+        self.assertEqual(len(log[0][1]), 136)
+        self.assertEqual(log[1], ['smp_run', [], {}])
+        self.assertEqual(sum(1 for entry in log if entry[0] == 'boot'), 199)
+        self.assertEqual(len(log) - 2, 199)
+        self.assertIn('out/virt/xnu.bin', log[0][1])
+        self.assertIn('out/virt/upstream.bin', log[0][1])
+        self.assertIn('out/c2q.efi', log[0][1])
+
+        smp_driver = '''
+import json
+import build_manifest, xnu_smp
+log = []
+original_require = build_manifest.require
+def require(targets):
+    log.append(['require', list(targets)])
+    return original_require(targets)
+xnu_smp.build_manifest.require = require
+def fake_boot(*args, **kwargs):
+    log.append(['boot', list(args), kwargs])
+xnu_smp.boot = fake_boot
+xnu_smp.run()
+print('RESULT_JSON:' + json.dumps({'log': log}))
+'''
+        payload = run_driver(self, root, smp_driver)
+        self.assertEqual(payload['log'][0][0], 'require')
+        self.assertEqual(payload['log'][0][1], xnu_smp_images())
+        boots = payload['log'][1:]
+        self.assertEqual(len(boots), 108)
+        self.assertEqual(boots[0][1], [2, 'hvc', 62500000, False])
+        self.assertEqual(boots[1][2], {'migrate': True})
+        self.assertEqual(boots[8][2], {'hotplug': True})
+        self.assertEqual(boots[-1][1], [8, 'smc', 19200000, False])
+        self.assertEqual(boots[-1][2], {'hotplug': True})
+
+        ipc_driver = '''
+import json
+import trace_ipc
+log = []
+original_require = trace_ipc.build_manifest.require
+def require(targets):
+    log.append(['require', list(targets)])
+    return original_require(targets)
+trace_ipc.build_manifest.require = require
+def fake_check(case, hz):
+    log.append(['check', case, hz])
+trace_ipc.check_trace = fake_check
+trace_ipc.run()
+print('RESULT_JSON:' + json.dumps({'log': log}))
+'''
+        payload = run_driver(self, root, ipc_driver)
+        self.assertEqual(len(payload['log'][0][1]), 36)
+        self.assertEqual(len(set(payload['log'][0][1])), 36)
+        checks = payload['log'][1:]
+        self.assertEqual(len(checks), 72)
+        self.assertEqual(checks[0], ['check', 'ctxrcvearly', 62500000])
+        self.assertEqual(checks[1], ['check', 'ctxrcvearly', 19200000])
+        self.assertEqual(checks[-1], ['check', 'ctxurgentirq', 19200000])
+
+    def test_boot_argument_tuples_preserved(self):
+        root = self.make_copy()
+        driver = '''
+import contextlib, io, json, os, subprocess
+import qemu_check
+commands = []
+class FakeChild:
+    def __init__(self, cmd, **kwargs):
+        commands.append([str(part) for part in cmd])
+        r, w = os.pipe()
+        os.write(w, b'GOP unavailable\\n')
+        os.close(w)
+        self.stdout = os.fdopen(r, 'rb', buffering=0)
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self.stdout.close()
+    def poll(self):
+        return 0
+    def terminate(self):
+        pass
+    def wait(self, timeout=None):
+        return 0
+    def kill(self):
+        pass
+subprocess.Popen = FakeChild
+def scenario(call):
+    before = len(commands)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            call()
+    except ValueError:
+        pass
+    return commands[before] if len(commands) > before else None
+result = {
+    'default': scenario(lambda: qemu_check.boot(512)),
+    'high': scenario(lambda: qemu_check.boot(6144)),
+    'split': scenario(lambda: qemu_check.boot(512, split=True)),
+    'badargs': scenario(lambda: qemu_check.boot(512, badargs=True)),
+    'upstream': scenario(lambda: qemu_check.boot(512, upstream=True)),
+    'xnu': scenario(lambda: qemu_check.boot(512, xnu=True)),
+    'ro': scenario(lambda: qemu_check.boot(512, fault='ro')),
+}
+print('RESULT_JSON:' + json.dumps(result))
+'''
+        payload = run_driver(self, root, driver)
+        base = ['qemu-system-aarch64', '-machine', 'virt,acpi=off', '-cpu', 'cortex-a72',
+                '-m', '512', '-nic', 'none', '-nographic', '-monitor', 'none', '-no-reboot']
+        for name, kernel in (('default', 'out/virt/virt.bin'),
+                             ('split', 'out/virt/split.bin'),
+                             ('badargs', 'out/virt/badargs.bin'),
+                             ('upstream', 'out/virt/upstream.bin'),
+                             ('xnu', 'out/virt/xnu.bin'),
+                             ('ro', 'out/virt/ro.bin')):
+            with self.subTest(name=name):
+                self.assertEqual(payload[name],
+                                 base + ['-kernel', str(root / kernel)])
+        self.assertEqual(payload['high'],
+                         ['qemu-system-aarch64', '-machine', 'virt,acpi=off', '-cpu',
+                          'cortex-a72', '-m', '6144', '-nic', 'none', '-nographic',
+                          '-monitor', 'none', '-no-reboot', '-kernel',
+                          str(root / 'out/virt/high.bin')])
+
+
+def xnu_smp_images():
+    return ['out/virt/%s%d.elf' % (kind, count)
+            for count in (2, 4, 8)
+            for kind in ('smp', 'migrate', 'parallel', 'timeslice', 'stream', 'smpwait',
+                         'interlock', 'rearm', 'hotplug')]

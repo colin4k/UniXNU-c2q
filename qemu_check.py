@@ -1,16 +1,20 @@
 """Boot freestanding and EFI probes separately on QEMU virt, without disks or network."""
 import argparse
+import build_manifest
 import xnu_timer
 import xnu_queue
 import xnu_context
 import os
 import re
 import subprocess
+import sys
 import time
 import selectors
 from pathlib import Path
 from check_map import check
 from xnu_identify import SAMPLES, verify as verify_identify
+
+ROOT = Path(__file__).resolve().parent
 
 
 # ESR_EL1 and FAR_EL1 for a synchronous exception at the current EL.
@@ -28,22 +32,13 @@ def verify_abort(label, text):
         raise ValueError('Unexpected MMU exception: ' + text[-400:])
 
 
-def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None, badargs=False, upstream=False, xnu=False, cold=None, timer_hz=None, *, trace=None):
-    if sum(map(bool, (efi, trap, split, fault, badargs, upstream, xnu, cold))) > 1 or (fault and fault not in FAULTS):
-        raise ValueError('Invalid QEMU scenario')
+def profile(mib, efi=None, display=False, trap=False, split=False, fault=None, badargs=False,
+            upstream=False, xnu=False, cold=None, **_):
+    """Return the report label and repository-relative image for a scenario."""
     label = 'virt' if not efi else 'ramfb' if display else 'headless'
-    context = cold in xnu_context.CASES
-    queue = context or cold in xnu_queue.CASES
-    timer = queue or cold in xnu_timer.CASES
-    if (timer and timer_hz not in xnu_timer.RATES) or (not timer and timer_hz is not None):
-        raise ValueError('Invalid QEMU counter selection')
     if cold is not None:
-        if cold not in ('cold','coldfault','platform','platformempty',*SAMPLES,*xnu_timer.CASES,*xnu_queue.CASES,*xnu_context.CASES) or mib!=512:
-            raise ValueError('Unknown XNU cold scenario')
         label = cold
     if upstream or xnu:
-        if mib!=512:
-            raise ValueError("The mock ADT requires 512 MiB")
         label = "xnu" if xnu else "upstream"
     if badargs:
         label = "badargs"
@@ -56,6 +51,32 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
         label = 'split'
     if trap:
         label = 'trap'
+    if efi:
+        target = 'out/c2q.efi'
+    elif cold is not None:
+        target = 'out/virt/'+label+'.elf'
+    else:
+        target = 'out/virt/'+label+'.bin'
+    return label, target
+
+
+def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, fault=None, badargs=False, upstream=False, xnu=False, cold=None, timer_hz=None, *, trace=None):
+    if sum(map(bool, (efi, trap, split, fault, badargs, upstream, xnu, cold))) > 1 or (fault and fault not in FAULTS):
+        raise ValueError('Invalid QEMU scenario')
+    context = cold in xnu_context.CASES
+    queue = context or cold in xnu_queue.CASES
+    timer = queue or cold in xnu_timer.CASES
+    if (timer and timer_hz not in xnu_timer.RATES) or (not timer and timer_hz is not None):
+        raise ValueError('Invalid QEMU counter selection')
+    if cold is not None:
+        if cold not in ('cold','coldfault','platform','platformempty',*SAMPLES,*xnu_timer.CASES,*xnu_queue.CASES,*xnu_context.CASES) or mib!=512:
+            raise ValueError('Unknown XNU cold scenario')
+    if upstream or xnu:
+        if mib!=512:
+            raise ValueError("The mock ADT requires 512 MiB")
+    label, target = profile(mib, efi=efi, display=display, trap=trap, split=split, fault=fault,
+                            badargs=badargs, upstream=upstream, xnu=xnu, cold=cold)
+    image = build_manifest.require([target])[target]
     command = ['qemu-system-aarch64','-machine','virt,acpi=off','-cpu','cortex-a72',
                '-m',str(mib),'-nic','none','-nographic','-monitor','none','-no-reboot']
     if bios_dir:
@@ -71,13 +92,13 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
         path,filters = trace
         command.extend(['-d','exec,nochain','-dfilter',filters,'-D',str(path)])
     if efi:
-        command.extend(['-bios',efi,'-kernel','out/c2q.efi'])
+        command.extend(['-bios',efi,'-kernel',str(image)])
         if display:
             command.extend(['-device','ramfb'])
     elif cold:
-        command.extend(['-kernel',f'out/virt/{label}.elf'])
+        command.extend(['-kernel',str(image)])
     else:
-        command.extend(['-kernel',f'out/virt/{label}.bin'])
+        command.extend(['-kernel',str(image)])
     end = b'VIRT END' if not efi else b'bytes=' if display else b'GOP unavailable'
     if trap or fault:
         end = b'FAULT END'
@@ -113,7 +134,7 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
                     child.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     child.kill()
-            Path(f'out/{label}-{mib}.log').write_bytes(log)
+            (ROOT/f'out/{label}-{mib}.log').write_bytes(log)
     text = log.decode(errors='replace').replace('\r','')
     if context:
         xnu_context.verify(text,cold,timer_hz)
@@ -147,7 +168,7 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
             raise ValueError(text[-400:])
         offset = int(m[1], 16)
         brk = (0xd4200000 | (0xc2 << 5)).to_bytes(4, 'little')
-        if offset % 4 or Path('out/virt/trap.bin').read_bytes()[offset:offset+4] != brk:
+        if offset % 4 or image.read_bytes()[offset:offset+4] != brk:
             raise ValueError('ELR does not identify the test BRK')
         print('EL1 trap OK', hex(offset))
         return
@@ -180,7 +201,57 @@ def boot(mib, efi=None, display=False, bios_dir=None, trap=False, split=False, f
     print(label, mib, 'MiB OK')
 
 
-if __name__ == '__main__':
+def scenarios(args):
+    """List every boot() call for one command line, in execution order."""
+    items = []
+    if args.context:
+        for rate in xnu_timer.RATES:
+            for case in xnu_context.CASES:
+                items.append(dict(mib=512, cold=case, timer_hz=rate))
+    if args.queue:
+        for rate in xnu_timer.RATES:
+            for case in xnu_queue.CASES:
+                items.append(dict(mib=512, cold=case, timer_hz=rate))
+    if args.timer:
+        for rate in xnu_timer.RATES:
+            for case in xnu_timer.CASES:
+                items.append(dict(mib=512, cold=case, timer_hz=rate))
+    if args.identify:
+        for sample in SAMPLES:
+            items.append(dict(mib=512, cold=sample))
+    if args.platform:
+        items.append(dict(mib=512, cold='platform'))
+        items.append(dict(mib=512, cold='platformempty'))
+    if args.cold:
+        items.append(dict(mib=512, cold='cold'))
+        items.append(dict(mib=512, cold='coldfault'))
+    if args.xnu:
+        items.append(dict(mib=512, xnu=True))
+    if args.upstream or args.xnu:
+        items.append(dict(mib=512, upstream=True))
+    items.append(dict(mib=512, trap=True))
+    items.append(dict(mib=512, split=True))
+    items.append(dict(mib=512, badargs=True))
+    items.append(dict(mib=6144))
+    for case in FAULTS:
+        items.append(dict(mib=512, fault=case))
+    for size in (512,768):
+        items.append(dict(mib=size))
+        items.append(dict(mib=size, efi=args.efi, display=size==512, bios_dir=args.bios_dir))
+    return items
+
+
+def targets(items):
+    result = []
+    for item in items:
+        target = profile(**item)[1]
+        if target not in result:
+            result.append(target)
+    return result
+
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--efi', default=os.getenv('QEMU_EFI','/usr/share/qemu-efi-aarch64/QEMU_EFI.fd'))
     parser.add_argument('--bios-dir')
@@ -192,40 +263,28 @@ if __name__ == '__main__':
     parser.add_argument('--timer',action='store_true',help='exercise XNU native timer with GICv3')
     parser.add_argument('--queue',action='store_true',help='exercise XNU callouts and running timers')
     parser.add_argument('--context',action='store_true',help='exercise XNU context switching, ASTs and SMP probes')
-    args = parser.parse_args()
-    if args.context:
-        import xnu_smp
-        xnu_smp.run()
-        for rate in xnu_timer.RATES:
-            for case in xnu_context.CASES:
-                boot(512,cold=case,timer_hz=rate)
-    if args.queue:
-        for rate in xnu_timer.RATES:
-            for case in xnu_queue.CASES:
-                boot(512,cold=case,timer_hz=rate)
-    if args.timer:
-        for rate in xnu_timer.RATES:
-            for case in xnu_timer.CASES:
-                boot(512,cold=case,timer_hz=rate)
-    if args.identify:
-        for sample in SAMPLES:
-            boot(512,cold=sample)
-    if args.platform:
-        boot(512,cold='platform')
-        boot(512,cold='platformempty')
-    if args.cold:
-        boot(512,cold='cold')
-        boot(512,cold='coldfault')
-    if args.xnu:
-        boot(512, xnu=True)
-    if args.upstream or args.xnu:
-        boot(512, upstream=True)
-    boot(512, trap=True)
-    boot(512, split=True)
-    boot(512, badargs=True)
-    boot(6144)
-    for case in FAULTS:
-        boot(512, fault=case)
-    for size in (512,768):
-        boot(size)
-        boot(size,args.efi,size==512,args.bios_dir)
+    return parser
+
+
+def run(args):
+    items = scenarios(args)
+    todo = targets(items)
+    try:
+        smp_images = []
+        if args.context:
+            import xnu_smp
+            smp_images = xnu_smp.images()
+            todo = smp_images + [target for target in todo if target not in smp_images]
+        build_manifest.require(todo)
+        if args.context:
+            import xnu_smp
+            xnu_smp.run()
+        for item in items:
+            boot(**item)
+    except build_manifest.StaleBuild as exc:
+        print(exc,file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    run(build_parser().parse_args())

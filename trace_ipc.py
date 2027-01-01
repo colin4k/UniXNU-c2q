@@ -4,8 +4,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
+import build_manifest
 from qemu_check import boot
 from xnu_cold import RAM
 from xnu_context import CHAIN, CONTENTION, DUAL, IRQ_CONTENTION, IRQ_IPC, TIMED_IPC
@@ -161,7 +163,8 @@ def entry_points(elf):
 
 
 def check_trace(case,hz):
-    points = entry_points(Path('out/virt')/(case+'.elf'))
+    target = 'out/virt/'+case+'.elf'
+    points = entry_points(build_manifest.require([target])[target])
     filters = ','.join(f'{pc:#x}..{pc+3:#x}' for pc in sorted(points))
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder)/'exec.log'
@@ -191,7 +194,19 @@ def check_trace(case,hz):
     print(case,hz,'timer and IPC trace OK')
 
 
-if __name__ == '__main__':
-    for case in TIMED_IPC + IRQ_IPC + DUAL + CHAIN + CONTENTION + IRQ_CONTENTION:
-        for hz in RATES:
+CASES = TIMED_IPC + IRQ_IPC + DUAL + CHAIN + CONTENTION + IRQ_CONTENTION
+
+
+def run(rates=RATES):
+    build_manifest.require(['out/virt/'+case+'.elf' for case in CASES])
+    for case in CASES:
+        for hz in rates:
             check_trace(case,hz)
+
+
+if __name__ == '__main__':
+    try:
+        run()
+    except build_manifest.StaleBuild as exc:
+        print(exc,file=sys.stderr)
+        sys.exit(1)
