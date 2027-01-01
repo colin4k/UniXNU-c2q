@@ -3940,6 +3940,126 @@ class ManifestDiagnostics(ManifestTestCase):
                 self.assertNotIn(root_text, str(exc))
                 self.assertNotIn(rel, str(exc))
 
+    def test_common_repository_directory_names_do_not_hide_diagnostics(self):
+        """Root directory names like early or sources are ordinary path text."""
+        def named_root(name):
+            base = Path(tempfile.mkdtemp(prefix='bm-dir-')).resolve()
+            self.addCleanup(shutil.rmtree, base, True)
+            root = base / name
+            shutil.copytree(records_template(), root, dirs_exist_ok=True)
+            return root, load_manifest(root)
+
+        fixed_reasons = (
+            'missing',
+            'unreadable',
+            'changed (recorded aaaaaaaaaaaa, found bbbbbbbbbbbb)',
+            'depends on stale sources',
+            'requires --entry (found none)',
+            'changed during build (recorded aaaaaaaaaaaa, found bbbbbbbbbbbb)',
+        )
+        for name in ('early', 'patches', 'drivers', 'manifest', 'sources'):
+            with self.subTest(repository=name):
+                root, bm = named_root(name)
+                for path in ('build.sh', 'early/build.sh', 'early/virt.c',
+                             'out/manifest/early.json', 'patches/xnu/before-os.series',
+                             'drivers/serial@0.c', 'dts/board+2.dtsi', 'out/c2q.efi'):
+                    self.assertTrue(bm._display_path(path, root), (name, path))
+                for reason in fixed_reasons:
+                    self.assertTrue(bm._displayable(reason, root), (name, reason))
+
+                board = root / 'board.toml'
+                saved_board = board.read_bytes()
+                changed_board = saved_board + b'\n# changed\n'
+                board.write_bytes(changed_board)
+                exc = catch_stale(bm, [SPEC_ADT])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER,
+                    ['sources: board.toml changed (recorded %s, found %s)' % (
+                        digest(saved_board)[:12], digest(changed_board)[:12])],
+                    ['python3 diagnostic_sources.py']))
+                board.unlink()
+                exc = catch_stale(bm, [SPEC_ADT])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER, ['sources: board.toml missing'],
+                    ['python3 diagnostic_sources.py']))
+                board.write_bytes(saved_board)
+                self.assertEqual(set(bm.require([SPEC_ADT])), {SPEC_ADT})
+
+                virt = root / 'early/virt.c'
+                saved_virt = virt.read_bytes()
+                changed_virt = saved_virt + b'\n// changed\n'
+                virt.write_bytes(changed_virt)
+                exc = catch_stale(bm, ['out/virt/virt.bin'])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER,
+                    ['early: early/virt.c changed (recorded %s, found %s)' % (
+                        digest(saved_virt)[:12], digest(changed_virt)[:12])],
+                    ['sh early/build.sh']))
+                virt.write_bytes(saved_virt)
+
+                probe = root / 'probe.zig'
+                saved_probe = probe.read_bytes()
+                probe.unlink()
+                exc = catch_stale(bm, [SPEC_EFI])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER, ['efi: probe.zig missing'], ['sh build.sh']))
+                probe.write_bytes(saved_probe)
+
+                board.write_bytes(changed_board)
+                exc = catch_stale(bm, ['out/virt/cold.elf'])
+                lines = problem_lines(exc)
+                self.assertIn('sources: board.toml changed (recorded %s, found %s)' % (
+                    digest(saved_board)[:12], digest(changed_board)[:12]), lines)
+                self.assertIn('cold: out/integration/mock.adt depends on stale sources',
+                              lines)
+                board.write_bytes(saved_board)
+                self.assertEqual(set(bm.require([SPEC_EFI])), {SPEC_EFI})
+
+                cold_s = root / 'early/cold.S'
+                saved_cold = cold_s.read_bytes()
+                cold_s.unlink()
+                os.mkfifo(cold_s)
+                exc = catch_stale(bm, ['out/virt/virt.bin'])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER, ['early: early/cold.S unreadable'],
+                    ['sh early/build.sh']))
+                cold_s.unlink()
+                cold_s.write_bytes(saved_cold)
+
+                raw = {key: False for key in SPEC_OPTION_KEYS['cold']}
+                raw['platform'] = True
+                bm.begin('cold', raw)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bm.finish('cold', spec_outputs(
+                        'cold', spec_normalize('cold', raw, promote=True)))
+                exc = catch_stale(bm, ['out/virt/ctxpair.elf'])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER,
+                    ['cold: out/virt/ctxpair.elf requires --context (found --platform)'],
+                    ['python3 xnu_cold.py --context']))
+
+        # A single-level repository root such as /build keeps normal names.
+        _, bm = self.fresh_records()
+        synthetic = Path('/build')
+        for path in ('build.sh', 'early/build.sh', 'early/virt.c',
+                     'out/manifest/early.json'):
+            self.assertTrue(bm._display_path(path, synthetic), path)
+        for reason in fixed_reasons:
+            self.assertTrue(bm._displayable(reason, synthetic), reason)
+        for text in ('/build/leak.c', 'generated: /build/leak.c',
+                     '/sources/leak.c', 'early/x\u2028leak.c', 'early/line\nbreak.c'):
+            self.assertFalse(bm._displayable(text, synthetic), text)
+        for name in ('early', 'patches', 'drivers', 'manifest', 'sources'):
+            root, bm = named_root(name)
+            root_text = str(root)
+            self.assertFalse(bm._displayable(root_text + '/leak.c', root), name)
+            self.assertFalse(bm._displayable(root_text.lstrip('/') + '/leak.c', root), name)
+            self.assertFalse(bm._displayable('generated: ' + root_text + '/leak.c', root),
+                             name)
+            self.assertFalse(bm._displayable('early/x\u2028leak.c', root), name)
+            self.assertFalse(bm._displayable('early/a /b.c', root), name)
+            self.assertFalse(bm._displayable('early/file:/tmp/x.c', root), name)
+
     def test_exception_text_is_never_spliced_into_diagnostics(self):
         root, bm = self.fresh_records()
         secret = str(root) + '/secret-abs/leak'

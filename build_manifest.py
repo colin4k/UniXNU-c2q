@@ -397,15 +397,31 @@ _ABSOLUTE_FRAGMENT = re.compile(r'(?:^|[\s:=,;()\[\]{}"\'<>|/])/')
 _DRIVE_FRAGMENT = re.compile(r'(?:^|[\s:=,;()\[\]{}"\'<>|/])[A-Za-z]:[\\/]')
 
 
+def _root_sequence(text, root):
+    """True when text shows every repository-root component as a path sequence.
+
+    At least two complete components are required, so ordinary names equal to
+    a single root component such as /build, /early or /sources stay visible.
+    """
+    parts = [part for part in str(root).split('/') if part]
+    if len(parts) < 2:
+        return False
+    pieces = text.split('/')
+    width = len(parts)
+    return any(pieces[index:index + width] == parts
+               for index in range(len(pieces) - width + 1))
+
+
 def _displayable(text, root=None):
     """Single check applied to external text before it enters a diagnostic.
 
     Record validity never depends on this decision: it only answers whether
     the text may be echoed unchanged in a diagnostic or exception.  Text with
-    control, format or Unicode line separator characters, text that contains
-    the repository root text or an embedded absolute path, and text that
-    cannot be encoded as UTF-8 is not displayed; callers then report the
-    record path and a fixed reason and still reject or allow as usual.
+    control, format or Unicode line separator characters, text that shows the
+    repository root as its full component sequence or an embedded absolute
+    path, and text that cannot be encoded as UTF-8 is not displayed; callers
+    then report the record path and a fixed reason and still reject or allow
+    as usual.
     """
     if not isinstance(text, str) or not text:
         return False
@@ -417,10 +433,8 @@ def _displayable(text, root=None):
         category = unicodedata.category(char)
         if category[0] == 'C' or category in ('Zl', 'Zp'):
             return False
-    base = str(ROOT if root is None else Path(root))
-    for fragment in (base, base.lstrip('/'), Path(base).name):
-        if len(fragment) > 3 and fragment in text:
-            return False
+    if _root_sequence(text, ROOT if root is None else Path(root)):
+        return False
     return _ABSOLUTE_FRAGMENT.search(text) is None and \
         _DRIVE_FRAGMENT.search(text) is None
 
