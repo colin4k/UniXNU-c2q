@@ -290,11 +290,20 @@ def migration_order(count):
 
 def trace_events(text,points):
     events = []
-    for line in text.splitlines():
+    lines = text.splitlines()
+    for j,line in enumerate(lines):
         if match := re.match(r'Taking exception \d+ \[IRQ\] on CPU (\d+)',line):
             events.append((int(match[1]),'IRQ'))
-        elif match := re.match(r'Trace (\d+): .*?\[[0-9a-fA-F]+/([0-9a-fA-F]+)/',line):
-            events.append((int(match[1]),points.get(int(match[2],16))))
+        elif match := re.match(r'Trace (\d+): (\S+).*?\[[0-9a-fA-F]+/([0-9a-fA-F]+)/',line):
+            # QEMU logs a translation block before attempting to enter it.
+            # A stop marker has no CPU ID. Only pair adjacent lines with
+            # matching host block and guest PC. Never deduplicate retries.
+            if j+1<len(lines) and lines[j+1].startswith('Stopped execution of TB chain before '):
+                stop=re.match(r'Stopped execution of TB chain before (0x[0-9a-fA-F]+) \[([0-9a-fA-F]+)\]',
+                              lines[j+1])
+                if stop and stop[1]==match[2] and int(stop[2],16)==int(match[3],16):
+                    continue
+            events.append((int(match[1]),points.get(int(match[3],16))))
     return events
 
 

@@ -248,6 +248,22 @@ class Hotplug(unittest.TestCase):
                 with self.subTest(k=k,fn=fn),self.assertRaises(ValueError):
                     hp.verify_trace(data,2,bad)
 
+    def test_aborted_translation_block(self):
+        points={0x40084ca4:'seed_callback',0x40086298:'hp_ticket'}
+        attempt='Trace 0: 0x1780 [00004000/0000000040084ca4/00000021/ff028200] seed_callback'
+        stop='Stopped execution of TB chain before 0x1780 [0000000040084ca4] seed_callback'
+        peer='Trace 3: 0x2680 [00004000/0000000040086298/00000021/ff028200] hp_ticket'
+        def parse(*lines):
+            return smp.trace_events('\n'.join(lines),points)
+        first=(0,'seed_callback')
+        other=(3,'hp_ticket')
+        self.assertEqual(parse(attempt,stop,peer,attempt),[other,first])
+        self.assertEqual(parse(attempt,attempt),[first,first])
+        self.assertEqual(parse(attempt,peer,stop,attempt),[first,other,first])
+        self.assertEqual(parse(attempt,stop.replace('1780','2780'),attempt),[first,first])
+        self.assertEqual(parse(attempt,stop.replace('4ca4','4ca8'),attempt),[first,first])
+        self.assertEqual(parse(attempt,stop),[])
+
     def test_wrong_profile(self):
         with self.assertRaises(ValueError):
             smp.boot(2,'smc',rearm=True,hotplug=True)
