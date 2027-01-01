@@ -15,6 +15,7 @@ import re
 import stat
 import sys
 import tempfile
+import unicodedata
 
 SCHEMA_VERSION = 1
 ROOT = Path(__file__).resolve().parent
@@ -228,13 +229,7 @@ class _Scan:
             raw = set(self._early_problems) | set(self._source_problems)
         else:
             raw = set(self._early_problems)
-        result = set()
-        for rel, reason in raw:
-            if _valid_path(rel):
-                result.add((rel, reason))
-            else:
-                result.add((_record_rel(stage), 'invalid value inputs'))
-        return tuple(sorted(result))
+        return tuple(sorted(raw))
 
     def early(self):
         if self._early is None:
@@ -344,17 +339,6 @@ def module_files(modules):
     return sorted(name + '.py' for name in modules)
 
 
-FIXED_INPUTS = {
-    'sources': frozenset(SOURCE_ROOT_FILES + SOURCE_OPTIONAL_FILES + tuple(module_files(Q_MODULES))),
-    'cold': frozenset(tuple(module_files(P_MODULES)) + (ADT,) + O2),
-    'smp': frozenset(tuple(module_files(P_MODULES)) + O2),
-    'early': frozenset((ADT, OBJECTS + 'bcopy.o', 'xnu_objects.py')),
-    'efi': frozenset(EFI_INPUTS),
-}
-OUTPUT_RE = re.compile(r'out/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
-RECORDED_PART_RE = re.compile(r'[A-Za-z0-9_.-]+')
-
-
 def expected_inputs(stage, options, root=ROOT, session=None):
     session = session or _Scan(root)
     mode = options.get('mode') if stage == 'early' else None
@@ -409,85 +393,71 @@ def _target_stage_table():
 TARGET_STAGE = _target_stage_table()
 
 
-def _safe_text(value):
+_ABSOLUTE_FRAGMENT = re.compile(r'(?:^|[\s:=,;()\[\]{}"\'<>|/])/')
+_DRIVE_FRAGMENT = re.compile(r'(?:^|[\s:=,;()\[\]{}"\'<>|/])[A-Za-z]:[\\/]')
+
+
+def _displayable(text, root=None):
     """Single check applied to external text before it enters a diagnostic.
 
-    Record and staged-record keys and values, scanned names, command-line
-    arguments, exception details and field names all pass through this check.
-    Control characters (including newlines), absolute paths, parent directory
-    components and text that cannot be encoded as UTF-8 are rejected so callers
-    report the record path and a fixed reason instead of echoing the original.
+    Record validity never depends on this decision: it only answers whether
+    the text may be echoed unchanged in a diagnostic or exception.  Text with
+    control, format or Unicode line separator characters, text that contains
+    the repository root text or an embedded absolute path, and text that
+    cannot be encoded as UTF-8 is not displayed; callers then report the
+    record path and a fixed reason and still reject or allow as usual.
     """
-    if not isinstance(value, str) or not value:
-        return None
+    if not isinstance(text, str) or not text:
+        return False
     try:
-        value.encode('utf-8')
+        text.encode('utf-8')
     except UnicodeEncodeError:
-        return None
-    for char in value:
-        code = ord(char)
-        if code < 0x20 or 0x7f <= code <= 0x9f:
-            return None
-    if value.startswith('/') or re.match(r'^[A-Za-z]:', value):
-        return None
-    if any(part == '..' for part in value.split('/')):
-        return None
-    return value
+        return False
+    for char in text:
+        category = unicodedata.category(char)
+        if category[0] == 'C' or category in ('Zl', 'Zp'):
+            return False
+    base = str(ROOT if root is None else Path(root))
+    for fragment in (base, base.lstrip('/'), Path(base).name):
+        if len(fragment) > 3 and fragment in text:
+            return False
+    return _ABSOLUTE_FRAGMENT.search(text) is None and \
+        _DRIVE_FRAGMENT.search(text) is None
 
 
-def _token(value):
+def _token(value, root=None):
     if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,32}', value) and \
-            _safe_text(value) is not None:
+            _displayable(value, root):
         return value
     return '<invalid>'
 
 
 def _valid_path(name):
-    if _safe_text(name) is None:
+    """Spec B record key: a canonical repository-relative POSIX path.
+
+    Common name characters such as spaces, non-ASCII letters, @ and + are
+    valid.  Whether a path can be echoed in a diagnostic is decided only by
+    _displayable, so display restrictions never change record validity.
+    """
+    if not isinstance(name, str) or not name:
         return False
-    if '\\' in name:
+    try:
+        name.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    if '\x00' in name or '\\' in name:
+        return False
+    if name.startswith('/') or re.match(r'^[A-Za-z]:', name):
         return False
     parts = name.split('/')
-    if any(part in ('', '.') for part in parts):
+    if any(part in ('', '.', '..') for part in parts):
         return False
     return PurePosixPath(name).as_posix() == name
 
 
-def _legit_rel(name, folders, suffixes=None):
-    """True only for a relative path under folders made of allowed components."""
-    if not isinstance(name, str):
-        return False
-    parts = name.split('/')
-    if len(parts) < 2 or parts[0] not in folders:
-        return False
-    for part in parts[1:]:
-        if part in ('.', '..') or RECORDED_PART_RE.fullmatch(part) is None:
-            return False
-    if suffixes is not None and PurePosixPath(parts[-1]).suffix not in suffixes:
-        return False
-    return True
-
-
-def _legal_input_key(stage, name):
-    """True when a recorded input key can be a real input of this stage.
-
-    Only keys accepted here may be echoed as relative paths in diagnostics:
-    the fixed inputs of the stage, early/ sources with a registered suffix, or
-    (for sources) the specification directories and optional root files.  Any
-    other key is reported through the record path and a fixed reason.
-    """
-    if name in FIXED_INPUTS[stage]:
-        return True
-    if stage == 'efi':
-        return False
-    if _legit_rel(name, ('early',), EARLY_SUFFIXES):
-        return True
-    return stage == 'sources' and _legit_rel(name, SOURCE_SCAN_DIRS)
-
-
-def _legal_output_key(stage, name):
-    """Output keys are never echoed; only out/ paths are accepted at all."""
-    return isinstance(name, str) and OUTPUT_RE.fullmatch(name) is not None
+def _display_path(path, root):
+    """True when a recorded or scanned relative path may be shown unchanged."""
+    return _valid_path(path) and _displayable(path, root)
 
 
 def _valid_digest(value):
@@ -738,9 +708,8 @@ def _check_mapping(stage, rel, field, mapping, problems):
     if not isinstance(mapping, dict):
         problems.append((stage, rel, 'invalid value ' + field))
         return False
-    legal = _legal_input_key if field == 'inputs' else _legal_output_key
     for key, value in mapping.items():
-        if not legal(stage, key) or not _valid_digest(value):
+        if not _valid_path(key) or not _valid_digest(value):
             problems.append((stage, rel, 'invalid value ' + field))
             return False
     return True
@@ -881,7 +850,7 @@ def _selection(targets):
         if not _valid_path(name):
             raise ValueError('Invalid manifest target')
         if name not in TARGET_STAGE:
-            raise ValueError('Unknown manifest target: ' + name)
+            raise ValueError('Unknown manifest target')
         if name not in result:
             result.append(name)
     return result
@@ -965,20 +934,16 @@ def _valid_stage_outputs(stage, outputs):
     return result
 
 
-def _sorted_problems(problems):
-    """Validate and order every problem line that becomes a diagnostic."""
+def _sorted_problems(problems, root):
+    """Apply the single display check and order every diagnostic problem line."""
     cleaned = set()
     for item in problems:
         stage, path, reason = item
-        stage_text = _safe_text(stage)
-        if stage_text not in STAGE_ORDER:
-            stage_text = 'sources'
-        path_text = _safe_text(path)
-        reason_text = _safe_text(reason)
-        if path_text is None or reason_text is None:
-            cleaned.add((stage_text, _record_rel(stage_text), 'invalid value inputs'))
+        stage_text = stage if stage in STAGE_ORDER else 'sources'
+        if _display_path(path, root) and _displayable(reason, root):
+            cleaned.add((stage_text, path, reason))
         else:
-            cleaned.add((stage_text, path_text, reason_text))
+            cleaned.add((stage_text, _record_rel(stage_text), 'invalid value inputs'))
     return sorted(cleaned, key=lambda item: (STAGE_ORDER[item[0]], item[1], item[2]))
 
 
@@ -1091,7 +1056,7 @@ def require(targets):
     if sources_required and state['capability']:
         flags.add('sources')
     flags = _with_source_dependents(flags, selection)
-    ordered = _sorted_problems(problems)
+    ordered = _sorted_problems(problems, root)
     raise StaleBuild(RUN_HEADER, ordered, _commands(flags, selection))
 
 
@@ -1159,13 +1124,15 @@ def begin(stage, options):
         for item in problems:
             flags.add(item[0])
         flags = _with_source_dependents(flags, selection)
-        raise StaleBuild(BUILD_HEADER, _sorted_problems(problems), _commands(flags, selection))
+        raise StaleBuild(BUILD_HEADER, _sorted_problems(problems, root),
+                         _commands(flags, selection))
     pending = {'schema_version': SCHEMA_VERSION, 'stage': stage, 'options': normalized,
                'inputs': dict(sorted(inputs.items()))}
     try:
         _write_json(manifest_dir / (stage + '.pending.json'), pending)
     except OSError:
-        raise StaleBuild(BUILD_HEADER, _sorted_problems([(stage, record_rel, 'unreadable')]),
+        raise StaleBuild(BUILD_HEADER,
+                         _sorted_problems([(stage, record_rel, 'unreadable')], root),
                          _commands(flags | {stage}, selection))
     return normalized
 
@@ -1292,7 +1259,7 @@ def finish(stage, outputs):
         for item in problems:
             flags.add(item[0])
         flags = _with_source_dependents(flags, selection)
-        raise StaleBuild(BUILD_HEADER, _sorted_problems(problems),
+        raise StaleBuild(BUILD_HEADER, _sorted_problems(problems, root),
                          _commands(flags, selection))
     for rel in sorted(recorded):
         print('manifest %s %s %s %s' % (stage, _kind(stage, rel), rel, recorded[rel]))

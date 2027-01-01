@@ -271,13 +271,16 @@ def spec_token(value):
 
 
 def spec_valid_path(name):
-    if not isinstance(name, str) or not name or '\\' in name:
+    """Spec B record key: canonical repository-relative POSIX path.
+
+    Display restrictions are separate: text such as control characters is
+    still a valid path and is only hidden when a diagnostic is assembled.
+    """
+    if not isinstance(name, str) or not name or '\\' in name or '\x00' in name:
         return False
     try:
         name.encode('utf-8')
     except UnicodeEncodeError:
-        return False
-    if any(ord(char) < 0x20 or 0x7f <= ord(char) <= 0x9f for char in name):
         return False
     if name.startswith('/') or re.match(r'^[A-Za-z]:', name):
         return False
@@ -816,7 +819,7 @@ class ManifestTestCase(unittest.TestCase):
 
     def all_targets(self, built):
         targets = []
-        for stage in self.bm.STAGES:
+        for stage in SPEC_STAGES:
             targets.extend(built[stage][1])
         return targets
 
@@ -828,7 +831,7 @@ class ManifestTestCase(unittest.TestCase):
     def assert_rejected(self, targets, lines, commands):
         exc = self.catch(targets)
         message = str(exc)
-        self.assertTrue(message.startswith(self.bm.RUN_HEADER + '\n'), message)
+        self.assertTrue(message.startswith(SPEC_RUN_HEADER + '\n'), message)
         found = problem_lines(exc)
         for line in lines:
             self.assertIn(line, found)
@@ -878,7 +881,7 @@ class ManifestInterface(ManifestTestCase):
         for rel in targets:
             # Content and existence unchanged; mtime is not consulted.
             self.assertEqual(file_digest(self.path(rel)), before[rel][1])
-        for stage in self.bm.STAGES:
+        for stage in SPEC_STAGES:
             text = self.record_path(stage).read_text()
             self.assertNotIn(str(self.root), text)
             record = json.loads(text)
@@ -1150,7 +1153,7 @@ class ManifestInterface(ManifestTestCase):
         self.assertNotIn('early/__pycache__/cached.c',
                          json.loads((root / 'out/manifest/sources.json').read_text())['inputs'])
         targets = []
-        for stage in bm.STAGES:
+        for stage in SPEC_STAGES:
             targets.extend(built[stage][1])
         self.assertEqual(len(targets), 177)
         self.assertEqual(len(bm.require(targets)), 177)
@@ -1163,7 +1166,7 @@ class ManifestInterface(ManifestTestCase):
         for stage in ('sources', 'cold', 'smp', 'early'):
             self.assertTrue(any(line.startswith(stage + ': early/virt.c changed (recorded ')
                                 for line in lines), (stage, lines))
-        self.assertTrue(str(exc).startswith(bm.RUN_HEADER))
+        self.assertTrue(str(exc).startswith(SPEC_RUN_HEADER))
         self.assertNotIn(str(root), str(exc))
 
     @staticmethod
@@ -1249,8 +1252,8 @@ class ManifestStructure(ManifestTestCase):
 
     def test_kinds_and_manifest_line_counts(self):
         built = self.build_all()
-        texts = {stage: built[stage][2].splitlines() for stage in self.bm.STAGES}
-        everything = [line for stage in self.bm.STAGES for line in texts[stage]]
+        texts = {stage: built[stage][2].splitlines() for stage in SPEC_STAGES}
+        everything = [line for stage in SPEC_STAGES for line in texts[stage]]
         self.assertEqual(len(everything), 177)
         kinds = {}
         for line in everything:
@@ -1284,7 +1287,7 @@ class ManifestStructure(ManifestTestCase):
 
     def test_key_set_mismatches_are_rejected(self):
         built = self.build_all()
-        original = {stage: self.record_path(stage).read_text() for stage in self.bm.STAGES}
+        original = {stage: self.record_path(stage).read_text() for stage in SPEC_STAGES}
 
         def restore():
             for stage, text in original.items():
@@ -1323,20 +1326,18 @@ class ManifestStructure(ManifestTestCase):
         exc = self.catch(['out/virt/cold.elf'])
         self.assertIn('cold: out/manifest/cold.json unexpected key outputs', problem_lines(exc))
         restore()
-        record = json.loads(original['efi'])
-        record['inputs']['configs/extra.config'] = '0' * 64
-        self.write_record('efi', record)
-        exc = self.catch(['out/c2q.efi'])
-        # efi reads a fixed input list; any other key is not a possible input and
-        # is reported through the record path with a fixed reason.
-        self.assertIn('efi: out/manifest/efi.json invalid value inputs', problem_lines(exc))
-        restore()
-        record = json.loads(original['efi'])
-        record['inputs']['early/extra.c'] = '0' * 64
-        self.write_record('efi', record)
-        exc = self.catch(['out/c2q.efi'])
-        self.assertIn('efi: out/manifest/efi.json invalid value inputs', problem_lines(exc))
-        restore()
+        # Record keys are valid repository-relative paths (spec B); keys that
+        # are not part of the actually enumerated inputs are extra keys.
+        for extra in ('configs/extra.config', 'early/extra.c'):
+            with self.subTest(extra=extra):
+                record = json.loads(original['efi'])
+                record['inputs'][extra] = '0' * 64
+                self.write_record('efi', record)
+                exc = self.catch(['out/c2q.efi'])
+                self.assertIn('efi: out/manifest/efi.json unexpected key inputs',
+                              problem_lines(exc))
+                self.assertNotIn(extra, str(exc))
+                restore()
         self.assertTrue(self.bm.require(self.all_targets(built)))
 
     def test_unselected_disk_files_are_not_content_checked(self):
@@ -1469,7 +1470,7 @@ class ManifestStructure(ManifestTestCase):
                 exc = self.catch(['out/integration/mock.adt'])
                 lines = problem_lines(exc)
                 self.assertIn(expected, lines)
-                self.assertTrue(str(exc).startswith(self.bm.RUN_HEADER))
+                self.assertTrue(str(exc).startswith(SPEC_RUN_HEADER))
                 self.assertNotIn('/etc/passwd', str(exc))
                 self.assertNotIn('../../escape', str(exc))
                 self.record_path('sources').write_text(original)
@@ -1713,9 +1714,9 @@ class ManifestNegatives(ManifestTestCase):
         exc = self.catch(self.all_targets(built))
         lines = problem_lines(exc)
         stages = [line.split(':', 1)[0] for line in lines]
-        self.assertEqual(stages, sorted(stages, key=self.bm.STAGE_ORDER.get))
+        self.assertEqual(stages, sorted(stages, key=SPEC_STAGE_ORDER.get))
         self.assertEqual(lines, sorted(lines, key=lambda line: (
-            self.bm.STAGE_ORDER[line.split(':', 1)[0]],
+            SPEC_STAGE_ORDER[line.split(':', 1)[0]],
             line.split(': ', 1)[1].rsplit(' ', 2)[0])))
         self.assertIn('sources: out/integration/mock.adt changed', ' '.join(lines))
         self.assertIn('cold: out/virt/irqrun.elf missing', lines)
@@ -1774,7 +1775,7 @@ class ManifestLifecycle(ManifestTestCase):
         self.begin('efi', {})
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.bm.finish('efi', ['out/c2q.efi'])
-        self.assertTrue(str(caught.exception).startswith(self.bm.BUILD_HEADER))
+        self.assertTrue(str(caught.exception).startswith(SPEC_BUILD_HEADER))
         self.assertIn('efi: out/c2q.efi missing', problem_lines(caught.exception))
         self.assertEqual(command_lines(caught.exception), ['sh build.sh'])
         self.assertFalse(self.record_path('efi').exists())
@@ -1815,7 +1816,7 @@ class ManifestLifecycle(ManifestTestCase):
         self.touch('out/c2q.efi', b'efi payload')
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.bm.finish('efi', ['out/c2q.efi', 'out/c2q.efi'])
-        self.assertTrue(str(caught.exception).startswith(self.bm.BUILD_HEADER))
+        self.assertTrue(str(caught.exception).startswith(SPEC_BUILD_HEADER))
         self.assertEqual(problem_lines(caught.exception),
                          ['efi: out/manifest/efi.json invalid value outputs'])
         self.assertEqual(command_lines(caught.exception), ['sh build.sh'])
@@ -1825,7 +1826,7 @@ class ManifestLifecycle(ManifestTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         result = self.run_cli(self.root, 'finish', 'efi', 'out/c2q.efi', 'out/c2q.efi')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
         self.assertIn('efi: out/manifest/efi.json invalid value outputs', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
         self.assertEqual(result.stdout, '')
@@ -1835,7 +1836,7 @@ class ManifestLifecycle(ManifestTestCase):
         outputs = self.fill_outputs('cold', options)
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.bm.finish('cold', outputs + [outputs[0]])
-        self.assertTrue(str(caught.exception).startswith(self.bm.BUILD_HEADER))
+        self.assertTrue(str(caught.exception).startswith(SPEC_BUILD_HEADER))
         self.assertEqual(problem_lines(caught.exception),
                          ['cold: out/manifest/cold.json invalid value outputs'])
         self.assertEqual(command_lines(caught.exception), ['python3 xnu_cold.py --context'])
@@ -1892,7 +1893,7 @@ class ManifestLifecycle(ManifestTestCase):
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.bm.finish('early', early_outputs)
         message = str(caught.exception)
-        self.assertTrue(message.startswith(self.bm.BUILD_HEADER), message)
+        self.assertTrue(message.startswith(SPEC_BUILD_HEADER), message)
         self.assertEqual(problem_lines(caught.exception), [
             'sources: out/integration/mock.adt changed (recorded %s, found %s)' % (
                 old_adt, new_adt),
@@ -1911,7 +1912,7 @@ class ManifestLifecycle(ManifestTestCase):
         cold_outputs = spec_outputs('cold', cold_options)
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.bm.finish('cold', cold_outputs)
-        self.assertTrue(str(caught.exception).startswith(self.bm.BUILD_HEADER))
+        self.assertTrue(str(caught.exception).startswith(SPEC_BUILD_HEADER))
         lines = problem_lines(caught.exception)
         self.assertEqual(lines[0], 'sources: out/manifest/sources.json missing')
         stale = [line for line in lines if line.startswith('cold: ')
@@ -1946,7 +1947,7 @@ class ManifestLifecycle(ManifestTestCase):
         (self.root / 'probe.zig').unlink()
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.begin('efi', {})
-        self.assertTrue(str(caught.exception).startswith(self.bm.BUILD_HEADER))
+        self.assertTrue(str(caught.exception).startswith(SPEC_BUILD_HEADER))
         self.assertIn('efi: probe.zig missing', problem_lines(caught.exception))
         self.assertEqual(command_lines(caught.exception), ['sh build.sh'])
         self.assertFalse((self.root / 'out/manifest/efi.pending.json').exists())
@@ -1967,7 +1968,7 @@ class ManifestLifecycle(ManifestTestCase):
             with self.subTest(require=target):
                 exc = self.catch([target])
                 message = str(exc)
-                self.assertTrue(message.startswith(self.bm.RUN_HEADER), message)
+                self.assertTrue(message.startswith(SPEC_RUN_HEADER), message)
                 lines = problem_lines(exc)
                 self.assertIn('%s: early/bad.c unreadable' % stage, lines)
                 if stage != 'early':
@@ -1977,7 +1978,7 @@ class ManifestLifecycle(ManifestTestCase):
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.begin('cold', {'context': True})
         message = str(caught.exception)
-        self.assertTrue(message.startswith(self.bm.BUILD_HEADER), message)
+        self.assertTrue(message.startswith(SPEC_BUILD_HEADER), message)
         lines = problem_lines(caught.exception)
         self.assertIn('sources: early/bad.c unreadable', lines)
         self.assertIn('cold: early/bad.c unreadable', lines)
@@ -1986,7 +1987,7 @@ class ManifestLifecycle(ManifestTestCase):
         self.assertFalse(self.record_path('cold').exists())
         result = self.run_cli(self.root, 'begin', 'sources', '--entry')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(self.root), result.stderr)
         self.assertIn('sources: early/bad.c unreadable', result.stderr)
@@ -2001,7 +2002,7 @@ class ManifestLifecycle(ManifestTestCase):
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.finish('sources', outputs)
         message = str(caught.exception)
-        self.assertTrue(message.startswith(self.bm.BUILD_HEADER), message)
+        self.assertTrue(message.startswith(SPEC_BUILD_HEADER), message)
         self.assertIn('sources: early/bad.c unreadable', problem_lines(caught.exception))
         self.assertNotIn(str(self.root), message)
         self.assertFalse(self.record_path('sources').exists())
@@ -2012,7 +2013,7 @@ class ManifestLifecycle(ManifestTestCase):
         os.symlink('x' * 300, bad)
         result = self.run_cli(self.root, 'finish', 'sources', *outputs)
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(self.root), result.stderr)
         self.assertIn('sources: early/bad.c unreadable', result.stderr)
@@ -2031,7 +2032,7 @@ class ManifestLifecycle(ManifestTestCase):
                 os.symlink('y' * 300, bad)
                 exc = catch_stale(bm, [SPEC_ADT])
                 message = str(exc)
-                self.assertTrue(message.startswith(bm.RUN_HEADER), message)
+                self.assertTrue(message.startswith(SPEC_RUN_HEADER), message)
                 self.assertEqual(problem_lines(exc), ['sources: %s unreadable' % rel])
                 self.assertEqual(command_lines(exc), ['python3 diagnostic_sources.py'])
                 self.assertNotIn(str(root), message)
@@ -2039,7 +2040,7 @@ class ManifestLifecycle(ManifestTestCase):
                                          'begin', 'sources', '--entry'], cwd=root,
                                         env=dict(os.environ), capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1)
-                self.assertEqual(result.stderr.count(bm.BUILD_HEADER), 1)
+                self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertNotIn(str(root), result.stderr)
                 self.assertIn('sources: %s unreadable' % rel, result.stderr)
@@ -2086,7 +2087,7 @@ class ManifestLifecycle(ManifestTestCase):
                     with self.assertRaises(bm.StaleBuild) as caught:
                         bm.finish(stage, outputs)
                     message = str(caught.exception)
-                    self.assertTrue(message.startswith(bm.BUILD_HEADER), message)
+                    self.assertTrue(message.startswith(SPEC_BUILD_HEADER), message)
                     lines = problem_lines(caught.exception)
                     self.assertIn('%s: out/manifest/%s.json %s' % (
                         stage, stage, 'missing' if damage == 'missing'
@@ -2106,7 +2107,7 @@ class ManifestLifecycle(ManifestTestCase):
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.begin('cold', {'context': True})
         message = str(caught.exception)
-        self.assertTrue(message.startswith(self.bm.BUILD_HEADER), message)
+        self.assertTrue(message.startswith(SPEC_BUILD_HEADER), message)
         self.assertNotIn(str(self.root), message)
         commands = command_lines(caught.exception)
         self.assertIn('sources: out/integration/mock.adt changed (recorded ', message)
@@ -2120,7 +2121,7 @@ class ManifestLifecycle(ManifestTestCase):
         (self.root / 'probe.zig').unlink()
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.begin('efi', {})
-        self.assertTrue(str(caught.exception).startswith(self.bm.BUILD_HEADER))
+        self.assertTrue(str(caught.exception).startswith(SPEC_BUILD_HEADER))
         self.assertEqual(command_lines(caught.exception), ['sh build.sh'])
         self.touch('probe.zig', (REPO / 'probe.zig').read_bytes())
         with contextlib.redirect_stdout(io.StringIO()):
@@ -2155,7 +2156,7 @@ class ManifestLifecycle(ManifestTestCase):
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.begin('efi', {})
         message = str(caught.exception)
-        self.assertTrue(message.startswith(self.bm.BUILD_HEADER), message)
+        self.assertTrue(message.startswith(SPEC_BUILD_HEADER), message)
         self.assertEqual(problem_lines(caught.exception),
                          ['efi: out/manifest/efi.json unreadable'])
         self.assertEqual(command_lines(caught.exception), ['sh build.sh'])
@@ -2163,7 +2164,7 @@ class ManifestLifecycle(ManifestTestCase):
         self.assertFalse((self.root / 'out/manifest/efi.pending.json').exists())
         result = self.run_cli(self.root, 'begin', 'efi')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
         self.assertIn('efi: out/manifest/efi.json unreadable', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(self.root), result.stderr)
@@ -2177,7 +2178,7 @@ class ManifestLifecycle(ManifestTestCase):
         (fresh / 'out/manifest').write_text('not a directory')
         result = self.run_cli(fresh, 'begin', 'efi')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
         self.assertIn('efi: out/manifest/efi.json unreadable', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(fresh), result.stderr)
@@ -2249,7 +2250,7 @@ print('RESULT_JSON:' + json.dumps(result))
             with self.subTest(failure=name):
                 item = payload[name]
                 self.assertEqual(item.get('error'), 'StaleBuild', item)
-                self.assertTrue(item['text'].startswith(self.bm.BUILD_HEADER), item['text'])
+                self.assertTrue(item['text'].startswith(SPEC_BUILD_HEADER), item['text'])
                 self.assertIn('efi: out/manifest/efi.json unreadable', item['text'])
                 self.assertNotIn(str(driver_root), item['text'])
                 self.assertEqual(item['stdout'], '')
@@ -2264,7 +2265,7 @@ print('RESULT_JSON:' + json.dumps(result))
         deep = '[' * 11000 + ']' * 11000
         self.record_path('sources').write_text(deep)
         exc = self.catch(['out/integration/mock.adt'])
-        self.assertTrue(str(exc).startswith(self.bm.RUN_HEADER))
+        self.assertTrue(str(exc).startswith(SPEC_RUN_HEADER))
         self.assertEqual(problem_lines(exc),
                          ['sources: out/manifest/sources.json invalid manifest'])
         self.assertNotIn(str(self.root), str(exc))
@@ -2273,7 +2274,7 @@ print('RESULT_JSON:' + json.dumps(result))
         (self.root / 'out/manifest/efi.pending.json').write_text(deep)
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.bm.finish('efi', ['out/c2q.efi'])
-        self.assertTrue(str(caught.exception).startswith(self.bm.BUILD_HEADER))
+        self.assertTrue(str(caught.exception).startswith(SPEC_BUILD_HEADER))
         self.assertEqual(problem_lines(caught.exception),
                          ['efi: out/manifest/efi.json invalid manifest'])
         self.assertEqual(command_lines(caught.exception), ['sh build.sh'])
@@ -2284,7 +2285,7 @@ print('RESULT_JSON:' + json.dumps(result))
         (self.root / 'out/manifest/efi.pending.json').write_text(deep)
         result = self.run_cli(self.root, 'finish', 'efi', 'out/c2q.efi')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
         self.assertIn('efi: out/manifest/efi.json invalid manifest', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(self.root), result.stderr)
@@ -2297,7 +2298,7 @@ print('RESULT_JSON:' + json.dumps(result))
                                  'out/integration/mock.adt'], cwd=self.root, env=env,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
         self.assertNotIn('Traceback', result.stderr)
         self.assertIn('sources: out/manifest/sources.json missing', result.stderr)
         self.assertIn('  python3 diagnostic_sources.py\n', result.stderr)
@@ -2306,7 +2307,7 @@ print('RESULT_JSON:' + json.dumps(result))
         result = subprocess.run([sys.executable, script, 'begin', 'efi'], cwd=self.root, env=env,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.count(self.bm.BUILD_HEADER), 1)
+        self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
         self.assertNotIn('Traceback', result.stderr)
         self.assertIn('efi: probe.zig missing', result.stderr)
         self.assertEqual(result.stdout, '')
@@ -2382,20 +2383,20 @@ class ManifestDirectoryScan(ManifestTestCase):
         hidden_early.chmod(0o111)
         self.addCleanup(hidden_early.chmod, 0o755)
         self.assertEqual(set(self.bm.require([SPEC_EFI])), {SPEC_EFI})
-        self.assert_refusal(self.catch(['out/virt/virt.bin']), self.bm.RUN_HEADER,
+        self.assert_refusal(self.catch(['out/virt/virt.bin']), SPEC_RUN_HEADER,
                             ['early: early/hidden unreadable'], ['sh early/build.sh'],
                             [str(self.root)])
-        self.assert_refusal(self.catch([SPEC_ADT]), self.bm.RUN_HEADER,
+        self.assert_refusal(self.catch([SPEC_ADT]), SPEC_RUN_HEADER,
                             ['sources: early/hidden unreadable'],
                             ['python3 diagnostic_sources.py'], [str(self.root)])
-        self.assert_refusal(self.catch(['out/virt/cold.elf']), self.bm.RUN_HEADER,
+        self.assert_refusal(self.catch(['out/virt/cold.elf']), SPEC_RUN_HEADER,
                             ['sources: early/hidden unreadable',
                              'cold: early/hidden unreadable'] + self.cold_depends(),
                             ['python3 diagnostic_sources.py --entry',
                              'python3 xnu_cold.py'], [str(self.root)])
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.begin('early', {'mode': 'none'})
-        self.assert_refusal(caught.exception, self.bm.BUILD_HEADER,
+        self.assert_refusal(caught.exception, SPEC_BUILD_HEADER,
                             ['early: early/hidden unreadable'], ['sh early/build.sh'],
                             [str(self.root)])
         self.assertFalse((self.root / 'out/manifest/early.pending.json').exists())
@@ -2404,7 +2405,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            self.bm.BUILD_HEADER, ['early: early/hidden unreadable'],
+            SPEC_BUILD_HEADER, ['early: early/hidden unreadable'],
             ['sh early/build.sh']) + '\n')
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(self.root), result.stderr)
@@ -2414,7 +2415,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         outputs = spec_outputs('early', {'mode': 'none'})
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.bm.finish('early', outputs)
-        self.assert_refusal(caught.exception, self.bm.BUILD_HEADER,
+        self.assert_refusal(caught.exception, SPEC_BUILD_HEADER,
                             ['early: early/hidden unreadable',
                              'early: early/hidden/new.c changed during build '
                              '(recorded %s, found missing)' % early_digest],
@@ -2429,7 +2430,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            self.bm.BUILD_HEADER,
+            SPEC_BUILD_HEADER,
             ['early: early/hidden unreadable',
              'early: early/hidden/new.c changed during build '
              '(recorded %s, found missing)' % early_digest],
@@ -2445,16 +2446,16 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(set(self.bm.require([SPEC_EFI])), {SPEC_EFI})
         self.assertEqual(set(self.bm.require(['out/virt/virt.bin'])),
                          {'out/virt/virt.bin'})
-        self.assert_refusal(self.catch([SPEC_ADT]), self.bm.RUN_HEADER,
+        self.assert_refusal(self.catch([SPEC_ADT]), SPEC_RUN_HEADER,
                             ['sources: patches/hidden unreadable'],
                             ['python3 diagnostic_sources.py'], [str(self.root)])
-        self.assert_refusal(self.catch(['out/virt/cold.elf']), self.bm.RUN_HEADER,
+        self.assert_refusal(self.catch(['out/virt/cold.elf']), SPEC_RUN_HEADER,
                             ['sources: patches/hidden unreadable'] + self.cold_depends(),
                             ['python3 diagnostic_sources.py --entry',
                              'python3 xnu_cold.py'], [str(self.root)])
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
-        self.assert_refusal(caught.exception, self.bm.BUILD_HEADER,
+        self.assert_refusal(caught.exception, SPEC_BUILD_HEADER,
                             ['sources: patches/hidden unreadable'],
                             ['python3 diagnostic_sources.py --entry'], [str(self.root)])
         self.assertFalse((self.root / 'out/manifest/sources.pending.json').exists())
@@ -2463,7 +2464,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            self.bm.BUILD_HEADER, ['sources: patches/hidden unreadable'],
+            SPEC_BUILD_HEADER, ['sources: patches/hidden unreadable'],
             ['python3 diagnostic_sources.py --entry']) + '\n')
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(self.root), result.stderr)
@@ -2474,7 +2475,7 @@ class ManifestDirectoryScan(ManifestTestCase):
             'sources', {'entry': True, 'source': 'vendored', 'xnu': False}, promote=True))
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.bm.finish('sources', outputs)
-        self.assert_refusal(caught.exception, self.bm.BUILD_HEADER,
+        self.assert_refusal(caught.exception, SPEC_BUILD_HEADER,
                             ['sources: patches/hidden unreadable',
                              'sources: patches/hidden/new.patch changed during build '
                              '(recorded %s, found missing)' % patch_digest],
@@ -2489,7 +2490,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            self.bm.BUILD_HEADER,
+            SPEC_BUILD_HEADER,
             ['sources: patches/hidden unreadable',
              'sources: patches/hidden/new.patch changed during build '
              '(recorded %s, found missing)' % patch_digest],
@@ -2504,13 +2505,13 @@ class ManifestDirectoryScan(ManifestTestCase):
         zero.mkdir()
         zero.chmod(0o000)
         self.addCleanup(zero.chmod, 0o700)
-        self.assert_refusal(self.catch(['out/virt/virt.bin']), self.bm.RUN_HEADER,
+        self.assert_refusal(self.catch(['out/virt/virt.bin']), SPEC_RUN_HEADER,
                             ['early: early/hidden0 unreadable'], ['sh early/build.sh'],
                             [str(self.root)])
         result = self.run_cli(self.root, 'begin', 'early')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr, refusal_text(
-            self.bm.BUILD_HEADER, ['early: early/hidden0 unreadable'],
+            SPEC_BUILD_HEADER, ['early: early/hidden0 unreadable'],
             ['sh early/build.sh']) + '\n')
         zero.chmod(0o755)
         dts_zero = self.root / 'dts/hidden0'
@@ -2518,13 +2519,13 @@ class ManifestDirectoryScan(ManifestTestCase):
         (dts_zero / 'extra.dts').write_bytes(b'hidden dts\n')
         dts_zero.chmod(0o000)
         self.addCleanup(dts_zero.chmod, 0o700)
-        self.assert_refusal(self.catch([SPEC_ADT]), self.bm.RUN_HEADER,
+        self.assert_refusal(self.catch([SPEC_ADT]), SPEC_RUN_HEADER,
                             ['sources: dts/hidden0 unreadable'],
                             ['python3 diagnostic_sources.py'], [str(self.root)])
         result = self.run_cli(self.root, 'begin', 'sources', '--entry')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr, refusal_text(
-            self.bm.BUILD_HEADER, ['sources: dts/hidden0 unreadable'],
+            SPEC_BUILD_HEADER, ['sources: dts/hidden0 unreadable'],
             ['python3 diagnostic_sources.py --entry']) + '\n')
         dts_zero.chmod(0o755)
 
@@ -2533,25 +2534,25 @@ class ManifestDirectoryScan(ManifestTestCase):
         base = self.root / 'early'
         base.chmod(0o111)
         self.addCleanup(base.chmod, 0o755)
-        self.assert_refusal(self.catch(['out/virt/virt.bin']), self.bm.RUN_HEADER,
+        self.assert_refusal(self.catch(['out/virt/virt.bin']), SPEC_RUN_HEADER,
                             ['early: early unreadable'], ['sh early/build.sh'],
                             [str(self.root)])
         result = self.run_cli(self.root, 'begin', 'early')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr, refusal_text(
-            self.bm.BUILD_HEADER, ['early: early unreadable'],
+            SPEC_BUILD_HEADER, ['early: early unreadable'],
             ['sh early/build.sh']) + '\n')
         base.chmod(0o755)
         patches = self.root / 'patches'
         patches.chmod(0o111)
         self.addCleanup(patches.chmod, 0o755)
-        self.assert_refusal(self.catch([SPEC_ADT]), self.bm.RUN_HEADER,
+        self.assert_refusal(self.catch([SPEC_ADT]), SPEC_RUN_HEADER,
                             ['sources: patches unreadable'],
                             ['python3 diagnostic_sources.py'], [str(self.root)])
         result = self.run_cli(self.root, 'begin', 'sources', '--entry')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr, refusal_text(
-            self.bm.BUILD_HEADER, ['sources: patches unreadable'],
+            SPEC_BUILD_HEADER, ['sources: patches unreadable'],
             ['python3 diagnostic_sources.py --entry']) + '\n')
         patches.chmod(0o755)
 
@@ -2582,15 +2583,15 @@ class ManifestDirectoryScan(ManifestTestCase):
         root, bm = self.simulated_root()
         os.scandir = library_block(str(root / 'early/hidden'))
         try:
-            self.assert_refusal(catch_stale(bm, ['out/virt/virt.bin']), bm.RUN_HEADER,
+            self.assert_refusal(catch_stale(bm, ['out/virt/virt.bin']), SPEC_RUN_HEADER,
                                 ['early: early/hidden unreadable'], ['sh early/build.sh'],
                                 [str(root)])
-            self.assert_refusal(catch_stale(bm, [SPEC_ADT]), bm.RUN_HEADER,
+            self.assert_refusal(catch_stale(bm, [SPEC_ADT]), SPEC_RUN_HEADER,
                                 ['sources: early/hidden unreadable'],
                                 ['python3 diagnostic_sources.py'], [str(root)])
             with self.assertRaises(bm.StaleBuild) as caught:
                 bm.begin('early', {'mode': 'none'})
-            self.assert_refusal(caught.exception, bm.BUILD_HEADER,
+            self.assert_refusal(caught.exception, SPEC_BUILD_HEADER,
                                 ['early: early/hidden unreadable'], ['sh early/build.sh'],
                                 [str(root)])
             self.assertFalse((root / 'out/manifest/early.pending.json').exists())
@@ -2603,7 +2604,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER, ['early: early/hidden unreadable'],
+            SPEC_BUILD_HEADER, ['early: early/hidden unreadable'],
             ['sh early/build.sh']) + '\n')
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(root), result.stderr)
@@ -2614,12 +2615,12 @@ class ManifestDirectoryScan(ManifestTestCase):
             self.assertEqual(set(bm.require(['out/virt/virt.bin'])),
                              {'out/virt/virt.bin'})
             self.assertEqual(set(bm.require([SPEC_EFI])), {SPEC_EFI})
-            self.assert_refusal(catch_stale(bm, [SPEC_ADT]), bm.RUN_HEADER,
+            self.assert_refusal(catch_stale(bm, [SPEC_ADT]), SPEC_RUN_HEADER,
                                 ['sources: patches/hidden unreadable'],
                                 ['python3 diagnostic_sources.py'], [str(root)])
             with self.assertRaises(bm.StaleBuild) as caught:
                 bm.begin('sources', {'entry': False, 'source': 'vendored', 'xnu': False})
-            self.assert_refusal(caught.exception, bm.BUILD_HEADER,
+            self.assert_refusal(caught.exception, SPEC_BUILD_HEADER,
                                 ['sources: patches/hidden unreadable'],
                                 ['python3 diagnostic_sources.py'], [str(root)])
             self.assertFalse((root / 'out/manifest/sources.pending.json').exists())
@@ -2632,7 +2633,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER, ['sources: patches/hidden unreadable'],
+            SPEC_BUILD_HEADER, ['sources: patches/hidden unreadable'],
             ['python3 diagnostic_sources.py --entry']) + '\n')
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(root), result.stderr)
@@ -2645,7 +2646,7 @@ class ManifestDirectoryScan(ManifestTestCase):
                 bm.finish('early', spec_outputs('early', {'mode': 'none'}))
         finally:
             os.scandir = real_scandir
-        self.assert_refusal(caught.exception, bm.BUILD_HEADER,
+        self.assert_refusal(caught.exception, SPEC_BUILD_HEADER,
                             ['early: early/hidden unreadable',
                              'early: early/hidden/new.c changed during build '
                              '(recorded %s, found missing)' % early_digest],
@@ -2660,7 +2661,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER,
+            SPEC_BUILD_HEADER,
             ['early: early/hidden unreadable',
              'early: early/hidden/new.c changed during build '
              '(recorded %s, found missing)' % early_digest],
@@ -2678,7 +2679,7 @@ class ManifestDirectoryScan(ManifestTestCase):
                 bm.finish('sources', outputs)
         finally:
             os.scandir = real_scandir
-        self.assert_refusal(caught.exception, bm.BUILD_HEADER,
+        self.assert_refusal(caught.exception, SPEC_BUILD_HEADER,
                             ['sources: patches/hidden unreadable',
                              'sources: patches/hidden/new.patch changed during build '
                              '(recorded %s, found missing)' % patch_digest],
@@ -2692,7 +2693,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER,
+            SPEC_BUILD_HEADER,
             ['sources: patches/hidden unreadable',
              'sources: patches/hidden/new.patch changed during build '
              '(recorded %s, found missing)' % patch_digest],
@@ -2764,13 +2765,13 @@ class ManifestDirectoryScan(ManifestTestCase):
         patch_cache.chmod(0o000)
         self.addCleanup(patch_cache.chmod, 0o755)
         exc = catch_stale(bm, [SPEC_ADT])
-        self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+        self.assertEqual(str(exc), refusal_text(SPEC_RUN_HEADER,
                                                 ['sources: patches/__pycache__ unreadable'],
                                                 ['python3 diagnostic_sources.py']))
         result = self.run_cli(root, 'begin', 'sources', '--entry')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER, ['sources: patches/__pycache__ unreadable'],
+            SPEC_BUILD_HEADER, ['sources: patches/__pycache__ unreadable'],
             ['python3 diagnostic_sources.py --entry']) + '\n')
         patch_cache.chmod(0o755)
 
@@ -2788,7 +2789,7 @@ class ManifestDirectoryScan(ManifestTestCase):
                 self.assertNotIn(rel, bm.early_files(root))
                 exc = catch_stale(bm, [SPEC_ADT])
                 self.assertEqual(str(exc), refusal_text(
-                    bm.RUN_HEADER,
+                    SPEC_RUN_HEADER,
                     ['sources: out/manifest/sources.json missing key inputs'],
                     ['python3 diagnostic_sources.py']))
                 exc = catch_stale(bm, ['out/virt/cold.elf'])
@@ -2814,7 +2815,7 @@ class ManifestDirectoryScan(ManifestTestCase):
                 new_digest = digest(b'second bytes\n')[:12]
                 exc = catch_stale(bm, [SPEC_ADT])
                 self.assertEqual(str(exc), refusal_text(
-                    bm.RUN_HEADER,
+                    SPEC_RUN_HEADER,
                     ['sources: %s changed (recorded %s, found %s)' % (
                         rel, old_digest, new_digest)],
                     ['python3 diagnostic_sources.py']))
@@ -2822,7 +2823,7 @@ class ManifestDirectoryScan(ManifestTestCase):
                 bm.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
                 target.write_bytes(b'third bytes\n')
                 expected = refusal_text(
-                    bm.BUILD_HEADER,
+                    SPEC_BUILD_HEADER,
                     ['sources: %s changed during build (recorded %s, found %s)' % (
                         rel, digest(b'second bytes\n')[:12], digest(b'third bytes\n')[:12])],
                     ['python3 diagnostic_sources.py --entry'])
@@ -2839,7 +2840,7 @@ class ManifestDirectoryScan(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER,
+                    SPEC_BUILD_HEADER,
                     ['sources: %s changed during build (recorded %s, found %s)' % (
                         rel, digest(b'third bytes\n')[:12], digest(b'fourth bytes\n')[:12])],
                     ['python3 diagnostic_sources.py --entry']) + '\n')
@@ -2883,7 +2884,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         with self.assertRaises(self.bm.StaleBuild) as caught:
             self.bm.finish('sources', outputs)
         self.assertEqual(str(caught.exception), refusal_text(
-            self.bm.BUILD_HEADER, expected, ['python3 diagnostic_sources.py --entry']))
+            SPEC_BUILD_HEADER, expected, ['python3 diagnostic_sources.py --entry']))
         self.assertFalse(self.record_path('sources').exists())
         self.assertFalse((self.root / 'out/manifest/sources.pending.json').exists())
         exc = self.catch([SPEC_ADT])
@@ -2897,7 +2898,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            self.bm.BUILD_HEADER,
+            SPEC_BUILD_HEADER,
             ['sources: dts/__pycache__/board.dtsi changed during build '
              '(recorded %s, found %s)' % (digest(dts_b)[:12], digest(dts_a)[:12])],
             ['python3 diagnostic_sources.py --entry']) + '\n')
@@ -3009,7 +3010,7 @@ class ManifestDirectoryScan(ManifestTestCase):
                     with self.assertRaises(bm.StaleBuild) as caught:
                         bm.finish(stage, outputs)
                     message = str(caught.exception)
-                    self.assertTrue(message.startswith(bm.BUILD_HEADER), message)
+                    self.assertTrue(message.startswith(SPEC_BUILD_HEADER), message)
                     lines = problem_lines(caught.exception)
                     self.assertEqual(len(lines), len(prefixes) + len(extra), lines[:2])
                     for index, prefix in enumerate(prefixes):
@@ -3022,8 +3023,8 @@ class ManifestDirectoryScan(ManifestTestCase):
                     result = self.run_cli(root, 'begin', stage, *flags)
                     self.assertEqual(result.returncode, 1)
                     self.assertEqual(result.stdout, '')
-                    self.assertEqual(result.stderr.count(bm.BUILD_HEADER), 1)
-                    self.assertRegex(result.stderr, stderr_pattern(bm.BUILD_HEADER))
+                    self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
+                    self.assertRegex(result.stderr, stderr_pattern(SPEC_BUILD_HEADER))
                     self.assertNotIn('Traceback', result.stderr)
                     self.assertNotIn(str(root), result.stderr)
                     cli_root = make_root()
@@ -3034,8 +3035,8 @@ class ManifestDirectoryScan(ManifestTestCase):
                     result = self.run_cli(cli_root, 'finish', stage, *outputs)
                     self.assertEqual(result.returncode, 1)
                     self.assertEqual(result.stdout, '')
-                    self.assertEqual(result.stderr.count(cli_bm.BUILD_HEADER), 1)
-                    self.assertRegex(result.stderr, stderr_pattern(cli_bm.BUILD_HEADER))
+                    self.assertEqual(result.stderr.count(SPEC_BUILD_HEADER), 1)
+                    self.assertRegex(result.stderr, stderr_pattern(SPEC_BUILD_HEADER))
                     self.assertNotIn('Traceback', result.stderr)
                     self.assertNotIn(str(cli_root), result.stderr)
                     self.assertNotIn('RecursionError', result.stderr)
@@ -3072,7 +3073,7 @@ class ManifestDiagnostics(ManifestTestCase):
         record_cases = [
             ('inputs key newline',
              mutate(lambda r, k=unsafe: r['inputs'].__setitem__(k, '0' * 64)),
-             'invalid value inputs'),
+             'unexpected key inputs'),
             ('inputs key absolute',
              mutate(lambda r, k=root_text + '/leak.c': r['inputs'].__setitem__(k, '0' * 64)),
              'invalid value inputs'),
@@ -3084,7 +3085,7 @@ class ManifestDiagnostics(ManifestTestCase):
              'invalid value inputs'),
             ('inputs key control',
              mutate(lambda r: r['inputs'].__setitem__('early/bad\x01.c', '0' * 64)),
-             'invalid value inputs'),
+             'unexpected key inputs'),
             ('inputs value newline',
              mutate(lambda r, k=unsafe: r['inputs'].__setitem__('board.toml', k)),
              'invalid value inputs'),
@@ -3093,7 +3094,7 @@ class ManifestDiagnostics(ManifestTestCase):
              'invalid value inputs'),
             ('outputs key newline',
              mutate(lambda r, k=unsafe: r['outputs'].__setitem__(k, '0' * 64)),
-             'invalid value outputs'),
+             'unexpected key outputs'),
             ('outputs key absolute',
              mutate(lambda r, k=root_text + '/leak.o': r['outputs'].__setitem__(k, '0' * 64)),
              'invalid value outputs'),
@@ -3145,7 +3146,7 @@ class ManifestDiagnostics(ManifestTestCase):
             with self.subTest(library=name):
                 record_path.write_text(text)
                 exc = catch_stale(bm, [SPEC_ADT])
-                self.assert_diagnostic(exc, bm.RUN_HEADER,
+                self.assert_diagnostic(exc, SPEC_RUN_HEADER,
                                        ['sources: out/manifest/sources.json ' + reason],
                                        ['python3 diagnostic_sources.py'], forbidden)
         for name, text, reason in record_cases:
@@ -3155,7 +3156,7 @@ class ManifestDiagnostics(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER,
+                    SPEC_BUILD_HEADER,
                     ['sources: out/manifest/sources.json ' + reason,
                      'early: out/integration/mock.adt depends on stale sources',
                      'early: out/xnu-objects/bcopy.o depends on stale sources'],
@@ -3222,7 +3223,7 @@ class ManifestDiagnostics(ManifestTestCase):
                 pending_path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
                 with self.assertRaises(bm.StaleBuild) as caught:
                     bm.finish('efi', [SPEC_EFI])
-                self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
+                self.assert_diagnostic(caught.exception, SPEC_BUILD_HEADER,
                                        ['efi: out/manifest/efi.json ' + reason],
                                        ['sh build.sh'], forbidden)
                 self.assertFalse((root / 'out/manifest/efi.json').exists())
@@ -3236,7 +3237,7 @@ class ManifestDiagnostics(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER, ['efi: out/manifest/efi.json ' + reason],
+                    SPEC_BUILD_HEADER, ['efi: out/manifest/efi.json ' + reason],
                     ['sh build.sh']) + '\n')
                 self.assertNotIn('Traceback', result.stderr)
                 for item in forbidden:
@@ -3252,7 +3253,7 @@ class ManifestDiagnostics(ManifestTestCase):
                 early_pending.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
                 with self.assertRaises(bm.StaleBuild) as caught:
                     bm.finish('early', outputs)
-                self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
+                self.assert_diagnostic(caught.exception, SPEC_BUILD_HEADER,
                                        ['early: out/manifest/early.json invalid value options'],
                                        ['sh early/build.sh'], forbidden)
                 bm.begin('early', {'mode': 'none'})
@@ -3263,7 +3264,7 @@ class ManifestDiagnostics(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER,
+                    SPEC_BUILD_HEADER,
                     ['early: out/manifest/early.json invalid value options'],
                     ['sh early/build.sh']) + '\n')
                 self.assertNotIn('Traceback', result.stderr)
@@ -3278,10 +3279,12 @@ class ManifestDiagnostics(ManifestTestCase):
         result = self.run_cli(root, 'finish', 'efi', unsafe)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
+        # A canonical relative argument is accepted as an output key name and
+        # refused as an unexpected key; the diagnostic never echoes it.
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER,
-            ['efi: out/manifest/efi.json invalid value outputs',
-             'efi: out/manifest/efi.json missing key outputs'],
+            SPEC_BUILD_HEADER,
+            ['efi: out/manifest/efi.json missing key outputs',
+             'efi: out/manifest/efi.json unexpected key outputs'],
             ['sh build.sh']) + '\n')
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(unsafe, result.stderr)
@@ -3297,11 +3300,19 @@ class ManifestDiagnostics(ManifestTestCase):
                 self.assertEqual(result.stderr, message)
                 self.assertNotIn(unsafe, result.stderr)
                 self.assertNotIn(root_text, result.stderr)
-        for value in (unsafe, root_text + '/leak', 'early/../leak', '\ud800'):
-            with self.subTest(value=value[:8]):
+        for value, message in (
+                (unsafe, 'Unknown manifest target'),
+                (root_text + '/leak', 'Invalid manifest target'),
+                ('early/../leak', 'Invalid manifest target'),
+                ('\ud800', 'Invalid manifest target'),
+                ('generated: ' + root_text + '/leak', 'Unknown manifest target'),
+                ('x\u2028leak', 'Unknown manifest target')):
+            with self.subTest(target=value[:8]):
                 with self.assertRaises(ValueError) as caught:
                     bm.require([value])
-                self.assertEqual(str(caught.exception), 'Invalid manifest target')
+                self.assertEqual(str(caught.exception), message)
+                self.assertNotIn(root_text, str(caught.exception))
+                self.assertNotIn(value, str(caught.exception))
         with self.assertRaises(ValueError) as caught:
             bm.begin('early', {'mode': unsafe})
         self.assertEqual(str(caught.exception), 'Invalid manifest option mode')
@@ -3309,82 +3320,118 @@ class ManifestDiagnostics(ManifestTestCase):
             bm.begin('early', {'mode': 'none', 'extra': unsafe})
         self.assertEqual(str(caught.exception), 'Invalid manifest option keys')
 
-        # Scanned names are validated before they can become keys or diagnostics.
+        # Names with newlines or control characters are canonical POSIX paths,
+        # so they are valid inputs of E and S; diagnostics hide them behind the
+        # record path and a fixed reason instead of rejecting the record.
         (root / 'early/bad\nname.c').write_bytes(b'x')
+        (root / 'early/ctrl\x01.h').write_bytes(b'y')
         (root / 'early/sub\nname').mkdir()
-        (root / 'early/sub\nname/inner.c').write_bytes(b'x')
-        self.assertEqual(len(bm.early_files(root)), 95)
-        self.assert_diagnostic(catch_stale(bm, ['out/virt/virt.bin']), bm.RUN_HEADER,
-                               ['early: out/manifest/early.json invalid value inputs'],
-                               ['sh early/build.sh'],
-                               (root_text, 'bad\nname', 'sub\nname'))
-        with self.assertRaises(bm.StaleBuild) as caught:
-            bm.begin('early', {'mode': 'none'})
-        self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
-                               ['early: out/manifest/early.json invalid value inputs'],
-                               ['sh early/build.sh'],
-                               (root_text, 'bad\nname', 'sub\nname'))
-        self.assertFalse((root / 'out/manifest/early.pending.json').exists())
-        self.assertFalse((root / 'out/manifest/early.json').exists())
-        result = self.run_cli(root, 'begin', 'early')
+        (root / 'early/sub\nname/inner.c').write_bytes(b'z')
+        self.assertEqual(bm.early_files(root), spec_early_scan(root))
+        self.assertEqual(len(bm.early_files(root)), 98)
+        forbidden = (root_text, 'bad\nname', 'ctrl\x01', 'sub\nname')
+        exc = catch_stale(bm, ['out/virt/virt.bin'])
+        self.assertEqual(str(exc), refusal_text(
+            SPEC_RUN_HEADER, ['early: out/manifest/early.json missing key inputs'],
+            ['sh early/build.sh']))
+        for item in forbidden:
+            self.assertNotIn(item, str(exc))
+        bm.begin('early', {'mode': 'none'})
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            bm.finish('early', spec_outputs('early', {'mode': 'none'}))
+        self.assertNotIn('bad\nname', buffer.getvalue())
+        self.assertEqual(set(bm.require(['out/virt/virt.bin'])), {'out/virt/virt.bin'})
+        saved = (root / 'early/bad\nname.c').read_bytes()
+        (root / 'early/bad\nname.c').write_bytes(b'changed')
+        exc = catch_stale(bm, ['out/virt/virt.bin'])
+        self.assertEqual(str(exc), refusal_text(
+            SPEC_RUN_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+            ['sh early/build.sh']))
+        for item in forbidden:
+            self.assertNotIn(item, str(exc))
+        result = self.run_cli(root, 'finish', 'early',
+                              *spec_outputs('early', {'mode': 'none'}))
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+            SPEC_BUILD_HEADER, ['early: out/manifest/early.json missing'],
             ['sh early/build.sh']) + '\n')
-        self.assertNotIn('Traceback', result.stderr)
-        self.assertNotIn(root_text, result.stderr)
         self.assertNotIn('bad\nname', result.stderr)
+        (root / 'early/bad\nname.c').write_bytes(saved)
+        self.assertEqual(set(bm.require(['out/virt/virt.bin'])), {'out/virt/virt.bin'})
         (root / 'early/bad\nname.c').unlink()
-        (root / 'early/sub\nname/inner.c').unlink()
+        exc = catch_stale(bm, ['out/virt/virt.bin'])
+        self.assertEqual(str(exc), refusal_text(
+            SPEC_RUN_HEADER, ['early: out/manifest/early.json unexpected key inputs'],
+            ['sh early/build.sh']))
+        for rel in ('early/ctrl\x01.h', 'early/sub\nname/inner.c'):
+            (root / rel).unlink()
         (root / 'early/sub\nname').rmdir()
+        bm.begin('early', {'mode': 'none'})
+        with contextlib.redirect_stdout(io.StringIO()):
+            bm.finish('early', spec_outputs('early', {'mode': 'none'}))
+        self.assertEqual(set(bm.require(['out/virt/virt.bin'])), {'out/virt/virt.bin'})
 
-        (root / 'patches/x\nname.patch').write_bytes(b'x')
+        (root / 'patches/x\nname.patch').write_bytes(b'patch\n')
         (root / 'dts/sub\nname').mkdir()
-        (root / 'dts/sub\nname/x.dts').write_bytes(b'x')
-        self.assertTrue(all('name' not in rel for rel in bm.source_files(root)))
-        self.assert_diagnostic(catch_stale(bm, [SPEC_ADT]), bm.RUN_HEADER,
-                               ['sources: out/manifest/sources.json invalid value inputs'],
-                               ['python3 diagnostic_sources.py'],
-                               (root_text, 'x\nname', 'sub\nname'))
-        with self.assertRaises(bm.StaleBuild) as caught:
-            bm.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
-        self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
-                               ['sources: out/manifest/sources.json invalid value inputs'],
-                               ['python3 diagnostic_sources.py --entry'],
-                               (root_text, 'x\nname', 'sub\nname'))
-        self.assertFalse((root / 'out/manifest/sources.pending.json').exists())
-        result = self.run_cli(root, 'begin', 'sources', '--entry')
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, '')
-        self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER,
-            ['sources: out/manifest/sources.json invalid value inputs'],
-            ['python3 diagnostic_sources.py --entry']) + '\n')
-        self.assertNotIn('Traceback', result.stderr)
-        self.assertNotIn(root_text, result.stderr)
-        (root / 'patches/x\nname.patch').unlink()
+        (root / 'dts/sub\nname/x.dts').write_bytes(b'dts\n')
+        self.assertEqual(bm.source_files(root), spec_source_files(root))
+        for rel in ('patches/x\nname.patch', 'dts/sub\nname/x.dts'):
+            self.assertIn(rel, bm.source_files(root))
+        exc = catch_stale(bm, [SPEC_ADT])
+        self.assertEqual(str(exc), refusal_text(
+            SPEC_RUN_HEADER, ['sources: out/manifest/sources.json missing key inputs'],
+            ['python3 diagnostic_sources.py']))
+        for item in (root_text, 'x\nname', 'sub\nname'):
+            self.assertNotIn(item, str(exc))
+        raw = {'entry': True, 'source': 'vendored', 'xnu': False}
+        bm.begin('sources', raw)
+        outputs = spec_outputs('sources', spec_normalize('sources', raw, promote=True))
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            bm.finish('sources', outputs)
+        self.assertNotIn('x\nname', buffer.getvalue())
+        self.assertNotIn('sub\nname', buffer.getvalue())
+        self.assertEqual(set(bm.require([SPEC_ADT])), {SPEC_ADT})
+        (root / 'dts/sub\nname/x.dts').write_bytes(b'changed\n')
+        exc = catch_stale(bm, [SPEC_ADT])
+        self.assertEqual(str(exc), refusal_text(
+            SPEC_RUN_HEADER, ['sources: out/manifest/sources.json invalid value inputs'],
+            ['python3 diagnostic_sources.py']))
+        for item in (root_text, 'x\nname', 'sub\nname'):
+            self.assertNotIn(item, str(exc))
         (root / 'dts/sub\nname/x.dts').unlink()
         (root / 'dts/sub\nname').rmdir()
+        (root / 'patches/x\nname.patch').unlink()
+        bm.begin('sources', raw)
+        with contextlib.redirect_stdout(io.StringIO()):
+            bm.finish('sources', outputs)
+        self.assertEqual(set(bm.require([SPEC_ADT])), {SPEC_ADT})
 
         # A name that appears during the build is refused before any record or
-        # manifest line is written.
-        bm.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
-        (root / 'patches/late\nname.patch').write_bytes(b'x')
-        outputs = spec_outputs('sources', spec_normalize(
-            'sources', {'entry': True, 'source': 'vendored', 'xnu': False}, promote=True))
-        buffer = io.StringIO()
-        with self.assertRaises(bm.StaleBuild) as caught:
-            with contextlib.redirect_stdout(buffer):
-                bm.finish('sources', outputs)
-        self.assertEqual(buffer.getvalue(), '')
-        self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
-                               ['sources: out/manifest/sources.json invalid value inputs'],
-                               ['python3 diagnostic_sources.py --entry'],
-                               (root_text, 'late\nname'))
-        self.assertFalse((root / 'out/manifest/sources.json').exists())
-        self.assertFalse((root / 'out/manifest/sources.pending.json').exists())
-        (root / 'patches/late\nname.patch').unlink()
+        # manifest line is written, and the new name is never echoed.
+        bm.begin('sources', raw)
+        for rel in ('patches/late\nname.patch', 'patches/late\u2028name.patch'):
+            with self.subTest(late=rel[:12]):
+                target = root / rel
+                created = not target.exists()
+                if created:
+                    target.write_bytes(b'x')
+                buffer = io.StringIO()
+                with self.assertRaises(bm.StaleBuild) as caught:
+                    with contextlib.redirect_stdout(buffer):
+                        bm.finish('sources', outputs)
+                self.assertEqual(buffer.getvalue(), '')
+                self.assertEqual(str(caught.exception), refusal_text(
+                    SPEC_BUILD_HEADER,
+                    ['sources: out/manifest/sources.json invalid value inputs'],
+                    ['python3 diagnostic_sources.py --entry']))
+                for item in (root_text, 'late\nname', 'late\u2028name', '\u2028'):
+                    self.assertNotIn(item, str(caught.exception))
+                self.assertFalse((root / 'out/manifest/sources.json').exists())
+                self.assertFalse((root / 'out/manifest/sources.pending.json').exists())
+                target.unlink()
+                bm.begin('sources', raw)
 
         # The published manifest line has fixed stage and kind fields.
         bm.begin('efi', {})
@@ -3400,21 +3447,32 @@ class ManifestDiagnostics(ManifestTestCase):
         record_path = root / 'out/manifest/sources.json'
         original_record = record_path.read_text()
         leak = root_text + '/leak.c'
+        # Keys that are canonical relative paths pass record validity (spec B)
+        # and are refused as unexpected keys; invalid shapes are refused as
+        # invalid values.  Neither reason ever echoes the key.
         variants = (
-            ('space absolute', 'generated: ' + leak),
-            ('line separator', 'x\u2028' + leak),
-            ('paragraph separator', 'x\u2029' + leak),
-            ('next line', 'x\u0085' + leak),
-            ('tab', 'x\t' + leak),
-            ('bidi override', 'x\u202e' + leak),
-            ('drive', 'C:/' + root_text.lstrip('/') + '/leak.c'),
-            ('file url', 'file://' + root_text.lstrip('/') + '/leak.c'),
-            ('absolute', leak),
-            ('parent', 'early/../' + root_text.lstrip('/') + '/leak.c'),
+            ('space absolute', 'generated: ' + leak, 'unexpected key inputs',
+             'unexpected key outputs'),
+            ('line separator', 'x\u2028' + leak, 'unexpected key inputs',
+             'unexpected key outputs'),
+            ('paragraph separator', 'x\u2029' + leak, 'unexpected key inputs',
+             'unexpected key outputs'),
+            ('next line', 'x\u0085' + leak, 'unexpected key inputs',
+             'unexpected key outputs'),
+            ('tab', 'x\t' + leak, 'unexpected key inputs', 'unexpected key outputs'),
+            ('bidi override', 'x\u202e' + leak, 'unexpected key inputs',
+             'unexpected key outputs'),
+            ('drive', 'C:/' + root_text.lstrip('/') + '/leak.c', 'invalid value inputs',
+             'invalid value outputs'),
+            ('file url', 'file://' + root_text.lstrip('/') + '/leak.c', 'invalid value inputs',
+             'invalid value outputs'),
+            ('absolute', leak, 'invalid value inputs', 'invalid value outputs'),
+            ('parent', 'early/../' + root_text.lstrip('/') + '/leak.c', 'invalid value inputs',
+             'invalid value outputs'),
         )
         forbidden = (root_text, root.name, '/leak.c', 'leak.c', 'generated:', '\u2028', '\u2029',
                      '\u0085', '\u202e', '\t')
-        for name, key in variants:
+        for name, key, record_reason, output_reason in variants:
             with self.subTest(library_pending=name):
                 bm.begin('efi', {})
                 data = json.loads(pending_path.read_text())
@@ -3424,7 +3482,7 @@ class ManifestDiagnostics(ManifestTestCase):
                     bm.finish('efi', [SPEC_EFI])
                 text = str(caught.exception)
                 self.assertEqual(text, refusal_text(
-                    bm.BUILD_HEADER, ['efi: out/manifest/efi.json invalid value inputs'],
+                    SPEC_BUILD_HEADER, ['efi: out/manifest/efi.json invalid value inputs'],
                     ['sh build.sh']))
                 for item in forbidden:
                     self.assertNotIn(item, text)
@@ -3439,7 +3497,7 @@ class ManifestDiagnostics(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER, ['efi: out/manifest/efi.json invalid value inputs'],
+                    SPEC_BUILD_HEADER, ['efi: out/manifest/efi.json invalid value inputs'],
                     ['sh build.sh']) + '\n')
                 self.assertNotIn('Traceback', result.stderr)
                 for item in forbidden:
@@ -3451,8 +3509,8 @@ class ManifestDiagnostics(ManifestTestCase):
                 exc = catch_stale(bm, [SPEC_ADT])
                 text = str(exc)
                 self.assertEqual(text, refusal_text(
-                    bm.RUN_HEADER,
-                    ['sources: out/manifest/sources.json invalid value inputs'],
+                    SPEC_RUN_HEADER,
+                    ['sources: out/manifest/sources.json ' + record_reason],
                     ['python3 diagnostic_sources.py']))
                 for item in forbidden:
                     self.assertNotIn(item, text)
@@ -3461,8 +3519,8 @@ class ManifestDiagnostics(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER,
-                    ['sources: out/manifest/sources.json invalid value inputs',
+                    SPEC_BUILD_HEADER,
+                    ['sources: out/manifest/sources.json ' + record_reason,
                      'early: out/integration/mock.adt depends on stale sources'],
                     ['python3 diagnostic_sources.py', 'sh early/build.sh --upstream'])+ '\n')
                 self.assertNotIn('Traceback', result.stderr)
@@ -3474,8 +3532,8 @@ class ManifestDiagnostics(ManifestTestCase):
                 record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
                 exc = catch_stale(bm, [SPEC_ADT])
                 self.assertEqual(str(exc), refusal_text(
-                    bm.RUN_HEADER,
-                    ['sources: out/manifest/sources.json invalid value outputs'],
+                    SPEC_RUN_HEADER,
+                    ['sources: out/manifest/sources.json ' + output_reason],
                     ['python3 diagnostic_sources.py']))
                 for item in forbidden:
                     self.assertNotIn(item, str(exc))
@@ -3492,7 +3550,7 @@ class ManifestDiagnostics(ManifestTestCase):
         with self.assertRaises(bm.StaleBuild) as caught:
             bm.finish('early', outputs)
         self.assertEqual(str(caught.exception), refusal_text(
-            bm.BUILD_HEADER,
+            SPEC_BUILD_HEADER,
             ['early: early/cold.S changed during build (recorded %s, found missing)' %
              old_short],
             ['sh early/build.sh']))
@@ -3503,7 +3561,7 @@ class ManifestDiagnostics(ManifestTestCase):
         with self.assertRaises(bm.StaleBuild) as caught:
             bm.finish('early', outputs)
         self.assertEqual(str(caught.exception), refusal_text(
-            bm.BUILD_HEADER,
+            SPEC_BUILD_HEADER,
             ['early: early/cold.S changed during build (recorded %s, found missing)' %
              old_short,
              'early: early/cold_renamed.S changed during build (recorded missing, found %s)' %
@@ -3516,7 +3574,7 @@ class ManifestDiagnostics(ManifestTestCase):
         board.write_bytes(saved_board + b'\n# changed\n')
         exc = catch_stale(bm, [SPEC_ADT])
         self.assertEqual(str(exc), refusal_text(
-            bm.RUN_HEADER,
+            SPEC_RUN_HEADER,
             ['sources: board.toml changed (recorded %s, found %s)' % (
                 digest(saved_board)[:12], digest(saved_board + b'\n# changed\n')[:12])],
             ['python3 diagnostic_sources.py']))
@@ -3525,7 +3583,7 @@ class ManifestDiagnostics(ManifestTestCase):
         board.unlink()
         exc = catch_stale(bm, [SPEC_ADT])
         self.assertEqual(str(exc), refusal_text(
-            bm.RUN_HEADER, ['sources: board.toml missing'],
+            SPEC_RUN_HEADER, ['sources: board.toml missing'],
             ['python3 diagnostic_sources.py']))
         board.write_bytes(saved_board)
         self.assertEqual(set(bm.require([SPEC_ADT])), {SPEC_ADT})
@@ -3541,12 +3599,346 @@ class ManifestDiagnostics(ManifestTestCase):
             bm.finish('sources', spec_outputs(
                 'sources', spec_normalize('sources', sources_raw, promote=True)))
         self.assertEqual(str(caught.exception), refusal_text(
-            bm.BUILD_HEADER,
+            SPEC_BUILD_HEADER,
             ['sources: patches/ghost.patch changed during build '
              '(recorded %s, found missing)' % ('0' * 12)],
             ['python3 diagnostic_sources.py --entry']))
         self.assertFalse(record_path.exists())
         self.assertFalse(sources_pending.exists())
+
+    def test_specification_name_characters_are_valid_and_visible(self):
+        """Spaces, CJK, @ and + are ordinary name characters in S and E."""
+        cases = (
+            ('early/board v2.h', 'early', ('sources', 'cold', 'smp', 'early')),
+            ('patches/补丁.patch', 'sources', ('sources',)),
+            ('drivers/serial@0.c', 'sources', ('sources',)),
+            ('dts/board+2.dtsi', 'sources', ('sources',)),
+        )
+
+        def republish(bm, root):
+            for name in ('sources', 'cold', 'smp', 'early', 'efi'):
+                raw = SPEC_FULL_RAW[name]
+                bm.begin(name, raw)
+                options = spec_normalize(name, raw, promote=True)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bm.finish(name, spec_outputs(name, options))
+
+        for rel, owner, consumers in cases:
+            with self.subTest(stable=rel):
+                root, bm = self.fresh_records()
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b'original\n')
+                republish(bm, root)
+                targets = []
+                for name in ('sources', 'cold', 'smp', 'early', 'efi'):
+                    raw = SPEC_FULL_RAW[name]
+                    targets.extend(spec_outputs(name, spec_normalize(name, raw, promote=True)))
+                self.assertEqual(set(bm.require(targets)), set(targets))
+                for name in ('sources', 'cold', 'smp', 'early', 'efi'):
+                    raw = SPEC_FULL_RAW[name]
+                    expected = spec_inputs(root, name, spec_normalize(name, raw, promote=True))
+                    record = json.loads((root / 'out/manifest' / (name + '.json')).read_text())
+                    if name in consumers:
+                        self.assertIn(rel, expected)
+                        self.assertEqual(record['inputs'][rel], digest(b'original\n'))
+                    else:
+                        self.assertNotIn(rel, expected)
+                        self.assertNotIn(rel, record['inputs'])
+                    self.assertNotIn(str(root), record['inputs'])
+                old = digest(b'original\n')[:12]
+                new = digest(b'changed\n')[:12]
+                target.write_bytes(b'changed\n')
+                if owner == 'early':
+                    exc = catch_stale(bm, ['out/virt/virt.bin'])
+                    self.assertEqual(str(exc), refusal_text(
+                        SPEC_RUN_HEADER,
+                        ['early: %s changed (recorded %s, found %s)' % (rel, old, new)],
+                        ['sh early/build.sh']))
+                else:
+                    exc = catch_stale(bm, [SPEC_ADT])
+                    self.assertEqual(str(exc), refusal_text(
+                        SPEC_RUN_HEADER,
+                        ['sources: %s changed (recorded %s, found %s)' % (rel, old, new)],
+                        ['python3 diagnostic_sources.py']))
+                self.assertIn(rel, str(exc))
+                self.assertNotIn(str(root), str(exc))
+                target.unlink()
+                if owner == 'early':
+                    exc = catch_stale(bm, ['out/virt/virt.bin'])
+                    self.assertEqual(str(exc), refusal_text(
+                        SPEC_RUN_HEADER,
+                        ['early: out/manifest/early.json unexpected key inputs'],
+                        ['sh early/build.sh']))
+                else:
+                    exc = catch_stale(bm, [SPEC_ADT])
+                    self.assertEqual(str(exc), refusal_text(
+                        SPEC_RUN_HEADER,
+                        ['sources: out/manifest/sources.json unexpected key inputs'],
+                        ['python3 diagnostic_sources.py']))
+                self.assertNotIn(str(root), str(exc))
+            # A file created between begin and finish is refused with its path.
+            for phase in ('added', 'modified', 'deleted'):
+                with self.subTest(during=phase, rel=rel):
+                    root, bm = self.fresh_records()
+                    target = root / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    stage = 'early' if owner == 'early' else 'sources'
+                    raw = {'mode': 'none'} if stage == 'early' else \
+                        {'entry': True, 'source': 'vendored', 'xnu': False}
+                    if phase != 'added':
+                        target.write_bytes(b'original\n')
+                    bm.begin(stage, raw)
+                    if phase == 'added':
+                        target.write_bytes(b'new\n')
+                    elif phase == 'modified':
+                        target.write_bytes(b'changed\n')
+                    else:
+                        target.unlink()
+                    options = spec_normalize(stage, raw, promote=True)
+                    outputs = spec_outputs(stage, options)
+                    header = SPEC_BUILD_HEADER
+                    if phase == 'added':
+                        detail = 'changed during build (recorded missing, found %s)' % \
+                            digest(b'new\n')[:12]
+                    elif phase == 'modified':
+                        detail = 'changed during build (recorded %s, found %s)' % (old, new)
+                    else:
+                        detail = 'changed during build (recorded %s, found missing)' % old
+                    command = ['sh early/build.sh'] if stage == 'early' else \
+                        ['python3 diagnostic_sources.py --entry']
+                    with self.assertRaises(bm.StaleBuild) as caught:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            bm.finish(stage, outputs)
+                    self.assertEqual(str(caught.exception), refusal_text(
+                        header, ['%s: %s %s' % (stage, rel, detail)], command))
+                    self.assertIn(rel, str(caught.exception))
+                    self.assertNotIn(str(root), str(caught.exception))
+                    self.assertFalse((root / 'out/manifest' / (stage + '.json')).exists())
+                    self.assertFalse(
+                        (root / 'out/manifest' / (stage + '.pending.json')).exists())
+
+    def test_unknown_target_and_cli_arguments_use_fixed_text(self):
+        root, bm = self.fresh_records()
+        root_text = str(root)
+        samples = (
+            ('generated: ' + root_text + '/leak.c', 'Unknown manifest target'),
+            ('x\u2028' + root_text + '/leak.c', 'Unknown manifest target'),
+            ('early/board v2.h', 'Unknown manifest target'),
+            ('x\t' + root_text + '/leak.c', 'Unknown manifest target'),
+            (root_text + '/leak.c', 'Invalid manifest target'),
+            (str(root / 'out/virt/virt.bin'), 'Invalid manifest target'),
+            ('early/../leak.c', 'Invalid manifest target'),
+            ('\ud800', 'Invalid manifest target'),
+            ('', 'Invalid manifest target'),
+        )
+        for value, message in samples:
+            with self.subTest(target=value[:10]):
+                with self.assertRaises(ValueError) as caught:
+                    bm.require([value])
+                self.assertEqual(str(caught.exception), message)
+                for fragment in (root_text, root.name, 'generated:', '\u2028'):
+                    self.assertNotIn(fragment, str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            bm.require([Path('generated: ' + root_text + '/leak.c')])
+        self.assertEqual(str(caught.exception), 'Unknown manifest target')
+        self.assertNotIn(root_text, str(caught.exception))
+        for argv, message in (
+                (('begin', 'early', root_text + '/leak'), 'Invalid early options\n'),
+                (('begin', 'efi', root_text + '/leak'), 'Unexpected option <invalid>\n'),
+                (('begin', 'cold', '--x\u2028' + root_text), 'Unknown option <invalid>\n'),
+                (('begin', 'sources', '--entry', 'generated: ' + root_text),
+                 'Unknown option <invalid>\n'),
+                (('begin', 'late\u2028' + root_text), 'Unknown build stage: <invalid>\n')):
+            with self.subTest(argv=argv[:3]):
+                result = self.run_cli(root, *argv)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr, message)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertNotIn(root_text, result.stderr)
+        bm.begin('efi', {})
+        result = self.run_cli(root, 'finish', 'efi', root_text + '/leak')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            SPEC_BUILD_HEADER,
+            ['efi: out/manifest/efi.json invalid value outputs',
+             'efi: out/manifest/efi.json missing key outputs'],
+            ['sh build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(root_text, result.stderr)
+
+    def test_scan_errors_links_and_new_files_never_echo_unsafe_text(self):
+        def hidden_root(prefix='bm-hidden-'):
+            root = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+            self.addCleanup(shutil.rmtree, root, True)
+            shutil.copytree(records_template(), root, dirs_exist_ok=True)
+            return root, load_manifest(root)
+
+        def root_parts(root):
+            return [part for part in str(root).split('/') if part]
+
+        early_outputs = spec_outputs('early', {'mode': 'none'})
+        # A new header whose name contains U+2028: library and CLI finish.
+        root, bm = hidden_root()
+        root_text = str(root)
+        bm.begin('early', {'mode': 'none'})
+        (root / 'early/pre\u2028fix.h').write_bytes(b'x')
+        with self.assertRaises(bm.StaleBuild) as caught:
+            with contextlib.redirect_stdout(io.StringIO()):
+                bm.finish('early', early_outputs)
+        self.assertEqual(str(caught.exception), refusal_text(
+            SPEC_BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+            ['sh early/build.sh']))
+        for fragment in (root_text, root_text.lstrip('/'), root.name, '\u2028', 'pre'):
+            self.assertNotIn(fragment, str(caught.exception))
+        self.assertFalse((root / 'out/manifest/early.json').exists())
+        self.assertFalse((root / 'out/manifest/early.pending.json').exists())
+
+        root, bm = hidden_root()
+        root_text = str(root)
+        self.assertEqual(self.run_cli(root, 'begin', 'early').returncode, 0)
+        (root / 'early/pre\u2028fix.h').write_bytes(b'x')
+        result = self.run_cli(root, 'finish', 'early', *early_outputs)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            SPEC_BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+            ['sh early/build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        for fragment in (root_text, root_text.lstrip('/'), root.name, '\u2028', 'pre'):
+            self.assertNotIn(fragment, result.stderr)
+
+        # A directory named with U+2028 plus one directory per root component,
+        # with a header below it: library and CLI finish hide the whole path.
+        for entry in ('library', 'cli'):
+            with self.subTest(nested=entry):
+                root, bm = hidden_root()
+                root_text = str(root)
+                self.assertEqual(self.run_cli(root, 'begin', 'early').returncode, 0)
+                nested = root / 'early/pre\u2028'
+                for part in root_parts(root):
+                    nested = nested / part
+                nested.mkdir(parents=True)
+                (nested / 'test.h').write_bytes(b'x')
+                if entry == 'library':
+                    with self.assertRaises(bm.StaleBuild) as caught:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            bm.finish('early', early_outputs)
+                    text = str(caught.exception)
+                    self.assertEqual(text, refusal_text(
+                        SPEC_BUILD_HEADER,
+                        ['early: out/manifest/early.json invalid value inputs'],
+                        ['sh early/build.sh']))
+                else:
+                    result = self.run_cli(root, 'finish', 'early', *early_outputs)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, '')
+                    self.assertEqual(result.stderr, refusal_text(
+                        SPEC_BUILD_HEADER,
+                        ['early: out/manifest/early.json invalid value inputs'],
+                        ['sh early/build.sh']) + '\n')
+                    self.assertNotIn('Traceback', result.stderr)
+                    text = result.stderr
+                for fragment in (root_text, root_text.lstrip('/'), root.name,
+                                 '\u2028', 'test.h'):
+                    self.assertNotIn(fragment, text)
+                self.assertFalse((root / 'out/manifest/early.json').exists())
+                self.assertFalse((root / 'out/manifest/early.pending.json').exists())
+
+        # The same layout as a directory link is refused without echoing it.
+        root, bm = hidden_root()
+        root_text = str(root)
+        self.assertEqual(self.run_cli(root, 'begin', 'early').returncode, 0)
+        link = root / 'early/link\u2028'
+        for part in root_parts(root)[:-1]:
+            link = link / part
+        link.parent.mkdir(parents=True)
+        os.symlink(root / 'dts', link)
+        result = self.run_cli(root, 'finish', 'early', *early_outputs)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            SPEC_BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+            ['sh early/build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        for fragment in (root_text, root_text.lstrip('/'), root.name, '\u2028'):
+            self.assertNotIn(fragment, result.stderr)
+
+        # A directory link whose name embeds the root text without U+2028.
+        root, bm = hidden_root()
+        root_text = str(root)
+        self.assertEqual(self.run_cli(root, 'begin', 'early').returncode, 0)
+        link = root / 'early' / '/'.join(root_parts(root) + ['dirlink'])
+        link.parent.mkdir(parents=True)
+        os.symlink(root / 'dts', link)
+        result = self.run_cli(root, 'finish', 'early', *early_outputs)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, refusal_text(
+            SPEC_BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+            ['sh early/build.sh']) + '\n')
+        for fragment in (root_text, root_text.lstrip('/'), root.name):
+            self.assertNotIn(fragment, result.stderr)
+
+        # An unlistable directory whose relative path embeds the root text.
+        root, bm = hidden_root()
+        root_text = str(root)
+        bm.begin('early', {'mode': 'none'})
+        hidden_dir = root / 'early/pre\u2028' / '/'.join(root_parts(root))
+        hidden_dir.mkdir(parents=True)
+        (hidden_dir / 'inner.c').write_bytes(b'x')
+        os.chmod(hidden_dir, 0)
+        self.addCleanup(os.chmod, hidden_dir, 0o700)
+        with self.assertRaises(bm.StaleBuild) as caught:
+            with contextlib.redirect_stdout(io.StringIO()):
+                bm.finish('early', early_outputs)
+        self.assertEqual(str(caught.exception), refusal_text(
+            SPEC_BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+            ['sh early/build.sh']))
+        for fragment in (root_text, root_text.lstrip('/'), root.name, '\u2028'):
+            self.assertNotIn(fragment, str(caught.exception))
+        root, bm = hidden_root()
+        root_text = str(root)
+        hidden_dir = root / 'early/pre\u2028' / '/'.join(root_parts(root))
+        hidden_dir.mkdir(parents=True)
+        (hidden_dir / 'inner.c').write_bytes(b'x')
+        os.chmod(hidden_dir, 0)
+        self.addCleanup(os.chmod, hidden_dir, 0o700)
+        exc = catch_stale(bm, ['out/virt/virt.bin'])
+        self.assertEqual(str(exc), refusal_text(
+            SPEC_RUN_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+            ['sh early/build.sh']))
+        for fragment in (root_text, root_text.lstrip('/'), root.name, '\u2028'):
+            self.assertNotIn(fragment, str(exc))
+
+        # A valid name with an embedded absolute-path fragment is a normal
+        # input, is published unchanged, and is hidden only in diagnostics.
+        for rel in ('early/a /b/x.h', 'early/file:/tmp/x.h'):
+            with self.subTest(fragment_name=rel):
+                root, bm = hidden_root()
+                root_text = str(root)
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b'original\n')
+                self.assertTrue(bm._valid_path(rel))
+                self.assertFalse(bm._displayable(rel, root))
+                self.assertFalse(bm._display_path(rel, root))
+                self.assertIn(rel, bm.early_files(root))
+                self.assertEqual(bm.early_files(root), spec_early_scan(root))
+                bm.begin('early', {'mode': 'none'})
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bm.finish('early', early_outputs)
+                self.assertEqual(set(bm.require(['out/virt/virt.bin'])),
+                                 {'out/virt/virt.bin'})
+                target.write_bytes(b'changed\n')
+                exc = catch_stale(bm, ['out/virt/virt.bin'])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER,
+                    ['early: out/manifest/early.json invalid value inputs'],
+                    ['sh early/build.sh']))
+                self.assertNotIn(root_text, str(exc))
+                self.assertNotIn(rel, str(exc))
 
     def test_exception_text_is_never_spliced_into_diagnostics(self):
         root, bm = self.fresh_records()
@@ -3562,12 +3954,12 @@ class ManifestDiagnostics(ManifestTestCase):
         os.scandir = denied
         try:
             exc = catch_stale(bm, ['out/virt/virt.bin'])
-            self.assert_diagnostic(exc, bm.RUN_HEADER, ['early: early unreadable'],
+            self.assert_diagnostic(exc, SPEC_RUN_HEADER, ['early: early unreadable'],
                                    ['sh early/build.sh'],
                                    (secret, 'secret-abs', 'Permission denied', str(root)))
             state['suffix'] = '/dts'
             exc = catch_stale(bm, [SPEC_ADT])
-            self.assert_diagnostic(exc, bm.RUN_HEADER, ['sources: dts unreadable'],
+            self.assert_diagnostic(exc, SPEC_RUN_HEADER, ['sources: dts unreadable'],
                                    ['python3 diagnostic_sources.py'],
                                    (secret, 'secret-abs', 'Permission denied', str(root)))
         finally:
@@ -3598,7 +3990,7 @@ class ManifestDiagnostics(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER, ['early: early unreadable'], ['sh early/build.sh']) + '\n')
+            SPEC_BUILD_HEADER, ['early: early unreadable'], ['sh early/build.sh']) + '\n')
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(secret, result.stderr)
         self.assertNotIn(str(root), result.stderr)
@@ -3607,7 +3999,7 @@ class ManifestDiagnostics(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER,
+            SPEC_BUILD_HEADER,
             ['sources: out/manifest/sources.json unreadable',
              'early: out/integration/mock.adt depends on stale sources',
              'early: out/xnu-objects/bcopy.o depends on stale sources'],
@@ -3627,7 +4019,7 @@ class ManifestDiagnostics(ManifestTestCase):
                 bm.finish('efi', [SPEC_EFI])
         finally:
             os.replace = real_replace
-        self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
+        self.assert_diagnostic(caught.exception, SPEC_BUILD_HEADER,
                                ['efi: out/manifest/efi.json unreadable'], ['sh build.sh'],
                                (secret, 'replace failed', str(root)))
         self.assertFalse((root / 'out/manifest/efi.json').exists())
@@ -3759,7 +4151,7 @@ class ManifestCompositeRecovery(ManifestTestCase):
                     with self.assertRaises(bm.StaleBuild) as caught:
                         bm.finish(stage, outputs)
                     message = str(caught.exception)
-                    self.assertTrue(message.startswith(bm.BUILD_HEADER), message)
+                    self.assertTrue(message.startswith(SPEC_BUILD_HEADER), message)
                     found = problem_lines(caught.exception)
                     self.assertEqual(command_lines(caught.exception), expected_commands)
                     for stage_name, path, reason in evidence:
@@ -3834,12 +4226,12 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
         self.assertEqual(self.bm.early_files(self.root), spec_early_scan(self.root))
         self.assertEqual(len(self.bm.early_files(self.root)), 95)
         self.assertEqual(len(self.bm.require(targets)), 177)
-        for stage in self.bm.STAGES:
+        for stage in SPEC_STAGES:
             raw = SPEC_FULL_RAW[stage]
             self.begin(stage, raw)
             options = spec_normalize(stage, raw, promote=True)
             self.finish(stage, spec_outputs(stage, options))
-        for stage in self.bm.STAGES:
+        for stage in SPEC_STAGES:
             record = self.read_record(stage)
             for rel in ('early/unrelated.txt', 'early/pipe.txt', 'early/notes.txt'):
                 self.assertNotIn(rel, record['inputs'])
@@ -3853,19 +4245,19 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
 
         root, bm = case(lambda r: os.symlink('missing-target', r / 'early/bad.c'))
         exc = catch_stale(bm, ['out/virt/virt.bin'])
-        self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+        self.assertEqual(str(exc), refusal_text(SPEC_RUN_HEADER,
                                                 ['early: early/bad.c unreadable'],
                                                 ['sh early/build.sh']))
         self.assertNotIn(str(root), str(exc))
         exc = catch_stale(bm, [SPEC_ADT])
-        self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+        self.assertEqual(str(exc), refusal_text(SPEC_RUN_HEADER,
                                                 ['sources: early/bad.c unreadable'],
                                                 ['python3 diagnostic_sources.py']))
         result = self.run_cli(root, 'begin', 'early')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, refusal_text(
-            bm.BUILD_HEADER, ['early: early/bad.c unreadable'],
+            SPEC_BUILD_HEADER, ['early: early/bad.c unreadable'],
             ['sh early/build.sh']) + '\n')
         self.assertNotIn('Traceback', result.stderr)
         self.assertNotIn(str(root), result.stderr)
@@ -3874,12 +4266,12 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
             with self.subTest(dirlink=name):
                 root, bm = case(lambda r, n=name: os.symlink(r / 'dts', r / 'early' / n))
                 exc = catch_stale(bm, ['out/virt/virt.bin'])
-                self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                self.assertEqual(str(exc), refusal_text(SPEC_RUN_HEADER,
                                                         ['early: early/%s unreadable' % name],
                                                         ['sh early/build.sh']))
         root, bm = case(lambda r: os.mkfifo(r / 'early/pipe.c'))
         exc = catch_stale(bm, ['out/virt/virt.bin'])
-        self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+        self.assertEqual(str(exc), refusal_text(SPEC_RUN_HEADER,
                                                 ['early: early/pipe.c unreadable'],
                                                 ['sh early/build.sh']))
         root, bm = case(lambda r: os.mkfifo(r / 'early/pipe.txt'))
@@ -3891,7 +4283,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
             with self.subTest(dangling=rel):
                 root, bm = case(lambda r, p=rel: os.symlink('missing-target', r / p))
                 exc = catch_stale(bm, [SPEC_ADT])
-                self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                self.assertEqual(str(exc), refusal_text(SPEC_RUN_HEADER,
                                                         ['sources: %s unreadable' % rel],
                                                         ['python3 diagnostic_sources.py']))
                 self.assertNotIn(str(root), str(exc))
@@ -3902,7 +4294,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER, ['sources: %s unreadable' % rel],
+                    SPEC_BUILD_HEADER, ['sources: %s unreadable' % rel],
                     ['python3 diagnostic_sources.py --entry']) + '\n')
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertNotIn(str(root), result.stderr)
@@ -3912,18 +4304,18 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
             with self.subTest(leaf=rel):
                 root, bm = case(setup)
                 exc = catch_stale(bm, [SPEC_ADT])
-                self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                self.assertEqual(str(exc), refusal_text(SPEC_RUN_HEADER,
                                                         ['sources: %s unreadable' % rel],
                                                         ['python3 diagnostic_sources.py']))
         root, bm = case(lambda r: os.symlink('missing-target', r / 'feeds.toml'))
         exc = catch_stale(bm, [SPEC_ADT])
-        self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+        self.assertEqual(str(exc), refusal_text(SPEC_RUN_HEADER,
                                                 ['sources: feeds.toml unreadable'],
                                                 ['python3 diagnostic_sources.py']))
         root, bm = case(lambda r: (r / 'patches/unrelated.txt').write_bytes(b'patch text\n'))
         exc = catch_stale(bm, [SPEC_ADT])
         self.assertEqual(str(exc), refusal_text(
-            bm.RUN_HEADER, ['sources: out/manifest/sources.json missing key inputs'],
+            SPEC_RUN_HEADER, ['sources: out/manifest/sources.json missing key inputs'],
             ['python3 diagnostic_sources.py']))
         self.assertIn('patches/unrelated.txt', bm.source_files(root))
         self.assertNotIn('patches/unrelated.txt', bm.early_files(root))
@@ -3949,27 +4341,26 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
         self.assertEqual(self.bm.early_files(self.root), spec_early_scan(self.root))
         self.assertEqual(len(self.bm.early_files(self.root)), 95)
         self.assertEqual(len(self.bm.require(targets)), 177)
-        for stage in self.bm.STAGES:
+        for stage in SPEC_STAGES:
             options = SPEC_FULL_RAW[stage]
             self.begin(stage, options)
             normalized = spec_normalize(stage, options, promote=True)
             self.finish(stage, spec_outputs(stage, normalized))
-        for stage in self.bm.STAGES:
+        for stage in SPEC_STAGES:
             record = self.read_record(stage)
             for rel in odd:
                 self.assertNotIn(rel, record['inputs'])
         self.assertEqual(len(self.bm.require(targets)), 177)
 
         # Files with an E suffix keep rejecting invalid names without echoing them.
-        rejected = (('early/back\\slash.c', 'back\\slash'), ('early/line\nbreak.c', 'line\nbreak'),
-                    ('early/sub\nname/inner.c', 'sub\nname'))
+        rejected = (('early/back\\slash.c', 'back\\slash'),)
         for rel, fragment in rejected:
             with self.subTest(rejected=rel[:14]):
                 root, bm = self.fresh_records()
                 self.touch_in(root, rel, b'x')
                 exc = catch_stale(bm, ['out/virt/virt.bin'])
                 self.assertEqual(str(exc), refusal_text(
-                    bm.RUN_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+                    SPEC_RUN_HEADER, ['early: out/manifest/early.json invalid value inputs'],
                     ['sh early/build.sh']))
                 self.assertNotIn(fragment, str(exc))
                 self.assertNotIn(str(root), str(exc))
@@ -3977,18 +4368,51 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER,
+                    SPEC_BUILD_HEADER,
                     ['early: out/manifest/early.json invalid value inputs'],
                     ['sh early/build.sh']) + '\n')
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertNotIn(fragment, result.stderr)
                 self.assertNotIn(str(root), result.stderr)
+        # Newline and control characters are canonical POSIX name characters:
+        # such files are valid E inputs, only their display is withheld.
+        for rel in ('early/line\nbreak.c', 'early/sub\nname/inner.c'):
+            with self.subTest(hidden_input=rel[:14]):
+                root, bm = self.fresh_records()
+                self.touch_in(root, rel, b'x')
+                self.assertEqual(bm.early_files(root), spec_early_scan(root))
+                self.assertIn(rel, bm.early_files(root))
+                exc = catch_stale(bm, ['out/virt/virt.bin'])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER,
+                    ['early: out/manifest/early.json missing key inputs'],
+                    ['sh early/build.sh']))
+                self.assertNotIn(str(root), str(exc))
+                self.assertNotIn(rel, str(exc))
+                bm.begin('early', {'mode': 'none'})
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bm.finish('early', spec_outputs('early', {'mode': 'none'}))
+                self.assertEqual(set(bm.require(['out/virt/virt.bin'])),
+                                 {'out/virt/virt.bin'})
+                (root / rel).write_bytes(b'changed')
+                exc = catch_stale(bm, ['out/virt/virt.bin'])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER,
+                    ['early: out/manifest/early.json invalid value inputs'],
+                    ['sh early/build.sh']))
+                self.assertNotIn(str(root), str(exc))
+                self.assertNotIn(rel, str(exc))
         # Raw non UTF-8 names with an E suffix are rejected the same way.
         # The name rules are also checked directly so hosts that cannot create
         # such files still cover the decision.
-        self.assertIsNone(self.bm._safe_text('early/raw\udcff.c'))
         self.assertFalse(self.bm._valid_path('early/raw\udcff.c'))
-        self.assertFalse(self.bm._legal_input_key('sources', 'early/raw\udcff.c'))
+        self.assertFalse(self.bm._displayable('early/raw\udcff.c', self.root))
+        self.assertTrue(self.bm._valid_path('early/board v2.h'))
+        for name in ('early/board v2.h', 'patches/补丁.patch',
+                     'drivers/serial@0.c', 'dts/board+2.dtsi'):
+            self.assertTrue(self.bm._valid_path(name), name)
+            self.assertTrue(self.bm._displayable(name, self.root), name)
+            self.assertTrue(self.bm._display_path(name, self.root), name)
         root, bm = self.fresh_records()
         raw_suffix = os.fsencode(str(root)) + b'/early/raw\xff.c'
         try:
@@ -4000,7 +4424,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
             os.close(handle)
             exc = catch_stale(bm, ['out/virt/virt.bin'])
             self.assertEqual(str(exc), refusal_text(
-                bm.RUN_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+                SPEC_RUN_HEADER, ['early: out/manifest/early.json invalid value inputs'],
                 ['sh early/build.sh']))
             self.assertNotIn('raw', str(exc).replace('Stale build', '').replace(
                 'Rebuild', ''))
@@ -4008,7 +4432,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stdout, '')
             self.assertEqual(result.stderr, refusal_text(
-                bm.BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+                SPEC_BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
                 ['sh early/build.sh']) + '\n')
             self.assertNotIn('Traceback', result.stderr)
             self.assertNotIn(str(root), result.stderr)
@@ -4021,37 +4445,55 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
                 expected = 'early: out/manifest/early.json invalid value inputs' \
                     if fragment else 'early: %s unreadable' % name
                 self.assertEqual(str(exc), refusal_text(
-                    bm.RUN_HEADER, [expected], ['sh early/build.sh']))
+                    SPEC_RUN_HEADER, [expected], ['sh early/build.sh']))
                 if fragment:
                     self.assertNotIn(fragment, str(exc))
                 self.assertNotIn(str(root), str(exc))
-        # S follows B: every ordinary file is an input, so an invalid name is
-        # refused whatever its suffix.
-        for rel, fragment in (('dts/line\nbreak.txt', 'line\nbreak'),
-                              ('patches/back\\slash.txt', 'back\\slash'),
-                              ('patches/line\nbreak', 'line\nbreak')):
-            with self.subTest(sources=rel[:14]):
+        # S follows B: every ordinary file is an input, so a path that is not a
+        # canonical relative path is refused, while newline names are valid
+        # inputs whose text is never shown.
+        root, bm = self.fresh_records()
+        self.touch_in(root, 'patches/back\\slash.txt', b'x')
+        exc = catch_stale(bm, [SPEC_ADT])
+        self.assertEqual(str(exc), refusal_text(
+            SPEC_RUN_HEADER, ['sources: out/manifest/sources.json invalid value inputs'],
+            ['python3 diagnostic_sources.py']))
+        self.assertNotIn('back\\slash', str(exc))
+        self.assertNotIn(str(root), str(exc))
+        result = self.run_cli(root, 'begin', 'sources', '--entry')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, refusal_text(
+            SPEC_BUILD_HEADER,
+            ['sources: out/manifest/sources.json invalid value inputs'],
+            ['python3 diagnostic_sources.py --entry']) + '\n')
+        self.assertNotIn('back\\slash', result.stderr)
+        self.assertNotIn(str(root), result.stderr)
+        for rel in ('dts/line\nbreak.txt', 'patches/line\nbreak/inner.dts'):
+            with self.subTest(sources_hidden=rel[:14]):
                 root, bm = self.fresh_records()
-                if rel.endswith('break'):
-                    (root / rel).mkdir(parents=True)
-                    (root / rel / 'inner.dts').write_bytes(b'x')
-                else:
-                    self.touch_in(root, rel, b'x')
+                self.touch_in(root, rel, b'x')
+                self.assertIn(rel, bm.source_files(root))
                 exc = catch_stale(bm, [SPEC_ADT])
                 self.assertEqual(str(exc), refusal_text(
-                    bm.RUN_HEADER,
+                    SPEC_RUN_HEADER,
+                    ['sources: out/manifest/sources.json missing key inputs'],
+                    ['python3 diagnostic_sources.py']))
+                self.assertNotIn(rel, str(exc))
+                self.assertNotIn(str(root), str(exc))
+                raw = {'entry': True, 'source': 'vendored', 'xnu': False}
+                bm.begin('sources', raw)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bm.finish('sources', spec_outputs(
+                        'sources', spec_normalize('sources', raw, promote=True)))
+                self.assertEqual(set(bm.require([SPEC_ADT])), {SPEC_ADT})
+                (root / rel).write_bytes(b'changed')
+                exc = catch_stale(bm, [SPEC_ADT])
+                self.assertEqual(str(exc), refusal_text(
+                    SPEC_RUN_HEADER,
                     ['sources: out/manifest/sources.json invalid value inputs'],
                     ['python3 diagnostic_sources.py']))
-                self.assertNotIn(fragment, str(exc))
+                self.assertNotIn(rel, str(exc))
                 self.assertNotIn(str(root), str(exc))
-                result = self.run_cli(root, 'begin', 'sources', '--entry')
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER,
-                    ['sources: out/manifest/sources.json invalid value inputs'],
-                    ['python3 diagnostic_sources.py --entry']) + '\n')
-                self.assertNotIn(fragment, result.stderr)
-                self.assertNotIn(str(root), result.stderr)
 
     @staticmethod
     def touch_in(root, rel, data):
@@ -4159,7 +4601,7 @@ class ManifestSpecialFiles(ManifestTestCase):
                 payload = self.library(root, ('require', ['out/virt/virt.bin']))
                 self.assertEqual(payload, {
                     'out': '', 'err': '', 'status': 'stale',
-                    'text': refusal_text(bm.RUN_HEADER,
+                    'text': refusal_text(SPEC_RUN_HEADER,
                                          ['early: out/virt/virt.bin unreadable'],
                                          ['sh early/build.sh'])})
                 self.assertEqual(set(bm.require([SPEC_EFI])), {SPEC_EFI})
@@ -4168,7 +4610,7 @@ class ManifestSpecialFiles(ManifestTestCase):
                 payload = self.library(root, ('finish', 'early', early_outputs))
                 self.assertEqual(payload['status'], 'stale')
                 self.assertEqual(payload['text'], refusal_text(
-                    bm.BUILD_HEADER, ['early: out/virt/virt.bin unreadable'],
+                    SPEC_BUILD_HEADER, ['early: out/virt/virt.bin unreadable'],
                     ['sh early/build.sh']))
                 self.assertFalse((root / 'out/manifest/early.json').exists())
                 self.assertFalse((root / 'out/manifest/early.pending.json').exists())
@@ -4178,7 +4620,7 @@ class ManifestSpecialFiles(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER, ['early: out/virt/virt.bin unreadable'],
+                    SPEC_BUILD_HEADER, ['early: out/virt/virt.bin unreadable'],
                     ['sh early/build.sh']) + '\n')
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertNotIn(str(root), result.stderr)
@@ -4187,7 +4629,7 @@ class ManifestSpecialFiles(ManifestTestCase):
                 self.replace_with_special(root, kind, 'out/manifest/early.json')
                 payload = self.library(root, ('require', ['out/virt/virt.bin']))
                 self.assertEqual(payload['text'], refusal_text(
-                    bm.RUN_HEADER, ['early: out/manifest/early.json unreadable'],
+                    SPEC_RUN_HEADER, ['early: out/manifest/early.json unreadable'],
                     ['sh early/build.sh']))
                 # A staged path.
                 root, bm = make_root()
@@ -4198,7 +4640,7 @@ class ManifestSpecialFiles(ManifestTestCase):
                 self.make_special(kind, pending)
                 payload = self.library(root, ('finish', 'early', early_outputs))
                 self.assertEqual(payload['text'], refusal_text(
-                    bm.BUILD_HEADER, ['early: out/manifest/early.json unreadable'],
+                    SPEC_BUILD_HEADER, ['early: out/manifest/early.json unreadable'],
                     ['sh early/build.sh']))
                 self.assertFalse((root / 'out/manifest/early.json').exists())
                 root, bm = make_root()
@@ -4211,7 +4653,7 @@ class ManifestSpecialFiles(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER, ['early: out/manifest/early.json unreadable'],
+                    SPEC_BUILD_HEADER, ['early: out/manifest/early.json unreadable'],
                     ['sh early/build.sh']) + '\n')
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertNotIn(str(root), result.stderr)
@@ -4220,13 +4662,13 @@ class ManifestSpecialFiles(ManifestTestCase):
                 self.replace_with_special(root, kind, 'out/integration/mock.adt')
                 payload = self.library(root, ('require', [SPEC_ADT]))
                 self.assertEqual(payload['text'], refusal_text(
-                    bm.RUN_HEADER, ['sources: out/integration/mock.adt unreadable'],
+                    SPEC_RUN_HEADER, ['sources: out/integration/mock.adt unreadable'],
                     ['python3 diagnostic_sources.py']))
                 self.assertEqual(set(bm.require(['out/virt/virt.bin'])),
                                  {'out/virt/virt.bin'})
                 payload = self.library(root, ('begin', 'early', {'mode': 'upstream'}))
                 self.assertEqual(payload['text'], refusal_text(
-                    bm.BUILD_HEADER,
+                    SPEC_BUILD_HEADER,
                     ['sources: out/integration/mock.adt unreadable',
                      'early: out/integration/mock.adt depends on stale sources',
                      'early: out/integration/mock.adt unreadable'],
@@ -4236,7 +4678,7 @@ class ManifestSpecialFiles(ManifestTestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER,
+                    SPEC_BUILD_HEADER,
                     ['sources: out/integration/mock.adt unreadable',
                      'early: out/integration/mock.adt depends on stale sources',
                      'early: out/integration/mock.adt unreadable'],
@@ -4247,12 +4689,12 @@ class ManifestSpecialFiles(ManifestTestCase):
                 self.replace_with_special(root, kind, 'probe.zig')
                 payload = self.library(root, ('begin', 'efi', {}))
                 self.assertEqual(payload['text'], refusal_text(
-                    bm.BUILD_HEADER, ['efi: probe.zig unreadable'], ['sh build.sh']))
+                    SPEC_BUILD_HEADER, ['efi: probe.zig unreadable'], ['sh build.sh']))
                 self.assertFalse((root / 'out/manifest/efi.pending.json').exists())
                 result = self.cli(root, 'begin', 'efi')
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stderr, refusal_text(
-                    bm.BUILD_HEADER, ['efi: probe.zig unreadable'],
+                    SPEC_BUILD_HEADER, ['efi: probe.zig unreadable'],
                     ['sh build.sh']) + '\n')
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertNotIn(str(root), result.stderr)
@@ -4272,12 +4714,12 @@ class ManifestSpecialFiles(ManifestTestCase):
         os.symlink('missing-target', root / 'out/c2q.efi')
         exc = catch_stale(bm, [SPEC_EFI])
         self.assertEqual(str(exc), refusal_text(
-            bm.RUN_HEADER, ['efi: out/c2q.efi missing'], ['sh build.sh']))
+            SPEC_RUN_HEADER, ['efi: out/c2q.efi missing'], ['sh build.sh']))
         (root / 'out/c2q.efi').unlink()
         os.symlink(root / 'out/virt', root / 'out/c2q.efi')
         exc = catch_stale(bm, [SPEC_EFI])
         self.assertEqual(str(exc), refusal_text(
-            bm.RUN_HEADER, ['efi: out/c2q.efi unreadable'], ['sh build.sh']))
+            SPEC_RUN_HEADER, ['efi: out/c2q.efi unreadable'], ['sh build.sh']))
 
     @staticmethod
     def touch_in(root, rel, data):
@@ -4316,7 +4758,7 @@ def make_records(root, sources=None, cold=None, early=None):
         'efi': {},
     }
     built = {}
-    for stage in bm.STAGES:
+    for stage in SPEC_STAGES:
         bm.begin(stage, defaults[stage])
         options = spec_normalize(stage, defaults[stage], promote=True)
         outputs = spec_outputs(stage, options)
@@ -4374,7 +4816,7 @@ def hash_tree(root, files):
 
 def record_files(bm, root):
     files = set()
-    for stage in bm.STAGES:
+    for stage in SPEC_STAGES:
         record = json.loads((Path(root) / 'out/manifest' / (stage + '.json')).read_text())
         files.update(record['inputs'])
         files.update(record['outputs'])
@@ -4439,7 +4881,7 @@ def run_copy_suite(case, root, bm):
     files = record_files(bm, root)
     original = hash_tree(root, files)
     originals_text = {stage: (root / 'out/manifest' / (stage + '.json')).read_text()
-                      for stage in bm.STAGES}
+                      for stage in SPEC_STAGES}
     source_option = json.loads(originals_text['sources'])['options']['source']
     smp_command = 'python3 -c "import xnu_smp; xnu_smp.build()"'
 
@@ -4459,7 +4901,7 @@ def run_copy_suite(case, root, bm):
 
     def refusal(copy_bm, selection):
         exc = catch_stale(copy_bm, selection)
-        case.assertTrue(str(exc).startswith(copy_bm.RUN_HEADER), str(exc))
+        case.assertTrue(str(exc).startswith(SPEC_RUN_HEADER), str(exc))
         return problem_lines(exc), command_lines(exc), str(exc)
 
     def verify(copy_bm, commands, selection, expected_lines):
@@ -4700,7 +5142,7 @@ def run_copy_suite(case, root, bm):
             case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
             with case.assertRaises(cb.StaleBuild) as caught:
                 cb.begin('cold', {'context': True})
-            case.assertTrue(str(caught.exception).startswith(cb.BUILD_HEADER))
+            case.assertTrue(str(caught.exception).startswith(SPEC_BUILD_HEADER))
             case.assertIn('sources: %s changed' % spec_rel, str(caught.exception))
             case.assertIn('cold: out/integration/mock.adt depends on stale sources',
                           str(caught.exception))
@@ -4868,20 +5310,20 @@ class ManifestRealRecords(ManifestTestCase):
             check_real_records(self.bm, {'GITHUB_ACTIONS': 'true'})
         message = str(caught.exception)
         self.assertTrue(message.startswith('complete build records required: '))
-        for stage in self.bm.STAGES:
+        for stage in SPEC_STAGES:
             self.assertIn(stage, message)
         for environ in ({}, {'GITHUB_ACTIONS': 'True'}, {'GITHUB_ACTIONS': '1'},
                         {'GITHUB_ACTIONS': 'false'}, {'GITHUB_ACTIONS': 'true '}):
             with self.subTest(environ=environ):
                 with self.assertRaises(unittest.SkipTest) as skipped:
                     check_real_records(self.bm, environ)
-                for stage in self.bm.STAGES:
+                for stage in SPEC_STAGES:
                     self.assertIn(stage, str(skipped.exception))
 
     def test_environment_branch_requires_archive_and_full_options(self):
         bm, built = make_records(self.root, sources={
             'entry': True, 'source': 'archive', 'xnu': False})
-        for stage in bm.STAGES:
+        for stage in SPEC_STAGES:
             record = json.loads((self.root / 'out/manifest' / (stage + '.json')).read_text())
             self.assertEqual(record['options'], SPEC_REAL_OPTIONS[stage])
         self.assertEqual(len(check_real_records(bm, {})), 177)
@@ -5922,7 +6364,7 @@ print('RESULT_JSON:' + json.dumps(results))
         smp_input.write_bytes(smp_input.read_bytes() + b'\n# changed\n')
         with self.assertRaises(bm.StaleBuild) as caught:
             bm.finish('smp', smp_outputs)
-        self.assertTrue(str(caught.exception).startswith(bm.BUILD_HEADER))
+        self.assertTrue(str(caught.exception).startswith(SPEC_BUILD_HEADER))
         self.assertIn('sources: early/smp.S changed', str(caught.exception))
         self.assertIn('smp: early/smp.S changed during build', str(caught.exception))
         self.assertEqual(command_lines(caught.exception), [
