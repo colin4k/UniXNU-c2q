@@ -1,0 +1,203 @@
+// QEMU virt only. Cycle one secondary at a time so the boot CPU can
+// verify both the forwarded deadlines and each fresh PSCI context.
+extern void hp_init(void);
+extern void hp_depart(unsigned,uint64_t);
+extern uint64_t hp_dispatch(unsigned);
+extern unsigned hp_rejoin(unsigned,uint64_t);
+extern unsigned hp_check_local(void);
+
+#define HP_CYCLES 2
+#define PPI (1u<<27)
+#define HP_COOKIE(i,g) (COOKIE(i)+((uint64_t)(g)<<16))
+struct hp_record {
+    uint64_t start,due,notified,sgi,ppi,drained,off,on,cookie,joined,local_due,local_irq;
+    uint64_t order,fires,offline,online;
+};
+static struct hp_record history[CPU_COUNT][HP_CYCLES];
+static struct {
+    uint64_t request,ack,leaving,ready;
+    uint64_t generation;
+} state[CPU_COUNT];
+static struct {
+    uint64_t received,next;
+    unsigned source,vector;
+    struct hp_record *record;
+} hp_irq[CPU_COUNT];
+
+static void check_boot_cookie(unsigned i,uint64_t cookie)
+{
+    unsigned g=LOAD(&state[i].generation);
+    CHECK(g<=HP_CYCLES && cookie==HP_COOKIE(i,g));
+    if (g) {
+        CHECK(i && LOAD(&state[i].leaving)==g);
+        history[i][g-1].cookie=cookie;
+    }
+}
+static void relay(void *last) { (void)last; smp_fail(__LINE__); }
+static void mask_irqs(unsigned i)
+{
+    WRITE(cntv_ctl_el0,0);
+    MMIO(SGI(i)+0x180)=PPI|1;
+    SYNC();
+    CHECK(!((MMIO(SGI(i)+0x100)|MMIO(SGI(i)+0x200)|MMIO(SGI(i)+0x300))&(PPI|1)));
+}
+void notify_boot(unsigned i)
+{
+    unsigned g=LOAD(&state[i].generation)+1;
+    CHECK(i==index_cpu() && g<=HP_CYCLES);
+    history[i][g-1].notified=REG(cntvct_el0);
+    STORE(&state[i].ack,g);
+    __asm__ volatile("dsb ishst\n msr icc_sgi1r_el1,%0\n isb" :: "r"(1ULL) : "memory");
+}
+void receive_sgi(uint64_t iar)
+{
+    unsigned i=index_cpu(), src=hp_irq[i].source;
+    struct hp_record *r=hp_irq[i].record;
+    identity(i,i,0);
+    CHECK(src && src<CPU_COUNT && (iar==0 || iar==27) && iar==hp_irq[i].vector);
+    CHECK(!LOAD(&hp_irq[i].received) && (MMIO(SGI(i)+0x300)&(1u<<iar)));
+    if (!iar) {
+        CHECK(!i && LOAD(&state[src].ack)==LOAD(&state[src].request));
+        r->sgi=REG(cntvct_el0);
+    } else {
+        uint64_t due=i?r->local_due:r->due;
+        CHECK(REG(cntv_cval_el0)==due && (REG(cntv_ctl_el0)&7)==5);
+        uint64_t now=REG(cntvct_el0);
+        CHECK(now>=due);
+        if (i) r->local_irq=now;
+        else r->ppi=now;
+        WRITE(cntv_ctl_el0,0);
+    }
+    SYNC();
+    WRITE(icc_eoir1_el1,iar);
+    SYNC();
+    CHECK(!((MMIO(SGI(i)+0x200)|MMIO(SGI(i)+0x300))&(1u<<iar)));
+    hp_irq[i].next=hp_dispatch(src);
+    ++cores[i].arrivals;
+    STORE(&hp_irq[i].received,1);
+}
+static uint64_t service_irq(unsigned src,struct hp_record *r,unsigned vector)
+{
+    unsigned i=index_cpu();
+    hp_irq[i].source=src;
+    hp_irq[i].vector=vector;
+    hp_irq[i].record=r;
+    STORE(&hp_irq[i].received,0);
+    if (vector==27) {
+        WRITE(cntv_cval_el0,i?r->local_due:r->due);
+        WRITE(cntv_ctl_el0,1);
+        SYNC();
+    }
+    while (!LOAD(&hp_irq[i].received))
+        __asm__ volatile("wfi\n msr daifclr,#2\n isb\n nop\n msr daifset,#2\n isb" ::: "memory");
+    identity(i,i,0);
+    return hp_irq[i].next;
+}
+static void offline_cpu(unsigned i,unsigned g) __attribute__((noreturn));
+static void offline_cpu(unsigned i,unsigned g)
+{
+    struct hp_record *r=&history[i][g-1];
+    mask_irqs(i);
+    r->start=REG(cntvct_el0);
+    // First pass is overdue at rescan. Second pass allows a deferred PPI.
+    r->due=r->start+(g==1 ? 0 : REG(cntfrq_el0)/100);
+    hp_depart(g,r->due);
+    STORE(&cores[i].online,0);
+    STORE(&state[i].leaving,g);
+    SYNC();
+    psci_call(0x84000002,0,0,0,use_smc);
+    smp_fail(__LINE__);
+}
+static __attribute__((noinline)) void power_on(unsigned i,unsigned g)
+{
+    STORE(&state[i].generation,g);
+    history[i][g-1].on=REG(cntvct_el0);
+    SYNC();
+    CHECK(!psci_call(0xc4000003,i,(uintptr_t)secondary,HP_COOKIE(i,g),use_smc));
+}
+static __attribute__((noinline)) void restart_cpu(unsigned i,unsigned g)
+{
+    struct hp_record *r=&history[i][g-1];
+    CHECK(LOAD(&cores[i].online) && affinity_info(i)==0);
+    STORE(&state[i].request,g);
+    uint64_t next=service_irq(i,r,0);
+    if (next!=UINT64_MAX) {
+        CHECK(next==r->due && g==2);
+        CHECK(service_irq(i,r,27)==UINT64_MAX);
+    }
+    r->drained=REG(cntvct_el0);
+    wait_until(&state[i].leaving,g);
+    do { r->offline=affinity_info(i); } while (!r->offline);
+    CHECK(r->offline==1 && !LOAD(&cores[i].online));
+    r->off=REG(cntvct_el0);
+    power_on(i,g);
+    wait_until(&state[i].ready,g);
+    r->online=affinity_info(i);
+    CHECK(!r->online && LOAD(&cores[i].online) && r->cookie==HP_COOKIE(i,g));
+}
+static void resume_cpu(unsigned i,unsigned g)
+{
+    struct hp_record *r=&history[i][g-1];
+    r->joined=REG(cntvct_el0);
+    r->local_due=r->joined+REG(cntfrq_el0)/1000;
+    r->order=hp_rejoin(g,r->local_due);
+    CHECK(service_irq(i,r,27)==UINT64_MAX);
+    r->fires=hp_check_local();
+    STORE(&cores[i].online,1);
+    STORE(&state[i].ready,g);
+}
+static void report(void) __attribute__((noreturn));
+static void report(void)
+{
+    word(0x43325148504c0001ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
+    word(HP_CYCLES);
+    for (unsigned i=0;i<CPU_COUNT;i++) {
+        CHECK(LOAD(&cores[i].done));
+        word(cores[i].affinity); word(cores[i].entered); word(affinity_info(i)); word(cores[i].arrivals);
+    }
+    for (unsigned i=1;i<CPU_COUNT;i++) {
+        for (unsigned k=0;k<HP_CYCLES;k++) {
+            struct hp_record *r=&history[i][k];
+            word(r->start); word(r->due); word(r->notified); word(r->sgi); word(r->ppi); word(r->drained);
+            word(r->off); word(r->on); word(r->cookie); word(r->joined); word(r->local_due); word(r->local_irq);
+            word(r->order); word(r->fires); word(r->offline); word(r->online);
+        }
+    }
+    word(0x48504c20454e4400ULL);
+    stop();
+}
+static void idle(void *last)
+{
+    unsigned i=index_cpu(), g=LOAD(&state[i].generation);
+    CHECK(!last);
+    identity(i,i,0);
+    CHECK(!(REG(cntv_ctl_el0)&1));
+    if (g) CHECK(!((MMIO(SGI(i)+0x200)|MMIO(SGI(i)+0x300))&(PPI|1)));
+    init_gic(i);
+    CHECK(!((MMIO(SGI(i)+0x200)|MMIO(SGI(i)+0x300))&PPI));
+    MMIO(SGI(i)+0x80)|=PPI;
+    *(volatile uint8_t *)(SGI(i)+0x400+27)=0x60;
+    MMIO(SGI(i)+0x100)=PPI;
+    SYNC();
+    if (!g) {
+        hp_init();
+        STORE(&cores[i].online,1);
+    } else resume_cpu(i,g);
+    if (!i) {
+        online_all();
+        for (unsigned epoch=1;epoch<=HP_CYCLES;epoch++)
+            for (unsigned n=1;n<CPU_COUNT;n++) restart_cpu(n,epoch);
+        STORE(&started,1);
+    } else if (g<HP_CYCLES) {
+        wait_until(&state[i].request,g+1);
+        offline_cpu(i,g+1);
+    } else wait_until(&started,1);
+    mask_irqs(i);
+    finish(i);
+}
+void *memset(void *dst,int value,__SIZE_TYPE__ size)
+{
+    unsigned char *p=dst;
+    while (size--) *p++=(unsigned char)value;
+    return dst;
+}

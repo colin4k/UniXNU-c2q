@@ -249,7 +249,12 @@ void install_cpu(uint64_t cookie, uint64_t entered)
 #endif
     if (!i) STORE(&use_smc,entered == 8);
     CHECK(entered == (LOAD(&use_smc) ? 8 : 4));
-    CHECK(i < CPU_COUNT && cookie == COOKIE(i) && REG(CurrentEL) == 4);
+    CHECK(i < CPU_COUNT && REG(CurrentEL) == 4);
+#ifdef HOTPLUG
+    check_boot_cookie(i,cookie);
+#else
+    CHECK(cookie==COOKIE(i));
+#endif
     struct core *c = &cores[i];
     c->entered = entered>>2;
     c->cookie = cookie;

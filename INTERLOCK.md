@@ -48,7 +48,7 @@ QEMU 10.0.13，多线程 TCG，512 MiB。每种核心数分别组合 HVC、SMC �
 
 ## 复测
 
-按 [Linux 构建说明](XNU.md#在-linux-上复测)准备依赖。已有构建目录也要重新生成 XNU 对象。常规回归 `qemu_check.py --context` 检查串口记录，下面的第三条命令另核对八类镜像共 96 组执行轨迹。
+按 [Linux 构建说明](XNU.md#在-linux-上复测)准备依赖。已有构建目录也要重新生成 XNU 对象。常规回归 `qemu_check.py --context` 检查串口记录，下面的第三条命令另核对九类镜像共 108 组执行轨迹。
 
 ~~~sh
 python3 build_board.py

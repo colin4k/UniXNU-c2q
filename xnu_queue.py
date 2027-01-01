@@ -122,6 +122,22 @@ def rearm_queue(arm,calls):
     ]
 
 
+def hotplug_unit(headers,arm,calls,machine):
+    """Keep the ARM64 shutdown path intact except for the platform IPI hooks."""
+    return [
+        *headers,
+        '#define C2Q_HOTPLUG 1',
+        part((ROOT/'early/interlock_env.h').read_text(),'extern void smp_fail','static void lock_waiter('),
+        part((ROOT/'early/deadline_env.h').read_text(),'#undef simple_lock_init','#ifndef C2Q_INTERLOCK'),
+        *rearm_queue(arm,calls),
+        part(calls,'static uint32_t timer_queue_shutdown_lock_skips;', 'static uint32_t timer_queue_expire_lock_skips;'),
+        '#define timer_resync_deadlines() ((void)0)',
+        part(arm,'void\ntimer_queue_expire_local(', 'boolean_t\ntimer_resort_threshold('),
+        (ROOT/'early/hotplug.c').read_text(),
+        part(machine,'void\nml_cpu_down(void)', 'void\nml_cpu_down_update_counts('),
+    ]
+
+
 def smp_wait_unit(headers,wait,sched,timer,*,adapter='smp_wait.c',queue=()):
     """Shared FIFO, with either a scheduler ticket or separate locks."""
     return [
@@ -245,6 +261,8 @@ def compile_queue(src,work,compile_arm,kernel):
     ]
     (work/'migration.c').write_text('\n'.join(migration))
     timed = (src/'osfmk/kern/timer.c').read_text()
+    machine = (src/'osfmk/arm64/machine_routines.c').read_text()
+    (work/'hotplug.c').write_text('\n'.join(hotplug_unit(headers,arm,calls,machine)))
     (work/'smpwait.c').write_text('\n'.join(smp_wait_unit(headers,wait,sched,timed)))
     for adapter in ('interlock.c','rearm.c'):
         queue = rearm_queue(arm,calls) if adapter=='rearm.c' else ()
@@ -301,6 +319,7 @@ def compile_queue(src,work,compile_arm,kernel):
                                ('resident',work/'resident.c','c'),
                                ('callouts',work/'callouts.c','c'),
                                ('switchcalls',work/'switchcalls.c','c'),
+                               ('hotplug',work/'hotplug.c','c'),
                                ('rearm',work/'rearm.c','c'),
                                ('interlock',work/'interlock.c','c'),
                                ('smpwait',work/'smpwait.c','c'),

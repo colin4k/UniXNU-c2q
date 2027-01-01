@@ -36,7 +36,7 @@ QEMU virt，多线程 TCG，512 MiB。HVC 和 SMC 分别组合 19.2 MHz、62.5 M
 
 ## 如何复测
 
-按 [Linux 构建说明](XNU.md#在-linux-上复测)准备依赖。已有工作目录也需要重新编译 XNU 对象。以下命令会生成并追踪八类多核镜像，共 96 组。
+按 [Linux 构建说明](XNU.md#在-linux-上复测)准备依赖。已有工作目录也需要重新编译 XNU 对象。以下命令会生成并追踪九类多核镜像，共 108 组。
 
 ~~~sh
 python3 build_board.py

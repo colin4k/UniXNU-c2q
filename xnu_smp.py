@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 
+import xnu_hotplug
 import xnu_interlock
 import xnu_rearm
 import xnu_context
@@ -56,13 +57,13 @@ SECTIONS {
         flags = ['-target','aarch64-freestanding-none','-DQEMU_VIRT_ONLY',f'-DCPU_COUNT={count}','-g0']
         obj = OUT/f'smp{count}.o'
         subprocess.run([*zig,'cc',*flags,'-c',asm,'-o',obj],check=True)
-        for kind in ('smp','migrate','parallel','timeslice','stream','smpwait','interlock','rearm'):
+        for kind in ('smp','migrate','parallel','timeslice','stream','smpwait','interlock','rearm','hotplug'):
             code = OUT/f'{kind}{count}.c.o'
             image = OUT/f'{kind}{count}.elf'
             defines = ['-DMIGRATE'] if kind!='smp' else []
             extra = [OBJS/'migration.elf.o'] if kind!='smp' else []
             entry = obj
-            if kind in ('interlock','rearm'):
+            if kind in ('interlock','rearm','hotplug'):
                 defines.append('-D'+kind.upper())
                 extra.extend([OBJS/f'{kind}.elf.o',OBJS/'heap.elf.o'])
             if kind in ('parallel','timeslice','stream','smpwait'):
@@ -203,7 +204,7 @@ def verify(text,count,method,hz,migrate=False):
             raise ValueError('Wakeup accounting mismatch')
 
 
-def trace_points(elf,migrate=False,parallel=False,timeslice=False,stream=False,smpwait=False,interlock=False,rearm=False):
+def trace_points(elf,migrate=False,parallel=False,timeslice=False,stream=False,smpwait=False,interlock=False,rearm=False,hotplug=False):
     import shutil
     nm = shutil.which('llvm-nm') or shutil.which('nm')
     if not nm:
@@ -227,6 +228,8 @@ def trace_points(elf,migrate=False,parallel=False,timeslice=False,stream=False,s
         names.update(xnu_interlock.SYMBOLS)
     if rearm:
         names.update(xnu_rearm.SYMBOLS)
+    if hotplug:
+        names = {'install_cpu','machine_load_context','idle','receive_sgi'} | xnu_hotplug.SYMBOLS
     points = {}
     for line in subprocess.check_output([nm,elf],text=True).splitlines():
         parts = line.split()
@@ -311,8 +314,8 @@ def verify_trace(text,points,count,migrate=False):
         raise ValueError(f'Extra SMP event {index}: {events[index]}')
 
 
-def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,timeslice=False,stream=False,smpwait=False,interlock=False,rearm=False):
-    if sum((parallel,migrate,timeslice,stream,smpwait,interlock,rearm))>1:
+def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,timeslice=False,stream=False,smpwait=False,interlock=False,rearm=False,hotplug=False):
+    if sum((parallel,migrate,timeslice,stream,smpwait,interlock,rearm,hotplug))>1:
         raise ValueError('Choose only one SMP image')
     (migration_expected if migrate else expected)(count,method,hz)
     kind = 'parallel' if parallel else 'migrate' if migrate else 'smp'
@@ -324,6 +327,8 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
         kind = 'interlock'
     if rearm:
         kind = 'rearm'
+    if hotplug:
+        kind = 'hotplug'
     name = f'{kind}{count}-{method}-{hz}'
     elf = OUT/f'{kind}{count}.elf'
     virt = 'on' if method=='smc' else 'off'
@@ -337,7 +342,7 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
         subprocess.run(dump,check=True,timeout=15,capture_output=True)
         check_virt(nodes(dtb.read_bytes()),count,method)
         if trace:
-            points = trace_points(elf,migrate,parallel,timeslice,stream,smpwait,interlock,rearm)
+            points = trace_points(elf,migrate,parallel,timeslice,stream,smpwait,interlock,rearm,hotplug)
             filters = ','.join(f'{pc:#x}..{pc+3:#x}' for pc in points)
             log = Path(tmp)/'trace.log'
             command.extend(['-d','int,exec,nochain','-dfilter',filters,'-D',str(log)])
@@ -362,6 +367,13 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
             if trace:
                 xnu_interlock.verify_trace(record,count,trace_events(log.read_text(),points))
             label = f"XNU independent locks, {stats['deferred']} reservations, {stats['inline']} inline wakes"
+        elif hotplug:
+            record = read_record(result.stdout,xnu_hotplug.fields(count,method,hz))
+            stats = xnu_hotplug.verify(record,count,hz)
+            if trace:
+                xnu_hotplug.verify_trace(record,count,trace_events(log.read_text(),points))
+            label = (f"PSCI {stats['restarts']} restarts, {stats['moved']} XNU timers drained, "
+                     f"{stats['local']} local callbacks after restart")
         elif rearm:
             record = read_record(result.stdout,xnu_rearm.fields(count,method,hz))
             stats = xnu_rearm.verify(record,count,hz)
@@ -397,6 +409,7 @@ def run(trace=False,rates=xnu_timer.RATES):
                 boot(count,method,hz,trace,smpwait=True)
                 boot(count,method,hz,trace,interlock=True)
                 boot(count,method,hz,trace,rearm=True)
+                boot(count,method,hz,trace,hotplug=True)
 
 
 if __name__=='__main__':

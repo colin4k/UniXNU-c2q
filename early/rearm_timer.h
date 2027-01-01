@@ -14,10 +14,16 @@ static mpqueue_head_t *clock_queue(unsigned cpu)
 }
 static unsigned clock_index(mpqueue_head_t *queue)
 {
+#ifdef C2Q_HOTPLUG
+    if (queue==clock_queue(0)) return 0;
+    REQUIRE_LOCK(queue==clock_queue(cpu_id()));
+    return cpu_id();
+#else
     unsigned i=worker_id();
     if (queue==clock_queue(i)) return i;
     REQUIRE_LOCK(queue==clock_queue(i+1));
     return i+1;
+#endif
 }
 // Force two real lock orders. The scanner holds the old queue until
 // the other CPU owns the call and has a pending ticket for that queue.
@@ -104,6 +110,16 @@ static void call_drop(struct guarded_call *g)
 #define current_processor() (&clock_proc[cpu_id()])
 #undef getCpuDatap
 #define getCpuDatap() (&clock_cpu[cpu_id()])
+#ifdef C2Q_HOTPLUG
+#undef cpu_datap
+int master_cpu=0;
+static cpu_data_t *boot_clock(int number)
+{
+    REQUIRE_LOCK(number==0 && clock_cpu[0].cpu_running);
+    return &clock_cpu[number];
+}
+#define cpu_datap(cpu) boot_clock(cpu)
+#endif
 #define timer_set_deadline(d) (getCpuDatap()->rtclock_timer.deadline=(d))
 // Preserve the programmed cutoff if TCG deschedules a vCPU during registration.
 #undef timer_call_past_deadline_timer_handle

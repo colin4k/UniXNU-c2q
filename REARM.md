@@ -39,7 +39,7 @@ QEMU 10.0.13，virt、GICv3、多线程 TCG、512 MiB。HVC 和 SMC 分别组合
 
 ## 复测
 
-按 [Linux 构建说明](XNU.md#在-linux-上复测)准备依赖。已有工作目录也要重新编译 XNU 对象。下面第三条命令验证八类镜像共 96 组执行轨迹。
+按 [Linux 构建说明](XNU.md#在-linux-上复测)准备依赖。已有工作目录也要重新编译 XNU 对象。下面第三条命令验证九类镜像共 108 组执行轨迹。
 
 ~~~sh
 python3 build_board.py
