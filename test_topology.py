@@ -25,6 +25,15 @@ class Checks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(bad,RANGES)
 
+    def test_log_messages(self):
+        with self.assertRaisesRegex(ValueError, '^Inconsistent summary$'):
+            check(LOG + LOG, RANGES)
+        with self.assertRaisesRegex(ValueError, '^Expected a single MAP block$'):
+            check(LOG + '\n' + LOG, RANGES)
+        for end in ('80000000', '10000000000000000', '10000000000001000'):
+            with self.subTest(end=end), self.assertRaisesRegex(ValueError, '^Invalid physical range$'):
+                check(LOG.replace('80001000 8', end + ' 8'), RANGES)
+
     def test_inventory(self):
         cell = struct.pack('>I',2)
         tree = {'/':{'#address-cells':cell,'#size-cells':cell},'/reserved-memory':{},
@@ -33,6 +42,16 @@ class Checks(unittest.TestCase):
         result = inventory(tree)
         self.assertEqual(result['unresolved'],['late'])
         self.assertEqual(result['fixed'][0]['end_exclusive'],'0x3000')
+
+    def test_inventory_invalid_reg(self):
+        cell = struct.pack('>I', 2)
+        tree = {'/': {'#address-cells': cell, '#size-cells': cell}, '/reserved-memory': {},
+                '/reserved-memory/zero': {'reg': struct.pack('>QQ', 4096, 0)},
+                '/reserved-memory/overflow': {'reg': struct.pack('>QQ', (1 << 64) - 4096, 8192)},
+                '/reserved-memory/ok': {'reg': struct.pack('>QQ', 4096, 8192)}}
+        result = inventory(tree)
+        self.assertEqual(result['unresolved'], ['overflow', 'zero'])
+        self.assertEqual(result['fixed'], [{'node': 'ok', 'start': '0x1000', 'end_exclusive': '0x3000'}])
 
     @unittest.skipUnless(Path('out/c2q-diagnostic.dtb').exists(),'build_board.py first')
     def test_dtb(self):
