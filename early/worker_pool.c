@@ -73,7 +73,8 @@ static thread_t pool_dispatch(thread_t old)
     } else {
         if (blocking_ipc()) {
             if (switches%5 != 4) {
-                ipc_call(active,true,0,scenario == CTX_REQUEUE,port_event);
+                ipc_call(active,true,sending_ipc() ? MACH_PORT_QLIMIT_DEFAULT : 0,
+                         scenario == CTX_REQUEUE || scenario == CTX_SEND_SHORT,port_event);
                 identity();
                 if (active == 2) {
                     check(switches%5 == 2 && run_queue_peek(&READY_QUEUE) == &slots[1].thread);

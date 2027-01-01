@@ -78,6 +78,7 @@ void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, po
     task_check((index == 1 || index == 2) && t->t_tro->tro_task == kernel_task);
     task_check(t->thread_id == 100 + 2*destroyed + index && t->active);
     ipc_space_t s = kernel_task->itk_space;
+    if (callback) task_check(with_send && (!count || count == MACH_PORT_QLIMIT_DEFAULT));
     task_check(s->is_task == kernel_task && is_active(s));
     ipc_port_t p = IP_NULL;
     ipc_entry_t entry;
@@ -95,10 +96,12 @@ void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, po
             task_check(MACH_PORT_GEN(live_name) != MACH_PORT_GEN(previous_name));
             check_stale(s,previous_name);
         }
-        if (callback) blocking_receive(s,live_name,callback,small);
+        if (callback && count) blocking_send(s,live_name,callback,small);
+        else if (callback) blocking_receive(s,live_name,callback,small);
         else if (count) send_batch(s,live_name,count);
     } else if (callback) {
-        send_to_waiter(s,live_name,callback,small);
+        if (count) release_space(s,live_name,callback,small);
+        else send_to_waiter(s,live_name,callback,small);
     }
     if (index == (callback ? 1 : 2)) {
         task_check(port_live && MACH_PORT_VALID(live_name));
@@ -115,7 +118,7 @@ void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, po
             task_check(kr == KERN_INVALID_RIGHT && !p && !port_locked);
             ++denied;
         }
-        if (count) drain_batch(s,live_name,count,small);
+        if (count && !callback) drain_batch(s,live_name,count,small);
         task_check(ipc_right_lookup_write(s,live_name,&entry) == KERN_SUCCESS);
         task_check(space_locked && entry->ie_object == ip_to_object(&endpoint));
         task_check(IE_BITS_TYPE(entry->ie_bits) == (with_send ? MACH_PORT_TYPE_SEND_RECEIVE : MACH_PORT_TYPE_RECEIVE));
@@ -148,6 +151,16 @@ static void close_space(task_t t, volatile uint64_t *report)
         task_check(destroyed == 8 && receives == 8 && sends + denied == 8 && stale == 15);
         if (sleeps) {
             task_check(!bridge && !sleeper && sleeps == 8 && woken == sleeps);
+            if (full_timeouts) {
+                task_check(!sending && !detached && !direct && !retries);
+                task_check(posted == 8*(MACH_PORT_QLIMIT_DEFAULT+1) && delivered == posted && removed == posted);
+                task_check(full_timeouts == sleeps && space_misses == short_reads);
+                report[0] = sleeps;
+                report[1] = woken;
+                report[2] = full_timeouts;
+                report[3] = space_misses;
+                return;
+            }
             task_check(posted == delivered && posted == 8 && removed == retries && direct+retries == 8);
             report[0] = sleeps;
             report[1] = woken;

@@ -2,13 +2,19 @@
 // callback so it always sees its own run queue and threads by identity.
 static port_callback_t bridge;
 static thread_t sleeper;
-static unsigned sleeps, woken, direct, retries;
+static unsigned sleeps, woken, direct, retries, space_misses;
+static bool sending, detached;
 
-static struct turnstile *prepare_receive(uintptr_t owner, struct turnstile **slot,
+static struct turnstile **wait_slot(void)
+{
+    return sending ? port_send_turnstile_address(&endpoint) : port_rcv_turnstile_address(&endpoint);
+}
+
+static struct turnstile *prepare_wait(uintptr_t owner, struct turnstile **slot,
                                          struct turnstile *donor, unsigned type)
 {
     task_check(bridge && !sleeper && port_locked && owner == (uintptr_t)&endpoint);
-    task_check(slot == &endpoint.ip_waitq.waitq_ts && !donor && type == TURNSTILE_SYNC_IPC);
+    task_check(slot == wait_slot() && !donor && type == TURNSTILE_SYNC_IPC);
     sleeper = current_thread();
     bridge(PORT_PREPARE,&endpoint.ip_waitq,NULL);
     task_check(*slot && !(*slot)->ts_inheritor);
@@ -25,7 +31,7 @@ static wait_result_t begin_receive(struct waitq *q, event64_t event, int intr,
     return t->wait_result;
 }
 
-static wait_result_t block_receiver(thread_continue_t continuation)
+static wait_result_t block_waiter(thread_continue_t continuation)
 {
     task_check(!continuation && !port_locked && bridge && current_thread() == sleeper);
     ++sleeps;
@@ -38,7 +44,7 @@ static thread_t identify_receiver(struct waitq *q, event64_t event, wait_result_
 {
     task_check(q == &endpoint.ip_waitq && port_locked && event == IPC_MQUEUE_RECEIVE);
     task_check(result == THREAD_AWAKENED && flags == WAITQ_KEEP_LOCKED);
-    if (!bridge) {
+    if (!bridge || sending) {
         task_check(!sleeper && !q->waitq_ts);
         return THREAD_NULL;
     }
@@ -53,22 +59,79 @@ static void resume_receiver(struct waitq *q, thread_t t, wait_result_t result, u
     ++woken;
 }
 
-static void receive_inheritor(ipc_port_t p, struct turnstile *ts, unsigned flags)
+static void port_inheritor(ipc_port_t p, struct turnstile *ts, unsigned flags)
 {
-    task_check(port_locked && p == &endpoint && ts && ts == endpoint.ip_waitq.waitq_ts);
+    task_check(port_locked && p == &endpoint && ts && ts == *wait_slot());
     task_check(!ts->ts_inheritor && flags == TURNSTILE_DELAYED_UPDATE);
 }
 
 static void complete_inheritor(struct turnstile *ts, unsigned flags)
 {
-    task_check(!port_locked && ts && ts == endpoint.ip_waitq.waitq_ts);
+    task_check(!port_locked && ts && ts == *wait_slot());
     task_check(flags == TURNSTILE_INTERLOCK_NOT_HELD);
 }
 
-static void receive_hint(thread_t t, block_hint_t hint)
+static void port_hint(thread_t t, block_hint_t hint)
 {
-    task_check(t == sleeper && hint == kThreadWaitPortReceive);
+    task_check(bridge && port_locked && t == current_thread());
+    // XNU sets the send hint before turnstile_prepare and the receive hint after it.
+    if (sending) task_check(!sleeper && hint == kThreadWaitPortSend);
+    else task_check(t == sleeper && hint == kThreadWaitPortReceive);
     t->pending_block_hint = hint;
+}
+
+static wait_result_t begin_send(struct waitq *q, event64_t event, int intr,
+                                unsigned urgency, uint64_t deadline, uint64_t leeway)
+{
+    task_check(sending && bridge && port_locked && endpoint.ip_fullwaiters);
+    task_check(*wait_slot() && q == &(*wait_slot())->ts_waitq && current_thread() == sleeper);
+    task_check(event == IPC_MQUEUE_FULL && intr == THREAD_ABORTSAFE && !deadline);
+    task_check(urgency == TIMEOUT_URGENCY_USER_NORMAL && leeway == TIMEOUT_NO_LEEWAY);
+    bridge(PORT_WAIT,&endpoint.ip_waitq,sleeper);
+    return sleeper->wait_result;
+}
+
+static kern_return_t wake_sender(struct waitq *q, event64_t event, wait_result_t result, unsigned flags)
+{
+    task_check(sending && bridge && port_locked && sleeper && sleeper != current_thread());
+    task_check(*wait_slot() && q == &(*wait_slot())->ts_waitq && event == IPC_MQUEUE_FULL);
+    task_check(result == THREAD_AWAKENED && flags == WAITQ_PROMOTE_PRIORITY);
+    thread_t t = bridge(PORT_SPACE,&endpoint.ip_waitq,NULL);
+    if (t) {
+        task_check(t == sleeper && woken+1 == sleeps);
+        ++woken;
+        return KERN_SUCCESS;
+    }
+    task_check(woken == sleeps);
+    ++space_misses;
+    return KERN_NOT_WAITING;
+}
+
+static void finish_send(uintptr_t owner, struct turnstile **slot, struct turnstile **out, unsigned type)
+{
+    task_check(sending && bridge && port_locked && !detached && sleeper == current_thread());
+    task_check(owner == (uintptr_t)&endpoint && slot == wait_slot() && *slot);
+    task_check(!out && type == TURNSTILE_SYNC_IPC && woken == sleeps);
+    bridge(PORT_FINISH,&endpoint.ip_waitq,NULL);
+    task_check(!*slot);
+    detached = true;
+}
+
+static void cleanup_send(void)
+{
+    task_check(sending && detached && !port_locked && current_thread() == sleeper);
+    detached = false;
+    sleeper = THREAD_NULL;
+}
+
+static void clear_handoff(struct waitq *q, thread_t t)
+{
+    task_check(q == &endpoint.ip_waitq && port_locked && t == current_thread());
+    if (sending) {
+        task_check(bridge && !detached && !sleeper && !*wait_slot());
+        bridge(PORT_CLEAR,q,t);
+    }
+    task_check(!(t->sched_flags & TH_SFLAG_WAITQ_PROMOTED));
 }
 
 // This test preserves the kernel stack. Reject continuation-based blocking.
@@ -78,11 +141,17 @@ void ipc_mqueue_receive_continue(void *param, wait_result_t result)
 }
 
 #define waitq_lock(q) do { task_check((q)==&endpoint.ip_waitq); ip_mq_lock(&endpoint); } while (0)
-#define turnstile_prepare prepare_receive
-#define ipc_port_recv_update_inheritor receive_inheritor
+#define turnstile_prepare prepare_wait
+#define turnstile_complete finish_send
+#define turnstile_cleanup cleanup_send
+#define ipc_port_send_update_inheritor port_inheritor
+#define waitq_assert_wait64_leeway begin_send
+#define waitq_wakeup64_one wake_sender
+#define waitq_clear_promotion_locked clear_handoff
+#define ipc_port_recv_update_inheritor port_inheritor
 #define turnstile_update_inheritor_complete complete_inheritor
-#define thread_set_pending_block_hint receive_hint
+#define thread_set_pending_block_hint port_hint
 #define waitq_assert_wait64_locked begin_receive
 #define waitq_wakeup64_identify_locked identify_receiver
 #define waitq_resume_identified_thread resume_receiver
-#define thread_block(c) block_receiver(c)
+#define thread_block(c) block_waiter(c)

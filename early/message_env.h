@@ -1,4 +1,4 @@
-// No port sets or blocking senders in these queue probes.
+// No port sets or concurrent waiters in these queue probes.
 #undef ip_release
 #define ip_release(p) io_release(ip_to_object(p))
 #define os_ref_panic_retain(...) resident_failed()
@@ -9,16 +9,10 @@ static struct ipc_kmsg packets[MACH_PORT_QLIMIT_DEFAULT+1] __attribute__((aligne
 #define ipc_kmsg_descriptors_copyout_size(...) (resident_failed(),0)
 #define ipc_kmsg_trace_send(...) ((void)0)
 #define ipc_kmsg_destroy(...) resident_failed()
-#define waitq_assert_wait64_leeway(...) (resident_failed(),THREAD_INTERRUPTED)
-#define waitq_wakeup64_one(...) (resident_failed(),KERN_FAILURE)
 #define waitq_set_first_prepost(...) (resident_failed(),NULL)
 #define waitq_clear_prepost_locked(q) task_check((q)==&endpoint.ip_waitq && port_locked && !endpoint.ip_messages.imq_msgcount)
-#define waitq_clear_promotion_locked(q,t) task_check((q)==&endpoint.ip_waitq && port_locked)
 #define waitq_unlock(q) do { task_check((q)==&endpoint.ip_waitq); ip_mq_unlock(&endpoint); } while (0)
 #define waitq_is_valid(q) waitq_valid(q)
-#define turnstile_complete(...) resident_failed()
-#define turnstile_cleanup(...) resident_failed()
-#define ipc_port_send_update_inheritor(...) resident_failed()
 #define clock_interval_to_deadline(...) resident_failed()
 #undef KNOTE
 #define KNOTE(k,hint) task_check(!(k)->slh_first && port_locked)

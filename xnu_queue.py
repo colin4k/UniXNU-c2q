@@ -57,10 +57,13 @@ def deadline_unit(arm,calls,sched,timer):
     ]
 
 
-def waitq_unit(wait,sched,arm,calls,timer,ts):
+def waitq_unit(wait,sched,arm,calls,timer,ts,priority):
     """Compile FIFO and IPC priority waits with the same kernel headers as the run queue."""
+    from xnu_ipc import functions
     return [
         (ROOT/'early/waitq_env.h').read_text(),
+        part(priority,'void\nthread_recompute_sched_pri(', 'void\nsched_default_quantum_expire('),
+        *functions(priority,'void sched_thread_promote_reason','void sched_thread_unpromote_reason'),
         *deadline_unit(arm,calls,sched,timer),
         part(sched,'wait_result_t\nthread_mark_wait_locked(', '/*\n *\tRoutine:\tthread_interrupt_level'),
         part(ts,'static const turnstile_promote_policy_t turnstile_promote_policy[', '/* Global table for turnstile hash'),
@@ -68,15 +71,12 @@ def waitq_unit(wait,sched,arm,calls,timer,ts):
         part(ts,'static int\nturnstile_compute_thread_push(', '/*\n * Name: turnstile_recompute_priority\n'),
         part(wait,'#define _CAST_TO_EVENT_MASK(', 'static inline uint32_t\nwaitq_hash('),
         part(wait,'static inline void\nwaitq_thread_insert(', 'bool\nwaitq_wait_possible('),
-        part(wait,'struct waitq_select_args {', 'static inline void\nmaybe_adjust_thread_pri('),
-        part(wait,'static void\nwaitq_select_queue_add(', '/**\n * @function do_waitq_select_n_locked_queue'),
+        part(wait,'struct waitq_select_args {', '/**\n * @function do_waitq_select_n_locked_queue'),
         part(wait,'static void\ndo_waitq_select_n_locked_queue(', '__attribute__((noinline))\nstatic void\ndo_waitq_select_n_locked_sets('),
-        part(wait,'static void\ndo_waitq_select_n_locked(', 'void\nwaitq_clear_promotion_locked('),
-        part(wait,'static inline bool\nwaitq_should_unlock(', 'void\nwaitq_resume_and_bind_identified_thread('),
+        part(wait,'static void\ndo_waitq_select_n_locked(', 'void\nwaitq_resume_and_bind_identified_thread('),
         part(wait,'void\nwaitq_init(', 'void\nwaitq_deinit('),
         part(wait,'static void\n__waitq_validate(', 'kern_return_t\nwaitq_link_locked('),
-        part(wait,'wait_result_t\nwaitq_assert_wait64(', 'wait_result_t\nwaitq_assert_wait64_leeway('),
-        part(wait,'kern_return_t\nwaitq_wakeup64_one(', 'kern_return_t\nwaitq_wakeup64_thread('),
+        part(wait,'wait_result_t\nwaitq_assert_wait64(', 'kern_return_t\nwaitq_wakeup64_thread('),
     ]
 
 
@@ -166,7 +166,8 @@ def compile_queue(src,work,compile_arm,kernel):
         part(traditional,'static boolean_t\nsched_traditional_processor_enqueue(', 'static boolean_t\nsched_traditional_processor_queue_empty('),
         part(traditional,'static ast_t\nsched_traditional_processor_csw_check(', 'static boolean_t\nsched_traditional_processor_queue_has_priority('),
         *worker_unit(src,thread),
-        *waitq_unit(wait,sched,arm,calls,(src/'osfmk/kern/timer.c').read_text(),(src/'osfmk/kern/turnstile.c').read_text()),
+        *waitq_unit(wait,sched,arm,calls,(src/'osfmk/kern/timer.c').read_text(),(src/'osfmk/kern/turnstile.c').read_text(),
+                    (src/'osfmk/kern/priority.c').read_text()),
         (ROOT/'early/resident.h').read_text(),
         (ROOT/'early/pmap_probe.h').read_text(),
         (ROOT/'early/hash_api.h').read_text(),

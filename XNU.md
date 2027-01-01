@@ -203,7 +203,7 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 
 ## ARM64 线程切换实验
 
-构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。45 个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
+构建和运行时同时加上 `--context`。构建器会生成所需的队列、定时器和平台测试程序。复测整套用例时保留文首命令中的所有运行参数。47 个场景各在 19.2 MHz 和 62.5 MHz 下运行一次，使用单核 QEMU virt 和与队列实验相同的指令计时设置。
 
 | 用例 | 运行过程 | 每次启动的判据 |
 | --- | --- | --- |
@@ -252,6 +252,8 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 | ctxshort | 接收容量少一个字节，检查两种处理方式 | 24 条入队，16 条成功接收，8 条因长度错误出队，另有 8 次保留队首后重试 |
 | ctxdirect | B 在空端口等待，C 直接交付消息 | 8 次阻塞，8 次唤醒，8 次直接交付，队列始终为空 |
 | ctxrequeue | B 的接收容量少一个字节，指定 MACH_RCV_LARGE | 8 次阻塞，8 次唤醒，8 次保留消息并重试成功 |
+| ctxsend | B 在满队列上等待，C 释放一个空位后立即尝试发送 | B 阻塞与恢复各 8 次，C 的 8 次抢发全部超时 |
+| ctxsendshort | C 先保留队首，再取走两条消息 | 8 次长度提示没有触发唤醒，第二次出队时 8 次确认无其他等待者 |
 
 ### 执行了哪些 XNU 代码
 
@@ -261,7 +263,7 @@ PE_init_platform 调用的 SecureDTInit 和后续查询共享同一份设备树�
 
 ### 运行队列如何选择线程
 
-[构建脚本](xnu_queue.py) 从固定版本的 kern/sched_prim.c 提取 run_queue_init、run_queue_enqueue、run_queue_peek、run_queue_dequeue、run_queue_remove 和紧急优先级位图逻辑。队列归属的设置、清理和断言来自 kern/thread.c。其中 31 个场景执行线程切换，使用处理器私有运行队列，通过 kern/sched_traditional.c 的 sched_traditional_processor_enqueue 入队。前六个场景中，当前线程仍可运行时，把它放入对应优先级的队尾，再从最高非空优先级的队首取出线程。每次选择前后，探针按线程状态核对队列归属、计数、最高优先级、紧急线程数和优先级位图，并验证取出的线程与预读的队首相符。
+[构建脚本](xnu_queue.py) 从固定版本的 kern/sched_prim.c 提取 run_queue_init、run_queue_enqueue、run_queue_peek、run_queue_dequeue、run_queue_remove 和紧急优先级位图逻辑。队列归属的设置、清理和断言来自 kern/thread.c。其中 33 个场景执行线程切换，使用处理器私有运行队列，通过 kern/sched_traditional.c 的 sched_traditional_processor_enqueue 入队。前六个场景中，当前线程仍可运行时，把它放入对应优先级的队尾，再从最高非空优先级的队首取出线程。每次选择前后，探针按线程状态核对队列归属、计数、最高优先级、紧急线程数和优先级位图，并验证取出的线程与预读的队首相符。
 
 在 ctxprio 中，A、B、C 初始优先级分别为 31、20、70，覆盖位图的两个 64 位字。数值越大越优先。
 
@@ -587,7 +589,38 @@ ctxshort 的 16 次长度错误中有 8 次保留消息，另外 8 次取走消�
 
 两个未修改的镜像通过。另在临时副本中分别注入 14 项错误，涵盖阻塞原因、线程状态、等待队列关联、优先级、漏唤醒、消息指针、序号、引用释放、端口名、消息长度、缓冲区容量和遗漏重试。所有错误副本都返回 `0xbad`。
 
-**验证范围**　单核、单端口、单个等待者，消息为同一任务内的内联数据。测试代码负责挂接和移除 turnstile，以及在 thread_block 边界保留栈并调用 Switch_context。尚未覆盖完整的 thread_block、线程捐出 turnstile、优先级继承链、端口集合、阻塞发送或用户态系统调用。
+**验证范围**　单核、单端口、单个等待者，消息为同一任务内的内联数据。测试代码负责挂接和移除 turnstile，以及在 thread_block 边界保留栈并调用 Switch_context。尚未覆盖完整的 thread_block、线程捐出 turnstile、优先级继承链、端口集合或用户态系统调用。
+
+### Mach 端口阻塞发送
+
+[消息探针](early/message_probe.c) 让 B 先发满容量为 5 的端口，再以不设超时的方式发送第 6 条消息。XNU 的 ipc_mqueue_send_locked 设置 ip_fullwaiters，B 通过 waitq_assert_wait64_leeway 在发送端 turnstile 上等待 IPC_MQUEUE_FULL。此时 B 保留第 6 条消息的目的端口引用。
+
+C 取走队首时，ipc_mqueue_release_msgcount 先将 imq_msgcount 减一，通过 waitq_wakeup64_one 唤醒 B，再将计数加一，为 B 预留空位。此时链表只有 4 条消息，容量计数仍为 5。C 在 B 恢复前用零超时尝试发送，必须得到 MACH_SEND_TIMED_OUT，随后释放这次尝试持有的引用。
+
+| 每轮的检查点 | 链表内消息数 | imq_msgcount | B 的状态 |
+|---|---:|---:|---|
+| 第 6 条消息阻塞 | 5 | 5 | 等待空位 |
+| C 指定 MACH_RCV_LARGE，容量少一个字节，仅 ctxsendshort | 5 | 5 | 仍在等待 |
+| C 取走一条并尝试抢发 | 4 | 5 | 已就绪，尚未恢复 |
+| C 再取走一条，仅 ctxsendshort | 3 | 4 | 已就绪，无重复唤醒 |
+| B 恢复并发完第 6 条，ctxsend | 5 | 5 | 运行中 |
+| B 恢复并发完第 6 条，ctxsendshort | 4 | 4 | 运行中 |
+
+ip_fullwaiters 是提示位。ctxsend 中 B 恢复后移除发送端 turnstile，提示位仍可置位。ctxsendshort 中 C 在 B 恢复前再次出队，此时 turnstile 仍在，查找返回 KERN_NOT_WAITING，XNU 清除提示位。两个场景都由 B 排空剩余消息，逐条检查正文、序号、QoS、引用和空队列状态。每轮按 A → B → C → B → C → A 切换，共八轮。
+
+| 每次启动的记录 | ctxsend | ctxsendshort |
+|---|---:|---:|
+| 串口字段 18、19，阻塞、恢复次数 | 8、8 | 8、8 |
+| 串口字段 20、21，抢发超时、未找到等待者次数 | 8、0 | 8、8 |
+| 发送调用、实际入队、成功接收次数 | 56、48、48 | 56、48、48 |
+| waitq_wakeup64_one 调用次数 | 8 | 16 |
+| 添加、移除等待队列优先级标记次数 | 8、8 | 8、8 |
+
+在 19.2 MHz 和 62.5 MHz 下用 QEMU 的 exec,nochain 按函数入口复核。每次启动均执行 40 次 Switch_context、56 次 ipc_port_release_send 和 16 次 thread_recompute_sched_pri。ctxsendshort 多出的 8 次 ipc_mqueue_select_on_thread_locked 对应未出队的长度查询。
+
+另在两个对照镜像上分别验证正常路径，随后在临时副本中注入 16 项错误，包括少预留或重复预留空位、错误返回发送成功、漏释放发送权、遗漏唤醒、误消费队首、未设置或未清除优先级标记。16 个副本均返回 `0xbad`。
+
+**验证范围**　[调度探针](early/port_wait.c) 使用单核、一个预分配的 turnstile 和保留栈的切换。XNU 执行优先级标记的设置、重算和清除。B 已处于 MAXPRI_KERNEL，高于等待队列优先级下限，[适配层](early/waitq_env.h) 核对数值保持不变。尚未验证低优先级线程实际升降、多个发送者竞争、阻塞发送的定时到期或跨核抢占。
 
 ### 双线程定时器如何触发切换
 
@@ -601,7 +634,7 @@ IRQ 入口额外保存 x0 至 x18、x30、ELR_EL1 和 SPSR_EL1。在两个不同
 
 ctxslice 单独使用处理器的 RUNNING_TIMER_QUANTUM 槽。测试回调每次将绝对截止时间推进 2 ms，第六次到期后清空时间片槽。XNU 的 running_timers_expire 和 timer_resync_deadlines 负责检查到期和重新设置定时器。每次回调都请求 AST_PREEMPT、AST_QUANTUM 和 AST_URGENT，累计原因应为 0x777777。前三次中断完成一轮抢占后，A 恢复之前暂停的调用栈，重新启用定时器并经 eret 继续循环。第二轮结束后，三个线程各完成一次主动交接，让所有暂停的中断处理路径返回。
 
-本地在两种频率下将 45 个场景各重复十次，共启动 900 次，完成 12,040 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
+本地在两种频率下将 47 个场景各重复十次，共启动 940 次，完成 13,640 次上下文切换，其中 240 次由中断触发。另在三个临时副本中分别改成队首插入、将 C 初始优先级从 70 降为 30、去掉时间片请求中的 AST_QUANTUM。三个副本均返回失败标记 0xbad。进一步在 ctxequal 中保留 first_timeslice 标志，在 ctxwake 中漏掉 B 的唤醒，两份临时副本也均返回 0xbad。此前对 x19、d9、FPCR 和 TPIDRRO_EL0 的四次独立故障注入也均被拒绝。故障注入副本不随仓库分发。
 
 ### 实验边界
 

@@ -25,7 +25,8 @@ void thread_go(thread_t t, wait_result_t result, bool handoff)
         check(t->thread_magic == THREAD_MAGIC);
         if (t->started) {
             check(blocking_ipc() && in_port_lock && wait_preempt && t == &slots[1].thread);
-            check(t->state == (TH_WAIT|TH_UNINT|TH_WAKING) && waitq_is_null(t->waitq));
+            check(t->state == (port_wait_state()|TH_WAKING) && waitq_is_null(t->waitq));
+            check(!!(t->sched_flags & TH_SFLAG_WAITQ_PROMOTED) == sending_ipc());
         } else {
             check(t->state == (TH_WAIT|TH_UNINT));
         }

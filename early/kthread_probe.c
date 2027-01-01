@@ -27,8 +27,12 @@ static void audit_links(unsigned count)
         verify(t->task_priority == BASEPRI_KERNEL && t->max_priority == MAXPRI_KERNEL);
         verify(t->sched_mode == TH_MODE_FIXED && t->base_pri == (i ? BASEPRI_KERNEL : MAXPRI_KERNEL));
         verify(t->importance == t->base_pri-t->task_priority && t->sched_pri == t->base_pri);
-        bool waiting = t->active && t->state == (TH_WAIT|TH_UNINT);
-        if (waiting) verify(!i && t->waitq.wq_q && waitq_type(t->waitq) == WQT_PORT);
+        bool waiting = t->active && (t->state & TH_WAIT);
+        if (waiting) {
+            verify(!i && t->waitq.wq_q);
+            if (t->state == TH_WAIT) verify(waitq_type(t->waitq) == WQT_TURNSTILE);
+            else verify(t->state == (TH_WAIT|TH_UNINT) && waitq_type(t->waitq) == WQT_PORT);
+        }
         verify(t->started && t->wait_result == (t->active && !waiting ? THREAD_AWAKENED : THREAD_WAITING));
         verify(t->task_threads.prev == prev_a && t->threads.prev == prev_b);
         prev_a = prev_b = (queue_entry_t)t;

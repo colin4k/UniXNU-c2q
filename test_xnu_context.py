@@ -21,6 +21,10 @@ def record(case,hz):
         return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
     if case=='ctxrefault':
         return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    if case=='ctxsend':
+        return header + [45,40,0,9,16,32,42,8,8,8,0,0xffffffff,5,108]
+    if case=='ctxsendshort':
+        return header + [46,40,0,9,16,32,42,8,8,8,8,0xffffffff,5,108]
     if case=='ctxdirect':
         return header + [43,40,0,9,16,32,42,8,8,8,0,0xffffffff,5,108]
     if case=='ctxrequeue':
@@ -223,6 +227,15 @@ class ThreadContext(unittest.TestCase):
         for case in ('ctxmsg','ctxfull','ctxshort'):
             for hz in RATES:
                 for index,field in enumerate(('posted','delivered','full_timeouts','short_reads'),18):
+                    words = record(case,hz)
+                    words[index] ^= 1
+                    with self.subTest(case=case,hz=hz,field=field),self.assertRaisesRegex(ValueError,field):
+                        verify(serial(words),case,hz)
+
+    def test_sender_reservation(self):
+        for case in ('ctxsend','ctxsendshort'):
+            for hz in RATES:
+                for index,field in enumerate(('waits','resumes','reserved_timeouts','no_waiter'),18):
                     words = record(case,hz)
                     words[index] ^= 1
                     with self.subTest(case=case,hz=hz,field=field),self.assertRaisesRegex(ValueError,field):

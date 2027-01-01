@@ -1,18 +1,18 @@
 // Single CPU. One FIFO for event tests or one priority waitq for a port.
 // The port interlock belongs to the IPC unit. Its callback checks ownership.
 static struct waitq channel;
-static struct turnstile receiver_ts;
-static struct waitq *receiver_port;
+static struct turnstile port_ts;
+static struct waitq *wait_port;
 static bool in_port_lock;
 static struct waitq *local_safeq(waitq_t q)
 {
-    check(in_port_lock && q.wq_q == receiver_port && waitq_type(q) == WQT_PORT);
-    check(q.wq_q->waitq_ts == &receiver_ts);
-    return &receiver_ts.ts_waitq;
+    check(in_port_lock && q.wq_q == wait_port && waitq_type(q) == WQT_PORT);
+    check(q.wq_q->waitq_ts == &port_ts);
+    return &port_ts.ts_waitq;
 }
 static bool local_queue(struct waitq *q)
 {
-    return q == &channel || q == &receiver_ts.ts_waitq;
+    return q == &channel || q == &port_ts.ts_waitq;
 }
 static int channel_lock, wait_preempt;
 static thread_t locked_waiter;
@@ -28,7 +28,7 @@ static void unlock_waiter(thread_t t)
 }
 static void init_ticket(hw_lck_ticket_t *ticket)
 {
-    check((ticket == &channel.waitq_interlock || ticket == &receiver_ts.ts_waitq.waitq_interlock) && !channel_lock);
+    check((ticket == &channel.waitq_interlock || ticket == &port_ts.ts_waitq.waitq_interlock) && !channel_lock);
     ticket->lck_valid = 1;
 }
 void waitq_lock(waitq_t q)
@@ -38,7 +38,7 @@ void waitq_lock(waitq_t q)
 }
 bool waitq_held(waitq_t q)
 {
-    if (q.wq_q == receiver_port) return in_port_lock;
+    if (wait_port && q.wq_q == wait_port) return in_port_lock;
     return local_queue(q.wq_q) && channel_lock;
 }
 void waitq_unlock(waitq_t q)
@@ -71,7 +71,7 @@ void waitq_unlock(waitq_t q)
 #define is_kerneltask(...) (queue_failed(),false)
 #undef turnstile_stats_update
 #define turnstile_stats_update(...)
-#define turnstile_update_inheritor_locked(ts) check((ts)==&receiver_ts && !(ts)->ts_inheritor)
+#define turnstile_update_inheritor_locked(ts) check((ts)==&port_ts && !(ts)->ts_inheritor)
 #define turnstile_kernel_update_inheritor_on_wake_locked(...) queue_failed()
 #ifndef max
 #define max(a,b) MAX(a,b)
@@ -82,6 +82,15 @@ void waitq_unlock(waitq_t q)
 #define waitq_get_safeq(q) local_safeq(q)
 static bool waitq_is_global(waitq_t q) { check(local_queue(q.wq_q)); return false; }
 #define waitq_empty(...) (queue_failed(),false)
-#define do_waitq_select_n_locked_sets(q,args) check(in_port_lock && (q).wq_q==receiver_port && circle_queue_empty(&receiver_port->waitq_links))
+#define do_waitq_select_n_locked_sets(q,args) check(in_port_lock && (q).wq_q==wait_port && circle_queue_empty(&wait_port->waitq_links))
 #define __waitq_invalid_panic(...) queue_failed()
-#define maybe_adjust_thread_pri(t,flags,q) check(!((flags) & WAITQ_PROMOTE_PRIORITY))
+// Only a fixed-priority kernel worker can take a waitq handoff here.
+// Its base priority is already above the waitq floor.
+#undef KDBG
+#define KDBG(...)
+#define kdebug_enable 0
+#define compute_timeshare_priority(t) (queue_failed(),0)
+#define set_sched_pri(t,p,o) do { \
+    check((t)==locked_waiter && (t)->sched_mode==TH_MODE_FIXED && (o)==SETPRI_DEFAULT); \
+    check((p)==(t)->sched_pri && (p)==MAXPRI_KERNEL); \
+} while (0)
