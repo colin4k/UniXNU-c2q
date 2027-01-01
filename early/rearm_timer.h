@@ -19,12 +19,68 @@ static unsigned clock_index(mpqueue_head_t *queue)
     REQUIRE_LOCK(queue==clock_queue(i+1));
     return i+1;
 }
+// Force two real lock orders. The scanner holds the old queue until
+// the other CPU owns the call and has a pending ticket for that queue.
+struct collision {
+    struct guarded_call target;
+    unsigned scanning, pending, finished;
+    unsigned canceled, rearmed, fired, detached;
+    unsigned token[8];
+};
+static struct collision collisions[8];
+static unsigned scan_gate[8], edit_gate[8];
+static unsigned expire_skips[8], migrate_skips[8];
+#define timer_queue_expire_lock_skips expire_skips[cpu_id()]
+#define timer_queue_migrate_lock_skips migrate_skips[cpu_id()]
+#undef timer_call_entry_dequeue_async
+
+static bool during_expiry(unsigned epoch) { return ((epoch-1)&2)!=0; }
+static void scan_locked(struct collision *c,unsigned epoch)
+{
+    REQUIRE_LOCK(held_queues[cpu_id()]==((during_expiry(epoch)?1u:3u)<<worker_id()));
+    RELEASE(&c->scanning,epoch);
+    await_epoch(&c->pending,epoch);
+    REQUIRE_LOCK(ACQUIRE(&c->target.owner)==(cpu_id()^1)+1);
+}
+static void edit_queued(struct collision *c,unsigned epoch,unsigned ticket)
+{
+    REQUIRE_LOCK(ACQUIRE(&c->target.owner)==cpu_id()+1);
+    REQUIRE_LOCK(ticket==ACQUIRE(&clock_lock[cpu_id()^1].serving)+1);
+    RELEASE(&c->pending,epoch);
+}
+static void check_detached(struct collision *c,mpqueue_head_t *q)
+{
+    timer_call_t target=&c->target.call;
+    REQUIRE_LOCK(target->tc_queue==&q->head && target->tc_async_dequeue);
+    timer_call_t item;
+    unsigned count=0;
+    qe_foreach_element(item,&q->head,tc_qlink) {
+        REQUIRE_LOCK(item!=target && ++count<=q->count);
+    }
+    REQUIRE_LOCK(count==q->count);
+    REQUIRE_LOCK(priority_queue_min(&q->mpq_pqhead,struct timer_call,tc_pqlink)!=target);
+    ++c->detached;
+}
 static void clock_take(mpqueue_head_t *q)
 {
     unsigned i=clock_index(q), cpu=cpu_id();
+    struct collision *c=&collisions[worker_id()];
     REQUIRE_LOCK(!held_queues[cpu] || (i&1 && held_queues[cpu]==(1u<<(i-1))));
-    acquire_ticket(&clock_lock[i],issue(&clock_lock[i]));
+    unsigned ticket=issue(&clock_lock[i]);
+    unsigned editing=edit_gate[cpu];
+    if (editing) {
+        REQUIRE_LOCK(i==(cpu^1));
+        edit_gate[cpu]=0;
+        edit_queued(c,editing,ticket);
+    }
+    acquire_ticket(&clock_lock[i],ticket);
     held_queues[cpu]|=1u<<i;
+    if (editing) check_detached(c,q);
+    if (scan_gate[cpu] && i==cpu) {
+        unsigned epoch=scan_gate[cpu];
+        scan_gate[cpu]=0;
+        scan_locked(c,epoch);
+    }
 }
 static void clock_drop(mpqueue_head_t *q)
 {

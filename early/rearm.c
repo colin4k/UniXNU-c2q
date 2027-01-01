@@ -68,6 +68,66 @@ static void migrated_fire(void *arg,void *token)
     REQUIRE_LOCK(++w->fired==ACQUIRE(&w->transferred));
 }
 
+// The original registration carries NULL. A replacement gets its own
+// token and is allowed to fire exactly once, only on the editing CPU.
+static void replacement_fire(void *arg,void *token)
+{
+    struct collision *c=&collisions[worker_id()];
+    unsigned epoch=ACQUIRE(&c->finished);
+    REQUIRE_LOCK(arg==c && epoch && epoch<=8 && !(epoch&1));
+    REQUIRE_LOCK(token==&c->token[epoch-1] && (cpu_id()&1)==during_expiry(epoch));
+    REQUIRE_LOCK(!held_queues[cpu_id()] && !c->target.owner);
+    REQUIRE_LOCK(!c->target.call.tc_queue && !c->target.call.tc_async_dequeue);
+    REQUIRE_LOCK(ticks()>=c->target.call.tc_soft_deadline);
+    REQUIRE_LOCK(++c->fired==epoch/2 && c->fired==c->rearmed);
+}
+static void install_conflict(unsigned epoch,uint64_t due)
+{
+    struct collision *c=&collisions[worker_id()];
+    REQUIRE_LOCK(ACQUIRE(&c->finished)==epoch-1 && !c->target.call.tc_queue);
+    REQUIRE_LOCK(!timer_call_enter_with_leeway(&c->target.call,NULL,due,0,0,false));
+}
+static void edit_conflict(unsigned epoch)
+{
+    unsigned i=cpu_id();
+    struct collision *c=&collisions[worker_id()];
+    timer_call_t call=&c->target.call;
+    await_epoch(&c->scanning,epoch);
+    REQUIRE_LOCK((i&1)==during_expiry(epoch) && !held_queues[i]);
+    edit_gate[i]=epoch;
+    if (epoch&1) {
+        REQUIRE_LOCK(timer_call_cancel(call));
+        REQUIRE_LOCK(!call->tc_queue && !call->tc_async_dequeue);
+        ++c->canceled;
+    } else {
+        // A can use the current PPI deadline. B will shorten its new
+        // registration once the worker computes its next wait deadline.
+        uint64_t deadline=self()->cutoff;
+        if (i&1) deadline+=__builtin_arm_rsr64("cntfrq_el0");
+        REQUIRE_LOCK(timer_call_enter_with_leeway(call,&c->token[epoch-1],deadline,0,0,false));
+        REQUIRE_LOCK(call->tc_queue==&clock_queue(i)->head && !call->tc_async_dequeue);
+        REQUIRE_LOCK(call->tc_soft_deadline==deadline && call->tc_param1==&c->token[epoch-1]);
+        ++c->rearmed;
+    }
+    REQUIRE_LOCK(!edit_gate[i] && !held_queues[i] && !c->target.owner && c->detached==epoch);
+    RELEASE(&c->finished,epoch);
+}
+static void scan_complete(unsigned epoch)
+{
+    struct collision *c=&collisions[worker_id()];
+    REQUIRE_LOCK(!scan_gate[cpu_id()]);
+    await_epoch(&c->finished,epoch);
+    REQUIRE_LOCK(c->detached==epoch && c->canceled+c->rearmed==epoch);
+}
+static void shorten_replacement(unsigned epoch,uint64_t due)
+{
+    struct collision *c=&collisions[worker_id()];
+    timer_call_t call=&c->target.call;
+    REQUIRE_LOCK(call->tc_queue==&clock_queue(cpu_id())->head && !call->tc_async_dequeue);
+    REQUIRE_LOCK(timer_call_enter_with_leeway(call,&c->token[epoch-1],due,0,0,false));
+    REQUIRE_LOCK(clock_queue(cpu_id())->count==2 && call->tc_pqlink.deadline==due);
+}
+
 // B moves two calls onto A's existing deadline. One must fire on A,
 // while B cancels the other remotely before A enables its timer.
 void rearm_transfer(unsigned epoch)
@@ -89,18 +149,28 @@ void rearm_transfer(unsigned epoch)
     REQUIRE_LOCK(first->tc_queue==&from->head && last->tc_queue==&from->head);
     ++w->blocked;
     REQUIRE_LOCK(timer_call_enter_with_leeway(last,&w->remote,later,0,0,false));
+    bool collide=!during_expiry(epoch);
+    bool replaced=collide && !(epoch&1);
+    if (collide) {
+        install_conflict(epoch,later);
+        scan_gate[i]=epoch;
+    }
     rc=timer_queue_migrate(from,to);
-    REQUIRE_LOCK(rc==2 && to->count==3 && !from->count && queue_empty(&from->head));
+    if (collide) scan_complete(epoch);
+    unsigned count=3+replaced;
+    REQUIRE_LOCK(rc==2 && to->count==count && !from->count && queue_empty(&from->head));
     REQUIRE_LOCK(!priority_queue_min(&from->mpq_pqhead,struct timer_call,tc_pqlink));
     REQUIRE_LOCK(from->earliest_soft_deadline==UINT64_MAX && to->earliest_soft_deadline==due);
     REQUIRE_LOCK(first->tc_queue==&to->head && last->tc_queue==&to->head);
     w->moved+=rc;
-    REQUIRE_LOCK(timer_call_cancel(last) && !last->tc_queue && to->count==2);
-    REQUIRE_LOCK(!timer_call_cancel(last) && to->count==2 && !held_queues[i]);
-    REQUIRE_LOCK(priority_queue_min(&to->mpq_pqhead,struct timer_call,tc_pqlink)==first);
+    REQUIRE_LOCK(timer_call_cancel(last) && !last->tc_queue && to->count==count-1);
+    REQUIRE_LOCK(!timer_call_cancel(last) && to->count==count-1 && !held_queues[i]);
+    timer_call_t head=priority_queue_min(&to->mpq_pqhead,struct timer_call,tc_pqlink);
+    REQUIRE_LOCK(head==(replaced ? &collisions[i-1].target.call : first));
     ++w->removed;
     getCpuDatap()->rtclock_timer.deadline=UINT64_MAX;
     RELEASE(&w->transferred,epoch);
+    if (!collide) edit_conflict(epoch);
 }
 // Both producers have stopped touching this queue before the idle CPU
 // arms its PPI. Cross-check the ARM deadline against the heap root.
@@ -117,8 +187,15 @@ void rearm_expire(unsigned g,uint64_t due)
     struct worker *w=self();
     rtclock_timer_t *rt=&getCpuDatap()->rtclock_timer;
     REQUIRE_LOCK(g==w->generation && rt->deadline==due && ticks()>=due);
-    REQUIRE_LOCK(rt->queue.count==1+(g&1) && rt->queue.earliest_soft_deadline==due);
+    unsigned epoch=(g+1)/2;
+    bool collide=(g&1) && during_expiry(epoch);
+    bool replacement=!(epoch&1) && ((cpu_id()&1)==during_expiry(epoch));
+    REQUIRE_LOCK(rt->queue.count==1+(g&1)+collide+replacement);
+    REQUIRE_LOCK(rt->queue.earliest_soft_deadline==due);
+    if (collide) scan_gate[cpu_id()]=epoch;
     rt->deadline=timer_queue_expire(&rt->queue,ticks());
+    if (collide) scan_complete(epoch);
+    if (replacement) REQUIRE_LOCK(collisions[worker_id()].fired==epoch/2);
     REQUIRE_LOCK(rt->deadline==UINT64_MAX && !rt->queue.count && queue_empty(&rt->queue.head));
     REQUIRE_LOCK(!w->wait.call.tc_queue && slot(g)->state==PENDING && w->dispatches==g);
     REQUIRE_LOCK(w->fired==(g+1)/2 && !held_queues[cpu_id()]);
@@ -132,6 +209,12 @@ unsigned rearm_metric(unsigned id,unsigned metric)
     case 2: return w->removed;
     case 3: return w->fired;
     case 4: return w->dispatches;
+    case 5: return migrate_skips[id+1];
+    case 6: return expire_skips[id];
+    case 7: return collisions[id].detached;
+    case 8: return collisions[id].canceled;
+    case 9: return collisions[id].rearmed;
+    case 10: return collisions[id].fired;
     default: queue_failed();
     }
 }
@@ -160,6 +243,8 @@ void rearm_init(unsigned n)
         t->sched_mode=TH_MODE_FIXED;
         struct worker *w=&workers[id];
         t->wait_timer=&w->wait.call;
+        struct collision *c=&collisions[id];
+        timer_call_setup(&c->target.call,replacement_fire,c);
         timer_call_setup(t->wait_timer,rearm_claim,w);
         timer_call_setup(&w->migrant.call,migrated_fire,w);
         timer_call_setup(&w->remote.call,migrated_fire,w);
@@ -176,6 +261,7 @@ void rearm_register(unsigned g,uint64_t deadline)
     REQUIRE_LOCK(t->state==(TH_RUN|TH_WAIT) && t->at_safe_point && waitq_same(t->waitq,&channel));
     REQUIRE_LOCK(t->wait_timer_active==1+((g-1)&1) && t->wait_timer_armed);
     REQUIRE_LOCK(self()->generation==g && t->wait_event==key(g));
+    if (!(g&1) && during_expiry(g/2) && !((g/2)&1)) shorten_replacement(g/2,deadline);
 }
 void rearm_block(void)
 {
@@ -189,7 +275,9 @@ void rearm_block(void)
         unsigned epoch=(w->generation+1)/2;
         w->cutoff=slot(w->generation)->deadline;
         RELEASE(&w->ready,epoch);
+        if (!during_expiry(epoch)) edit_conflict(epoch);
         await_epoch(&w->transferred,epoch);
+        if (during_expiry(epoch)) install_conflict(epoch,w->cutoff);
     }
 }
 void thread_setrun(thread_t t,sched_options_t opts)
@@ -289,6 +377,10 @@ unsigned rearm_finish(unsigned n,unsigned cycles)
 {
     REQUIRE_LOCK(circle_queue_empty(&channel.waitq_queue) && fifo.next==fifo.serving);
     for (unsigned i=0;i<n;i+=2) {
+        struct collision *c=&collisions[i];
+        REQUIRE_LOCK(!c->target.call.tc_async_dequeue && !c->target.call.tc_queue && !c->target.owner);
+        REQUIRE_LOCK(c->finished==cycles && c->rearmed==c->fired && c->detached==cycles);
+        REQUIRE_LOCK(!migrate_skips[i] && !expire_skips[i+1]);
         REQUIRE_LOCK(worker_locks[i].next==worker_locks[i].serving);
         REQUIRE_LOCK(workers[i].taken==2*cycles && workers[i].canceled==cycles);
     }

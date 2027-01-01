@@ -160,7 +160,7 @@ static void run_worker(unsigned i,unsigned generation)
 static void report(void) __attribute__((noreturn));
 static void report(void)
 {
-    word(0x4332515241520002ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
+    word(0x4332515241520003ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
     word(CYCLES); word(rearm_finish(CPU_COUNT,CYCLES));
     for (unsigned i=0;i<CPU_COUNT;i++) {
         struct core *c=&cores[i];
@@ -169,7 +169,7 @@ static void report(void)
         word(c->runs); word(c->restored); word(c->arrivals);
     }
     for (unsigned j=0;j<CPU_COUNT/2;j++) {
-        for (unsigned m=0;m<5;m++) word(rearm_metric(2*j,m));
+        for (unsigned m=0;m<11;m++) word(rearm_metric(2*j,m));
         for (unsigned k=0;k<CYCLES;k++) {
             struct trial *r=&rounds[j][k];
             word(r->old_token); word(r->new_token);

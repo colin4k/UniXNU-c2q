@@ -368,7 +368,8 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
             if trace:
                 xnu_rearm.verify_trace(record,count,trace_events(log.read_text(),points))
             label = (f"XNU timer IRQ, {stats['moves']} thread moves, {stats['migrated']} timers moved, "
-                     f"{stats['remote_cancels']} remote cancels, {stats['stale']} stale callbacks")
+                     f"{stats['remote_cancels']} remote cancels, {stats['stale']} stale callbacks, "
+                     f"{stats['detached']} async dequeues, {stats['replacements']} replacement fires")
         elif parallel or timeslice:
             model = xnu_timeslice if timeslice else xnu_parallel
             data = read_record(result.stdout,model.fields(count,method,hz))

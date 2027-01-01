@@ -2,7 +2,7 @@
 
 一个工作线程在两个核心之间往返。第一轮的定时器中断已经到达，但回调尚未执行，事件先唤醒线程。线程换核后复用同一定时器登记下一次等待。实验检查旧回调只能归还自己的引用，只有当前轮的超时可以结束新等待。
 
-当前镜像已接入[XNU 每核定时器队列](TIMER-QUEUE.md)。下文保留接入前的实验结果，复测命令使用当前版本。
+当前镜像已接入[XNU 每核定时器队列](TIMER-QUEUE.md)。[锁竞争实验](TIMER-QUEUE.md#锁竞争与异步出队)还在每次往返中插入一次定时器锁竞争。下文保留接入前的实验结果，复测命令使用当前版本。
 
 **初版第二轮实测**　120 次启动、4,480 次迁移，2,240 次迟到回调均未误唤醒新等待。8,400 次额外的回调重放均被拒绝。每次恢复都核对当前线程、核心编号、原栈标记和运行队列。
 
@@ -68,6 +68,9 @@ for _ in range(10):
 assert [total[k] for k in ('moves','stale','replays')]==[4480,2240,8400]
 assert total['migrated']==total['dispatches']==4480
 assert total['local_rejects']==total['remote_cancels']==total['migrated_fires']==2240
+assert total['migrate_skips']==total['expire_skips']==1120
+assert total['detached']==2240
+assert total['canceled']==total['rearmed']==total['replacements']==1120
 assert total['still_armed']+total['clearing']+total['retired']==560
 print(total)
 PY

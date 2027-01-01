@@ -5,6 +5,8 @@ from itertools import zip_longest
 CYCLES = 8
 BEFORE_SWITCH,BLOCKED,AFTER_EXPIRY,OVERLAP = range(4)
 SYMBOLS = set("""
+    timer_call_entry_dequeue_async scan_locked edit_queued check_detached scan_complete
+    install_conflict edit_conflict replacement_fire shorten_replacement
     rearm_transfer timer_queue_migrate timer_call_enter_with_leeway timer_queue_assign
     timer_call_entry_enqueue_deadline timer_call_entry_dequeue timer_call_cancel
     timer_queue_cancel rearm_next rearm_expire timer_queue_expire timer_queue_expire_with_options
@@ -15,14 +17,16 @@ SYMBOLS = set("""
     thread_go thread_unblock thread_setrun run_queue_enqueue run_queue_dequeue
 """.split())
 METRICS = dict(local_rejects=CYCLES, migrated=2*CYCLES, remote_cancels=CYCLES,
-               migrated_fires=CYCLES, dispatches=2*CYCLES)
+               migrated_fires=CYCLES, dispatches=2*CYCLES,
+               migrate_skips=CYCLES//2, expire_skips=CYCLES//2, detached=CYCLES,
+               canceled=CYCLES//2, rearmed=CYCLES//2, replacements=CYCLES//2)
 TIMES = ('start_a','due_a','irq_a','start_b','due_b','irq_b','event','old','expired','back')
 
 
 def fields(n,method,hz):
     if n not in (2,4,8) or method not in ('hvc','smc') or hz not in (19200000,62500000):
         raise ValueError('Invalid rearm profile')
-    data = dict(magic=0x4332515241520002,cpus=n,psci=range(2,0x80000000),cntfrq=hz,
+    data = dict(magic=0x4332515241520003,cpus=n,psci=range(2,0x80000000),cntfrq=hz,
                 cycles=CYCLES,tickets=6*CYCLES*(n//2))
     for i in range(n):
         visits = CYCLES+int(i%2==0)
@@ -82,9 +86,12 @@ RESUME = ['rearm_take','run_queue_dequeue','waitq_wakeup64_one','Switch_context'
 COMMIT = ['Switch_context','rearm_block']
 ENTER = ['timer_call_enter_with_leeway','timer_queue_assign','timer_call_entry_enqueue_deadline']
 REMOVE = ['timer_call_entry_dequeue']
-TRANSFER = (['timer_queue_migrate']+ENTER*2+['timer_queue_migrate']+ENTER+['timer_queue_migrate']+
-            (REMOVE+['timer_call_entry_enqueue_deadline'])*2+
-            ['timer_call_cancel',*REMOVE,'timer_queue_cancel','timer_call_cancel'])
+PREPARE = ['timer_queue_migrate']+ENTER*2+['timer_queue_migrate']+ENTER
+MOVE = (REMOVE+['timer_call_entry_enqueue_deadline'])*2
+CANCEL = ['timer_call_cancel',*REMOVE,'timer_queue_cancel','timer_call_cancel']
+INSTALL = ['install_conflict',*ENTER]
+ASYNC = 'timer_call_entry_dequeue_async'
+REPLACE = REMOVE+['replacement_fire']
 EXPIRE = ['rearm_next']+IRQ+['rearm_expire','timer_queue_expire','timer_queue_expire_with_options']
 OLD = IRQ+['rearm_deliver','rearm_deliver']
 CURRENT = ['rearm_deliver','thread_timer_expire','clear_wait_internal','waitq_pull_thread_locked',
@@ -93,13 +100,54 @@ CURRENT = ['rearm_deliver','thread_timer_expire','clear_wait_internal','waitq_pu
 
 def paths(k):
     arm = ['rearm_register','waitq_assert_wait64','waitq_thread_insert','schedule_call',*ENTER]
-    if k:
-        arm.append('rearm_deliver')  # replay a token after slot reuse
-    a = arm+COMMIT+EXPIRE+REMOVE+['migrated_fire']+REMOVE+['rearm_claim']+OLD+RESUME
-    b = (['rearm_transfer']+TRANSFER+IRQ+['rearm_event','waitq_wakeup64_one',*WAKE,
-         'cancel_call','timer_call_cancel']+PUBLISH+RESUME+arm+COMMIT+EXPIRE+REMOVE+
-         ['rearm_claim']+CURRENT)
+    retry = ['rearm_deliver'] if k else []
+    expiry,replace = bool(k&2),bool(k&1)
+    edit = (['edit_conflict']+(ENTER[:2] if replace else ['timer_call_cancel'])+
+            ['edit_queued','check_detached',ENTER[-1] if replace else 'timer_queue_cancel'])
+    a = arm+retry+COMMIT
+    b = ['rearm_transfer']+PREPARE
+    if expiry:
+        b += ['timer_queue_migrate']+MOVE+CANCEL+edit
+        a += INSTALL+EXPIRE+['scan_locked',ASYNC]
+    else:
+        b += INSTALL+['timer_queue_migrate','scan_locked']+MOVE+[ASYNC,'scan_complete']+CANCEL
+        a += edit+EXPIRE
+        if replace:
+            a += REPLACE
+    a += REMOVE+['migrated_fire']+REMOVE+['rearm_claim']
+    if expiry:
+        a.append('scan_complete')
+    a += OLD+RESUME
+    b += IRQ+['rearm_event','waitq_wakeup64_one',*WAKE,'cancel_call','timer_call_cancel']+PUBLISH+RESUME+arm
+    if expiry and replace:
+        b += ['shorten_replacement']+ENTER
+    b += retry+COMMIT+EXPIRE
+    if expiry and replace:
+        b += REPLACE
+    b += REMOVE+['rearm_claim']+CURRENT
     return a,b
+
+
+def collision_order(k,owner,peer,x,y):
+    # Function entry for edit_conflict can precede scan_locked. Its first
+    # XNU operation must wait until the scanner actually owns the queue.
+    if k&2:
+        scan,edit,s,e = owner,peer,x,y
+        # Expiry keeps the queue locked through the next normal pop,
+        # then drops the lock immediately before invoking its callback.
+        release = scan.index(ASYNC)+1
+        if y[peer.index('timer_queue_cancel')+1]>=x[owner.index('install_conflict')]:
+            return False
+    else:
+        scan,edit,s,e = peer,owner,y,x
+        release = scan.index(ASYNC)
+        # B waits for the editing CPU to finish before remote cancellation.
+        if e[edit.index('check_detached')+1]>=s[scan.index('scan_complete')+1]:
+            return False
+    lock = scan.index('scan_locked')
+    return (s[lock]<e[edit.index('edit_conflict')+1] and
+            e[edit.index('edit_queued')]<s[lock+1] and
+            s[release]<e[edit.index('check_detached')])
 
 
 def verify_trace(record,n,trace):
@@ -140,13 +188,15 @@ def verify_trace(record,n,trace):
             y = positions[i+1][b:b+len(peer)]
             mode = k%4
             claim = owner.index('rearm_claim')
-            old = claim+1
+            old = owner.index('IRQ',claim)
             # The SGI must come from the CPU that claimed the old timer.
             # B may enter rearm_transfer early, but its queue operations
             # must follow A's block and finish before A programs its PPI.
+            last_cancel = peer.index('timer_queue_cancel')+1
             valid = (x[owner.index('rearm_block')]<y[1] and
-                     y[len(TRANSFER)]<x[owner.index('rearm_next')] and
-                     x[claim]<y[peer.index('IRQ')] and y[-1]<x[owner.index('rearm_take')])
+                     y[last_cancel]<x[owner.index('rearm_next')] and
+                     x[old-1]<y[peer.index('IRQ')] and y[-1]<x[owner.index('rearm_take')] and
+                     collision_order(k,owner,peer,x,y))
             if mode==BEFORE_SWITCH:
                 switch = peer.index('rearm_block')-1
                 valid &= y[switch-1]<x[old] and x[old+len(OLD)-1]<y[switch]

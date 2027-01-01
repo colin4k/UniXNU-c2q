@@ -106,10 +106,18 @@ def fifo_unit(wait):
 
 def rearm_queue(arm,calls):
     """Extract the pinned queue operations for the paired WaitQ experiment."""
+    # Keep independent skip counters for concurrently running CPU pairs.
+    scan = part(calls,'static uint32_t timer_queue_expire_lock_skips;', 'void\ntimer_queue_trace_cpu(')
+    for kind in ('expire','migrate'):
+        declaration = f'static uint32_t timer_queue_{kind}_lock_skips;'
+        if scan.count(declaration)!=1:
+            raise ValueError('Unexpected timer skip counter declaration')
+        scan = scan.replace(declaration,'')
     return [
         (ROOT/'early/rearm_timer.h').read_text(),
         part(calls,'static mpqueue_head_t*\nmpqueue_for_timer_call','static __inline__ void\ntimer_call_entry_enqueue_tail'),
-        part(calls,'static uint32_t timer_queue_expire_lock_skips;', 'void\ntimer_queue_trace_cpu('),
+        part(calls,'static __inline__ void\ntimer_call_entry_dequeue_async(', '#if TIMER_ASSERT'),
+        scan,
         *deadline_calls(arm,calls),
     ]
 
