@@ -19,6 +19,9 @@ ID = re.compile(r's[0-9]{4}\Z')
 RUN = re.compile(r'[0-9a-f]{32}\Z')
 RESERVED = re.compile(r'r[0-9]{4}\Z')
 PAYLOAD = re.compile(r'p[0-9]{4}\Z')
+HEX = re.compile(r'0x[0-9a-fA-F]+\Z')
+REQUEST_FIELDS = frozenset(('node', 'bytes', 'alignment', 'windows_half_open',
+                            'reusable', 'no_map'))
 ITEMS5 = ('efi_memory_map', 'ram_banks', 'runtime_reserved', 'framebuffer', 'payload')
 FORBIDDEN = ('efi_memory_map', 'ram_banks', 'runtime_reserved')
 STAGES = ('bootloader', 'uefi', 'linux')
@@ -80,39 +83,86 @@ def _is_int(value):
     return type(value) is int
 
 
+def _parse_hex(text, limit):
+    if type(text) is not str or not HEX.fullmatch(text):
+        raise ValueError('bad hex text')
+    value = int(text, 16)
+    if value > limit:
+        raise ValueError('bad hex value')
+    return value
+
+
 def _load_fixed():
     try:
         c2q = parse_json((BASE / 'c2q.json').read_text(encoding='utf-8'))
         static = parse_json((BASE / 'rev07c-reservations.json').read_text(encoding='utf-8'))
         dynamic = parse_json((BASE / 'rev07c-dynamic.json').read_text(encoding='utf-8'))
+        if type(c2q) is not dict or type(static) is not dict or type(dynamic) is not dict:
+            raise ValueError('bad table')
+        if set(static) != {'fixed', 'unresolved'}:
+            raise ValueError('bad reservations table')
+        if set(dynamic) != {'requests', 'unknown', 'addresses_confirmed'}:
+            raise ValueError('bad dynamic table')
         device, firmware = c2q['device'], c2q['bootloader']
         if type(device) is not str or type(firmware) is not str or not device or not firmware:
             raise ValueError('bad identity')
         fixed = []
+        fixed_nodes = set()
         for entry in static['fixed']:
-            if type(entry) is not dict or type(entry.get('node')) is not str:
+            if type(entry) is not dict or set(entry) != {'node', 'start', 'end_exclusive'}:
                 raise ValueError('bad fixed entry')
-            start = int(entry['start'], 16)
-            end = int(entry['end_exclusive'], 16)
+            node = entry['node']
+            if type(node) is not str or not node or node in fixed_nodes:
+                raise ValueError('bad fixed entry')
+            fixed_nodes.add(node)
+            start = _parse_hex(entry['start'], M64)
+            end = _parse_hex(entry['end_exclusive'], M64)
             if not 0 < start < end <= M64:
                 raise ValueError('bad fixed range')
-            fixed.append(dict(node=entry['node'], start=start, end=end))
+            fixed.append(dict(node=node, start=start, end=end))
         unresolved = static['unresolved']
-        if type(unresolved) is not list or any(type(name) is not str for name in unresolved):
+        if type(unresolved) is not list or any(type(name) is not str or not name
+                                               for name in unresolved):
             raise ValueError('bad unresolved')
-        if dynamic.get('unknown') != [] or dynamic.get('addresses_confirmed') is not False:
+        if len(set(unresolved)) != len(unresolved):
+            raise ValueError('bad unresolved')
+        if type(dynamic.get('unknown')) is not list or dynamic['unknown'] != []:
+            raise ValueError('bad dynamic table')
+        if dynamic.get('addresses_confirmed') is not False:
             raise ValueError('bad dynamic table')
         requests = {}
         request_list = dynamic['requests']
         if type(request_list) is not list:
             raise ValueError('bad requests')
         for entry in request_list:
-            if type(entry) is not dict or type(entry.get('node')) is not str:
+            if type(entry) is not dict or set(entry) != REQUEST_FIELDS:
                 raise ValueError('bad request')
             name = entry['node']
-            if name in requests or type(entry.get('bytes')) is not int or entry['bytes'] <= 0:
+            if type(name) is not str or not name or name in requests:
                 raise ValueError('bad request')
-            requests[name] = entry
+            size = entry['bytes']
+            if not _is_int(size) or size <= 0:
+                raise ValueError('bad request')
+            alignment = entry['alignment']
+            if alignment is not None and (not _is_int(alignment) or alignment <= 0):
+                raise ValueError('bad request')
+            windows = entry['windows_half_open']
+            if type(windows) is not list:
+                raise ValueError('bad request')
+            pairs = []
+            for window in windows:
+                if type(window) is not list or len(window) != 2:
+                    raise ValueError('bad request')
+                low = _parse_hex(window[0], M64)
+                high = _parse_hex(window[1], M64)
+                if not 0 <= low < high <= M64:
+                    raise ValueError('bad request')
+                pairs.append([window[0], window[1]])
+            if type(entry['reusable']) is not bool or type(entry['no_map']) is not bool:
+                raise ValueError('bad request')
+            requests[name] = dict(node=name, bytes=size, alignment=alignment,
+                                  windows_half_open=pairs,
+                                  reusable=entry['reusable'], no_map=entry['no_map'])
         if len(unresolved) != len(requests) or set(unresolved) != set(requests):
             raise ValueError('inconsistent requests')
         return dict(device=device, firmware=firmware, fixed=fixed,
@@ -125,41 +175,42 @@ def _load_fixed():
         raise Invalid('global', 'repository')
 
 
-def _read_fd(path, expect_regular=True):
+def _read_fd(path):
+    fd = -1
+    result = None
     try:
         info = os.stat(path)
-    except OSError:
-        return None
-    if expect_regular and not stat.S_ISREG(info.st_mode):
-        return None
-    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
-    try:
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
         fd = os.open(path, flags)
-    except OSError:
-        return None
-    try:
         opened = os.fstat(fd)
         if (not stat.S_ISREG(opened.st_mode) or opened.st_dev != info.st_dev
                 or opened.st_ino != info.st_ino):
             return None
         chunks = []
         while True:
-            try:
-                block = os.read(fd, 1 << 20)
-            except OSError:
-                return None
+            block = os.read(fd, 1 << 20)
             if not block:
                 break
             chunks.append(block)
-        return b''.join(chunks)
+        result = ((opened.st_dev, opened.st_ino), b''.join(chunks))
+    except (OSError, ValueError):
+        return None
     finally:
-        os.close(fd)
+        if fd != -1:
+            try:
+                os.close(fd)
+            except (OSError, ValueError):
+                result = None
+    return result
 
 
 def _read_manifest(path):
-    raw = _read_fd(path)
-    if raw is None:
+    read = _read_fd(path)
+    if read is None:
         raise Invalid('global', 'file')
+    raw = read[1]
     try:
         text = raw.decode('utf-8')
     except UnicodeDecodeError:
@@ -240,7 +291,8 @@ def _validate_manifest(manifest, fixed):
 class DataFiles:
     def __init__(self, base):
         self.base = base
-        self.cache = {}
+        self.paths = {}
+        self.identities = {}
 
     def read(self, source):
         source_id = source['id']
@@ -251,21 +303,39 @@ class DataFiles:
         candidate = os.path.join(base, *parts)
         try:
             real = str(Path(candidate).resolve(strict=True))
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             raise Invalid(source_id, 'file')
         try:
             if os.path.commonpath([base, real]) != base or real == base:
                 raise Invalid(source_id, 'path')
         except ValueError:
             raise Invalid(source_id, 'path')
-        if real not in self.cache:
-            raw = _read_fd(real)
-            if raw is None:
-                raise Invalid(source_id, 'file')
-            self.cache[real] = raw
-        raw = self.cache[real]
+        raw = self._bytes(real)
+        if raw is None:
+            raise Invalid(source_id, 'file')
         if hashlib.sha256(raw).hexdigest() != source['sha256']:
             raise Invalid(source_id, 'digest')
+        return raw
+
+    def _bytes(self, real):
+        if real in self.paths:
+            return self.paths[real]
+        try:
+            info = os.stat(real)
+        except (OSError, ValueError):
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        identity = (info.st_dev, info.st_ino)
+        if identity in self.identities:
+            raw = self.identities[identity]
+        else:
+            read = _read_fd(real)
+            if read is None:
+                return None
+            opened, raw = read
+            self.identities[opened] = raw
+        self.paths[real] = raw
         return raw
 
 
@@ -683,10 +753,8 @@ def _compare_intervals(intervals):
                 mem, other = (first, second) if first['role'] == 'mem' else (second, first)
                 if not _overlap(mem, other):
                     continue
-                kind = _mem_class(mem)
-                if kind == 'F' and other['role'] != 'payload':
-                    conflicts.append(_overlap_conflict(first, second))
-                elif kind == 'G' and other['role'] != 'framebuffer':
+                if _mem_class(mem) == 'F' and other['role'] in (
+                        'fixed', 'reserved', 'dynamic', 'framebuffer'):
                     conflicts.append(_overlap_conflict(first, second))
                 continue
             same_stage = first['stage'] == second['stage']
@@ -810,6 +878,8 @@ def _compare_observations(events, dynamics, conflicts, differences):
             continue
         for i, first in enumerate(selected):
             for second in selected[i + 1:]:
+                if first['state'] == second['state']:
+                    continue
                 sides = []
                 for obs in (first, second):
                     if obs['state'] == 'located':
@@ -827,8 +897,6 @@ def _compare_observations(events, dynamics, conflicts, differences):
                 left, right = _order_sides(sides[0], sides[1])
                 same_stage = first['stage'] == second['stage']
                 if same_stage:
-                    if first['state'] == second['state']:
-                        continue
                     conflicts.append(dict(reason='contradiction', left=left, right=right,
                                           same_stage=True, intersections=[]))
                 else:
@@ -863,34 +931,24 @@ def _build(manifest, fixed, base, state):
             except UnicodeDecodeError:
                 raise Invalid(source_id, 'encoding')
             result = _console_result(text, source, fixed, source['complete'])
-            result['candidates'] = []
         else:
             result = _ranges_result(raw, source, fixed)
         intervals.extend(result['intervals'])
         unchecked.extend(result['unchecked'])
-        if source['type'] == 'efi-console':
-            if result['map_values']:
-                map_sets.append(dict(
-                    source=source_id, stage=source['stage'], run=source['run'],
-                    values=result['map_values'],
-                    quads=sorted((v['start'], v['end_exclusive'], v['kind'], v['attr'])
-                                 for v in result['map_values'])))
-            if result['bank_values']:
-                bank_sets.append(dict(source=source_id, stage=source['stage'],
-                                      run=source['run'], values=result['bank_values'],
+        if result.get('map_values'):
+            map_sets.append(dict(
+                source=source_id, stage=source['stage'], run=source['run'],
+                values=result['map_values'],
+                quads=sorted((v['start'], v['end_exclusive'], v['kind'], v['attr'])
+                             for v in result['map_values'])))
+        if result['bank_values']:
+            bank_sets.append(dict(source=source_id, stage=source['stage'],
+                                  run=source['run'], values=result['bank_values'],
+                                  ends=result['bank_ends']))
+        if result['complete'] and result['bank_ends']:
+            trusted_banks.append(dict(stage=source['stage'], run=source['run'],
                                       ends=result['bank_ends']))
-            if result['complete'] and result['bank_ends']:
-                trusted_banks.append(dict(stage=source['stage'], run=source['run'],
-                                          ends=result['bank_ends']))
-        else:
-            if result['bank_values']:
-                bank_sets.append(dict(source=source_id, stage=source['stage'],
-                                      run=source['run'], values=result['bank_values'],
-                                      ends=result['bank_ends']))
-            if result['complete'] and result['bank_ends']:
-                trusted_banks.append(dict(stage=source['stage'], run=source['run'],
-                                          ends=result['bank_ends']))
-            candidates.extend(result['candidates'])
+        candidates.extend(result.get('candidates', []))
         for obs in result['observations']:
             item = obs.pop('_item')
             events.setdefault(item, []).append(obs)
@@ -915,6 +973,7 @@ def _build(manifest, fixed, base, state):
     for item, observations in events.items():
         groups = {}
         for obs in observations:
+            obs['reasons'] = sorted(obs['reasons'])
             if 'values' in obs:
                 obs['values'] = sort_values(obs['values'])
             groups.setdefault((obs['run'], obs['stage']), []).append(obs)

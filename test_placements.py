@@ -66,6 +66,12 @@ class PlacementChecks(unittest.TestCase):
         self.assertEqual(len(result['unresolved']), 11)
 
     def test_cross_adjacent_bank(self):
+        middle = 13 << 29
+        with self.assertRaisesRegex(ValueError, '^Outside bank: camera_mem_region$'):
+            check([[6 << 30, middle], [middle, 8 << 30]],
+                  {'camera_mem_region': [6 << 30, 7 << 30]})
+
+    def test_bank_gap_not_covered(self):
         with self.assertRaisesRegex(ValueError, '^Outside bank: camera_mem_region$'):
             check([[6<<30, (6<<30)+1], [7<<30, 8<<30]], {'camera_mem_region': [6<<30, 7<<30]})
 

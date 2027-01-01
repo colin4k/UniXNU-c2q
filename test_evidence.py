@@ -38,6 +38,78 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def spec_json(value):
+    """Encode with the serialization parameters fixed by spec R8."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=True,
+                      separators=(',', ':'), allow_nan=False)
+
+
+def fixed_intervals():
+    """Expected static intervals derived from the fixed reservation table."""
+    table = json.loads((ROOT / 'rev07c-reservations.json').read_text())
+    items = []
+    for entry in table['fixed']:
+        start = int(entry['start'], 16)
+        end = int(entry['end_exclusive'], 16)
+        items.append(dict(role='fixed', node=entry['node'], start=start,
+                          bytes=end - start, end_exclusive=end, source='static',
+                          stage='firmware-image', run=None))
+    items.sort(key=lambda item: (item['start'], item['end_exclusive'], spec_json(item)))
+    return items
+
+
+def default_observation(item):
+    if item in DYNAMIC_NAMES:
+        return dict(source='static', stage='firmware-image', run=None,
+                    state='unlocated', reasons=[], values=[])
+    if item == 'ram_banks':
+        return dict(source='failure', stage='linux', run=None,
+                    state='unreadable', reasons=['denied'], values=[])
+    return dict(source=None, stage=None, run=None, state='not_collected',
+                reasons=[], values=[])
+
+
+def expected_items(overrides):
+    """Items sorted by name, default observations unless overridden."""
+    items = []
+    for name in sorted(ITEMS):
+        observations = overrides.get(name, [default_observation(name)])
+        items.append(dict(item=name, observations=observations))
+    return items
+
+
+def default_gaps():
+    gaps = []
+    for name in ITEMS:
+        if name in DYNAMIC_NAMES:
+            gaps.append(dict(item=name, stage='firmware-image', run=None,
+                             state='unlocated'))
+        elif name == 'ram_banks':
+            gaps.append(dict(item=name, stage='linux', run=None, state='unreadable'))
+        else:
+            gaps.append(dict(item=name, stage=None, run=None, state='not_collected'))
+    return sorted(gaps, key=spec_json)
+
+
+def default_report():
+    return dict(schema=1, device=DEVICE, firmware=FIRMWARE,
+                addresses_confirmed=False, boot_validated=False, sources=[],
+                items=expected_items({}), gaps=default_gaps(),
+                intervals=fixed_intervals(), unchecked=[], conflicts=[],
+                differences=[])
+
+
+REPO_FILES = ('evidence.py', 'check_map.py', 'check_placements.py', 'c2q.json',
+              'rev07c-reservations.json', 'rev07c-dynamic.json')
+
+
+def copy_repo(dest):
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in REPO_FILES:
+        (dest / name).write_bytes((ROOT / name).read_bytes())
+    return dest
+
+
 def entry(role, node, start, size):
     return dict(role=role, node=node, start=start, bytes=size, end_exclusive=start + size)
 
@@ -131,7 +203,7 @@ class Workspace:
 def cli_error(case, result, source, reason):
     case.assertEqual(result.returncode, 1)
     case.assertEqual(result.stdout, '')
-    case.assertEqual(result.stderr, evidence.canon(dict(source=source, reason=reason)) + '\n')
+    case.assertEqual(result.stderr, spec_json(dict(source=source, reason=reason)) + '\n')
     case.assertNotIn('Traceback', result.stderr)
 
 
@@ -140,7 +212,7 @@ def report_of(case, manifest_path):
     case.assertEqual(result.stderr, '')
     case.assertIn(result.returncode, (0, 2))
     report = json.loads(result.stdout)
-    case.assertEqual(result.stdout, evidence.canon(report) + '\n')
+    case.assertEqual(result.stdout, spec_json(report) + '\n')
     return result.returncode, report
 
 
@@ -158,12 +230,17 @@ def gaps_set(report):
 class DefaultCli(unittest.TestCase):
     def test_default_manifest_report(self):
         with tempfile.TemporaryDirectory() as cwd:
+            raw = subprocess.run([sys.executable, str(SCRIPT)],
+                                 capture_output=True, cwd=cwd, timeout=30)
             result = subprocess.run([sys.executable, str(SCRIPT)],
                                     capture_output=True, text=True, cwd=cwd, timeout=30)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr, '')
         report = json.loads(result.stdout)
-        self.assertEqual(result.stdout, evidence.canon(report) + '\n')
+        self.assertEqual(result.stdout, spec_json(report) + '\n')
+        self.assertEqual(raw.returncode, 2)
+        self.assertEqual(raw.stderr, b'')
+        self.assertEqual(raw.stdout, (spec_json(default_report()) + '\n').encode('ascii'))
         self.assertEqual(set(report), {'schema', 'device', 'firmware', 'addresses_confirmed',
                                        'boot_validated', 'sources', 'items', 'gaps',
                                        'intervals', 'unchecked', 'conflicts', 'differences'})
@@ -403,10 +480,7 @@ class ConsoleParsing(unittest.TestCase):
         source = ws.source('s0001', 'efi-console', 'a.log', log, complete=complete)
         path = ws.manifest([source])
         if calls is None:
-            result = ws.cli(path)
-            self.assertEqual(result.stderr, '')
-            self.assertIn(result.returncode, (0, 2))
-            return result.returncode, json.loads(result.stdout)
+            return report_of(self, path)
         real = evidence.check_map.check
 
         def wrapped(*args, **kwargs):
@@ -414,9 +488,8 @@ class ConsoleParsing(unittest.TestCase):
             return real(*args, **kwargs)
 
         with mock.patch.object(evidence.check_map, 'check', side_effect=wrapped):
-            report = evidence.evaluate(str(path))
-        code = 2 if (report['gaps'] or report['conflicts'] or report['unchecked']) else 0
-        return code, report
+            evidence.evaluate(str(path))
+        return report_of(self, path)
 
     def test_valid_gop_located(self):
         calls = []
@@ -474,16 +547,17 @@ class ConsoleParsing(unittest.TestCase):
                 source = ws_case.source('s0001', 'efi-console', 'a.log',
                                         head + '\n' + good_tail)
                 path = ws_case.manifest([source])
-                calls = []
+                result = ws_case.cli(path)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, '')
+                report = json.loads(result.stdout)
+                self.assertEqual(result.stdout, spec_json(report) + '\n')
                 with mock.patch.object(evidence.check_map, 'check',
                                        side_effect=AssertionError('called')):
                     try:
-                        report = evidence.evaluate(str(path))
-                    except AssertionError:
+                        evidence.evaluate(str(path))
+                    except evidence.Invalid:
                         self.fail('check_map should not run for MAP failure')
-                calls.append('x')
-                code = 2 if (report['gaps'] or report['conflicts'] or report['unchecked']) else 0
-                self.assertEqual(code, 2)
                 for item, reasons in expected.items():
                     self.assertEqual(observations(report, item)[0]['state'], 'unreadable')
                     self.assertEqual(observations(report, item)[0]['reasons'], reasons)
@@ -493,14 +567,73 @@ class ConsoleParsing(unittest.TestCase):
         code, report = self.console_case(combined)
         self.assertEqual(observations(report, 'efi_memory_map')[0]['reasons'], ['map_error'])
         self.assertEqual(observations(report, 'ram_banks')[0]['reasons'],
-                         ['map_error', 'fdt_not_supplied'])
+                         ['fdt_not_supplied', 'map_error'])
         self.assertEqual(observations(report, 'framebuffer')[0]['reasons'],
-                         ['map_error', 'gop_unavailable'])
+                         ['gop_unavailable', 'map_error'])
         self.assertEqual(len(report['intervals']), 29)
         numeric = ('MAP error=0x2 bytes=4096\nBANK 1000 2000\nFDT END\n'
                    'mode 0/1 32x32 pitch_px=32 format=1\nbase=0x2000 bytes=4096')
         code, report = self.console_case(numeric)
         self.assertEqual(observations(report, 'framebuffer')[0]['reasons'], ['map_error'])
+
+    def test_failure_reason_arrays_sorted_with_raw_bytes(self):
+        ws = self.ws
+        log = 'MAP invalid header\nFDT not supplied\nGOP unavailable'
+        source = ws.source('s0001', 'efi-console', 'a.log', log)
+        path = ws.manifest([source])
+        result = ws.cli(path)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, '')
+        report = json.loads(result.stdout)
+        self.assertEqual(observations(report, 'efi_memory_map')[0]['reasons'],
+                         ['map_invalid_header'])
+        self.assertEqual(observations(report, 'ram_banks')[0]['reasons'],
+                         ['fdt_not_supplied', 'map_invalid_header'])
+        self.assertEqual(observations(report, 'framebuffer')[0]['reasons'],
+                         ['gop_unavailable', 'map_invalid_header'])
+        overrides = {
+            'efi_memory_map': [dict(source='s0001', stage='uefi', run=RUN,
+                                    state='unreadable',
+                                    reasons=['map_invalid_header'], values=[])],
+            'ram_banks': [dict(source='s0001', stage='uefi', run=RUN,
+                               state='unreadable',
+                               reasons=['fdt_not_supplied', 'map_invalid_header'],
+                               values=[])],
+            'framebuffer': [dict(source='s0001', stage='uefi', run=RUN,
+                                 state='unreadable',
+                                 reasons=['gop_unavailable', 'map_invalid_header'],
+                                 values=[])],
+        }
+        gaps = [g for g in default_gaps()
+                if g['item'] not in ('efi_memory_map', 'ram_banks', 'framebuffer')]
+        for name in ('efi_memory_map', 'ram_banks', 'framebuffer'):
+            gaps.append(dict(item=name, stage='uefi', run=RUN, state='unreadable'))
+        expected = dict(
+            schema=1, device=DEVICE, firmware=FIRMWARE,
+            addresses_confirmed=False, boot_validated=False,
+            sources=[dict(id='s0001', stage='uefi', run=RUN, type='efi-console',
+                          unit='bytes', complete=True, sha256=sha(log))],
+            items=expected_items(overrides), gaps=sorted(gaps, key=spec_json),
+            intervals=fixed_intervals(), unchecked=[], conflicts=[], differences=[])
+        self.assertEqual(result.stdout, spec_json(expected) + '\n')
+        raw = subprocess.run([sys.executable, str(SCRIPT), str(path)],
+                             capture_output=True, timeout=30)
+        self.assertEqual(raw.returncode, 2)
+        self.assertEqual(raw.stderr, b'')
+        self.assertEqual(raw.stdout, (spec_json(expected) + '\n').encode('ascii'))
+
+    def test_partial_failure_reason_arrays_sorted(self):
+        ws = self.ws
+        log = 'MAP invalid header\nFDT not supplied\nGOP unavailable'
+        source = ws.source('s0001', 'efi-console', 'a.log', log, complete=False)
+        code, report = report_of(self, ws.manifest([source]))
+        self.assertEqual(code, 2)
+        self.assertEqual(observations(report, 'efi_memory_map')[0]['reasons'],
+                         ['map_invalid_header', 'partial'])
+        self.assertEqual(observations(report, 'ram_banks')[0]['reasons'],
+                         ['fdt_not_supplied', 'map_invalid_header', 'partial'])
+        self.assertEqual(observations(report, 'framebuffer')[0]['reasons'],
+                         ['gop_unavailable', 'map_invalid_header', 'partial'])
 
     def test_console_rejections(self):
         lines = Z_LOG.splitlines()
@@ -625,6 +758,11 @@ class EvidenceClearAndNegative(unittest.TestCase):
         path, _, _ = self.ws.z()
         code, report = report_of(self, path)
         self.assertEqual(code, 0)
+        raw = subprocess.run([sys.executable, str(SCRIPT), str(path)],
+                             capture_output=True, timeout=30)
+        self.assertEqual(raw.returncode, 0)
+        self.assertEqual(raw.stderr, b'')
+        self.assertEqual(raw.stdout, (spec_json(report) + '\n').encode('ascii'))
         self.assertEqual(report['gaps'], [])
         self.assertEqual(report['conflicts'], [])
         self.assertEqual(report['unchecked'], [])
@@ -1162,9 +1300,7 @@ class ComparisonsAndStability(unittest.TestCase):
             sources.append(ws.source(sid, 'efi-console', name, log))
         sources.append(ws.source('s0099', 'ranges', 'b.json', ranges_text(z_entries())))
         path = ws.manifest(sources)
-        report = evidence.evaluate(str(path))
-        code = 2 if (report['gaps'] or report['conflicts'] or report['unchecked']) else 0
-        return code, report
+        return report_of(self, path)
 
     def test_map_difference_and_interpretation(self):
         end_changed = Z_LOG.replace('MEM 0 2000 3000 8', 'MEM 0 2000 4000 8')
@@ -1241,9 +1377,65 @@ class ComparisonsAndStability(unittest.TestCase):
         values = [side['values'] for side in (conflict['left'], conflict['right'])]
         starts = sorted(side[0]['start'] for side in values)
         self.assertEqual(starts, [0x1000, 0x20000000])
-        phases = [d for d in report['differences'] if d['reason'] == 'phase_presence']
-        self.assertEqual(len(phases), 1)
-        self.assertIs(phases[0]['same_stage'], False)
+        self.assertEqual(report['differences'], [])
+
+    def test_cross_stage_same_value_payload_no_phase_presence(self):
+        ws = self.ws
+        log_source = ws.source('s0001', 'efi-console', 'a.log', Z_LOG)
+        ranges_source = ws.source('s0002', 'ranges', 'b.json', ranges_text(z_entries()))
+        other = ws.source('s0003', 'ranges', 'c.json',
+                          ranges_text([entry('payload', 'p0001', 0x1000, 0x1000)]),
+                          stage='linux')
+        code, report = report_of(self, ws.manifest([log_source, ranges_source, other]))
+        self.assertEqual(code, 0)
+        self.assertEqual(report['conflicts'], [])
+        self.assertEqual(report['differences'], [])
+        self.assertEqual(report['gaps'], [])
+        self.assertEqual(report['unchecked'], [])
+        self.assertEqual(len(observations(report, 'payload')), 2)
+        self.assertEqual({obs['state'] for obs in observations(report, 'payload')},
+                         {'located'})
+
+    def test_cross_stage_absent_pairs_no_phase_presence(self):
+        ws = self.ws
+        log_source = ws.source('s0001', 'efi-console', 'a.log', A_LOG)
+        ranges_source = ws.source('s0002', 'ranges', 'b.json', ranges_text(z_entries()))
+        neg_uefi = ws.source('s0003', 'ranges', 'c.json',
+                             ranges_text([], [negative('framebuffer')]))
+        neg_linux = ws.source('s0004', 'ranges', 'd.json',
+                              ranges_text([], [negative('framebuffer')]), stage='linux')
+        code, report = report_of(self, ws.manifest([log_source, ranges_source,
+                                                    neg_uefi, neg_linux]))
+        self.assertEqual(code, 0)
+        self.assertEqual(report['conflicts'], [])
+        self.assertEqual(report['differences'], [])
+        self.assertEqual(report['gaps'], [])
+        states = [(obs['source'], obs['stage'], obs['state'])
+                  for obs in observations(report, 'framebuffer')]
+        self.assertEqual(sorted(states), [('s0001', 'uefi', 'unreadable'),
+                                          ('s0003', 'uefi', 'absent'),
+                                          ('s0004', 'linux', 'absent')])
+
+    def test_same_stage_located_absent_and_cross_stage_located_absent(self):
+        ws = self.ws
+        log_source = ws.source('s0001', 'efi-console', 'a.log', Z_LOG)
+        ranges_source = ws.source('s0002', 'ranges', 'b.json', ranges_text(z_entries()))
+        neg_uefi = ws.source('s0003', 'ranges', 'c.json',
+                             ranges_text([], [negative('framebuffer')]))
+        neg_linux = ws.source('s0004', 'ranges', 'd.json',
+                              ranges_text([], [negative('framebuffer')]), stage='linux')
+        code, report = report_of(self, ws.manifest([log_source, ranges_source,
+                                                    neg_uefi, neg_linux]))
+        self.assertEqual(code, 2)
+        self.assertEqual([c['reason'] for c in report['conflicts']], ['contradiction'])
+        self.assertEqual([d['reason'] for d in report['differences']], ['phase_presence'])
+        difference = report['differences'][0]
+        self.assertIs(difference['same_stage'], False)
+        self.assertEqual(difference['intersections'], [])
+        roles = {difference['left']['role']: difference['left'],
+                 difference['right']['role']: difference['right']}
+        self.assertEqual(roles['framebuffer']['source'], 's0001')
+        self.assertEqual(roles['negative']['source'], 's0004')
 
     def test_bank_difference(self):
         ws = self.ws
@@ -1321,7 +1513,7 @@ class ComparisonsAndStability(unittest.TestCase):
         for report_doc in (stripped_first, stripped_fifth):
             for source in report_doc['sources']:
                 source.pop('sha256')
-        self.assertEqual(evidence.canon(stripped_first), evidence.canon(stripped_fifth))
+        self.assertEqual(spec_json(stripped_first), spec_json(stripped_fifth))
         self.assertEqual(report['sources'][1]['id'], 's0002')
 
     def test_r6_matrix_combinations(self):
@@ -1461,7 +1653,7 @@ class ComparisonsAndStability(unittest.TestCase):
                 ws.source('s0003', 'ranges', 'b.json', ranges_text(z_entries())),
                 ws.source('s0002', 'efi-console', 'a2.log', changed),
                 ws.source('s0001', 'efi-console', 'a1.log', Z_LOG)])))
-            self.assertEqual(evidence.canon(report_a), evidence.canon(report_b))
+            self.assertEqual(spec_json(report_a), spec_json(report_b))
 
     def test_phase_presence_only(self):
         ws = self.ws
@@ -1497,6 +1689,350 @@ class ComparisonsAndStability(unittest.TestCase):
         self.assertEqual(report['differences'], [])
         self.assertEqual(len(report['unchecked']), 1)
         self.assertEqual(report['unchecked'][0]['reason'], 'partial')
+
+
+class FixedTableValidation(unittest.TestCase):
+    def setUp(self):
+        self.ws = Workspace(self)
+        self.repo = copy_repo(self.ws.root / 'repo')
+        self.script = self.repo / 'evidence.py'
+
+    def reset_tables(self):
+        copy_repo(self.repo)
+
+    def mutate_json(self, name, mutate):
+        path = self.repo / name
+        table = json.loads(path.read_text())
+        mutate(table)
+        path.write_text(json.dumps(table))
+
+    def run_repo(self, manifest_path):
+        return subprocess.run([sys.executable, str(self.script), str(manifest_path)],
+                              capture_output=True, timeout=30)
+
+    def assert_repository(self, manifest_path):
+        result = self.run_repo(manifest_path)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b'')
+        self.assertEqual(result.stderr, b'{"reason":"repository","source":"global"}\n')
+
+    def test_request_marker_key_and_missing_alignment_rejected(self):
+        ws = self.ws
+        marker = 'MARKER_FIXED_REQUEST'
+        entries = [entry('bank', 'bank', 0x1000, 0x200000000),
+                   entry('dynamic', 'adsp_region', 0x80000000, 12582912)]
+        source = ws.source('s0001', 'ranges', 'r.json', ranges_text(entries))
+        manifest = ws.manifest([source])
+        self.mutate_json('rev07c-dynamic.json',
+                         lambda table: table['requests'][0].update({marker: marker}))
+        self.assert_repository(manifest)
+        result = self.run_repo(manifest)
+        self.assertNotIn(marker.encode(), result.stdout + result.stderr)
+        self.reset_tables()
+        self.mutate_json('rev07c-dynamic.json',
+                         lambda table: table['requests'][0].pop('alignment'))
+        empty = ws.manifest([], name='empty.json')
+        self.assert_repository(empty)
+        result = self.run_repo(empty)
+        self.assertNotIn(marker.encode(), result.stdout + result.stderr)
+
+    def test_request_field_and_type_mutations(self):
+        ws = self.ws
+        empty = ws.manifest([], name='empty.json')
+        mutations = [
+            ('extra', lambda t: t['requests'][0].update(marker=1)),
+            ('missing_bytes', lambda t: t['requests'][0].pop('bytes')),
+            ('missing_alignment', lambda t: t['requests'][0].pop('alignment')),
+            ('missing_windows', lambda t: t['requests'][0].pop('windows_half_open')),
+            ('missing_reusable', lambda t: t['requests'][0].pop('reusable')),
+            ('missing_no_map', lambda t: t['requests'][0].pop('no_map')),
+            ('missing_node', lambda t: t['requests'][0].pop('node')),
+            ('bytes_zero', lambda t: t['requests'][0].update(bytes=0)),
+            ('bytes_negative', lambda t: t['requests'][0].update(bytes=-1)),
+            ('bytes_bool', lambda t: t['requests'][0].update(bytes=True)),
+            ('bytes_float', lambda t: t['requests'][0].update(bytes=1.0)),
+            ('bytes_string', lambda t: t['requests'][0].update(bytes='12582912')),
+            ('alignment_zero', lambda t: t['requests'][0].update(alignment=0)),
+            ('alignment_negative', lambda t: t['requests'][0].update(alignment=-2)),
+            ('alignment_bool', lambda t: t['requests'][0].update(alignment=True)),
+            ('alignment_string', lambda t: t['requests'][0].update(alignment='4194304')),
+            ('windows_string', lambda t: t['requests'][0].update(windows_half_open='x')),
+            ('windows_bad_pair_len',
+             lambda t: t['requests'][0].update(windows_half_open=[['0x0']])),
+            ('windows_bad_pair_type',
+             lambda t: t['requests'][0].update(windows_half_open=[[0, 1]])),
+            ('windows_empty_str',
+             lambda t: t['requests'][0].update(windows_half_open=[['', '0x1']])),
+            ('windows_bad_hex',
+             lambda t: t['requests'][0].update(windows_half_open=[['0x0', 'zz']])),
+            ('windows_order',
+             lambda t: t['requests'][0].update(windows_half_open=[['0x2', '0x1']])),
+            ('windows_equal',
+             lambda t: t['requests'][0].update(windows_half_open=[['0x1', '0x1']])),
+            ('windows_overflow',
+             lambda t: t['requests'][0].update(
+                 windows_half_open=[['0x0', '0x10000000000000001']])),
+            ('windows_not_list',
+             lambda t: t['requests'][0].update(windows_half_open={})),
+            ('reusable_int', lambda t: t['requests'][0].update(reusable=1)),
+            ('no_map_int', lambda t: t['requests'][0].update(no_map=0)),
+            ('node_empty', lambda t: t['requests'][0].update(node='')),
+            ('node_int', lambda t: t['requests'][0].update(node=7)),
+            ('node_duplicate',
+             lambda t: t['requests'][1].update(node=t['requests'][0]['node'])),
+            ('requests_type', lambda t: t.update(requests={})),
+            ('requests_empty', lambda t: t.update(requests=[])),
+            ('unknown_type', lambda t: t.update(unknown='x')),
+            ('addresses_confirmed', lambda t: t.update(addresses_confirmed=True)),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(label=label):
+                self.reset_tables()
+                self.mutate_json('rev07c-dynamic.json', mutate)
+                self.assert_repository(empty)
+
+    def test_fixed_table_consistency_mutations(self):
+        ws = self.ws
+        empty = ws.manifest([], name='empty.json')
+        cases = [
+            ('reservations_fixed_extra_key', 'rev07c-reservations.json',
+             lambda t: t['fixed'][0].update(marker=1)),
+            ('reservations_fixed_missing_node', 'rev07c-reservations.json',
+             lambda t: t['fixed'][0].pop('node')),
+            ('reservations_bad_hex', 'rev07c-reservations.json',
+             lambda t: t['fixed'][0].update(start='zz')),
+            ('reservations_zero_start', 'rev07c-reservations.json',
+             lambda t: t['fixed'][0].update(start='0x0')),
+            ('reservations_reversed', 'rev07c-reservations.json',
+             lambda t: t['fixed'][0].update(end_exclusive='0x1')),
+            ('reservations_overflow', 'rev07c-reservations.json',
+             lambda t: t['fixed'][0].update(end_exclusive='0x10000000000000001')),
+            ('reservations_duplicate_node', 'rev07c-reservations.json',
+             lambda t: t['fixed'][1].update(node=t['fixed'][0]['node'])),
+            ('reservations_unresolved_duplicate', 'rev07c-reservations.json',
+             lambda t: t['unresolved'].append(t['unresolved'][0])),
+            ('reservations_unresolved_int', 'rev07c-reservations.json',
+             lambda t: t['unresolved'].__setitem__(0, 7)),
+            ('reservations_unresolved_extra_name', 'rev07c-reservations.json',
+             lambda t: t['unresolved'].append('extra_region')),
+            ('reservations_unresolved_missing_name', 'rev07c-reservations.json',
+             lambda t: t['unresolved'].pop()),
+            ('c2q_missing_bootloader', 'c2q.json',
+             lambda t: t.pop('bootloader')),
+            ('c2q_empty_device', 'c2q.json',
+             lambda t: t.update(device='')),
+            ('reservations_extra_top_key', 'rev07c-reservations.json',
+             lambda t: t.update(marker=1)),
+            ('dynamic_extra_top_key', 'rev07c-dynamic.json',
+             lambda t: t.update(marker=1)),
+            ('dynamic_missing_requests', 'rev07c-dynamic.json',
+             lambda t: t.pop('requests')),
+            ('reservations_missing_fixed', 'rev07c-reservations.json',
+             lambda t: t.pop('fixed')),
+        ]
+        for label, name, mutate in cases:
+            with self.subTest(label=label):
+                self.reset_tables()
+                self.mutate_json(name, mutate)
+                self.assert_repository(empty)
+
+    def test_constraint_uses_validated_request_shape(self):
+        ws = self.ws
+        entries = [entry('bank', 'bank', 0x1000, 0x200000000),
+                   entry('dynamic', 'adsp_region', 0x80000000, 12582912)]
+        source = ws.source('s0001', 'ranges', 'r.json', ranges_text(entries))
+        result = self.run_repo(ws.manifest([source]))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, b'')
+        report = json.loads(result.stdout)
+        self.assertEqual(result.stdout, (spec_json(report) + '\n').encode('ascii'))
+        constraints = [c for c in report['conflicts'] if c['reason'] == 'constraint']
+        self.assertEqual(len(constraints), 1)
+        self.assertEqual(constraints[0]['detail'], 'fixed_overlap')
+        expected = dict(node='adsp_region', bytes=12582912, alignment=4194304,
+                        windows_half_open=[['0x0', '0xffffffff']],
+                        reusable=True, no_map=False)
+        self.assertEqual(constraints[0]['right']['values'], [expected])
+        self.assertEqual(set(constraints[0]['right']['values'][0]),
+                         {'node', 'bytes', 'alignment', 'windows_half_open',
+                          'reusable', 'no_map'})
+
+
+class OutputOrdering(unittest.TestCase):
+    def setUp(self):
+        self.ws = Workspace(self)
+
+    def check_order(self, report):
+        self.assertEqual([entry['item'] for entry in report['items']],
+                         sorted(entry['item'] for entry in report['items']))
+        self.assertEqual([source['id'] for source in report['sources']],
+                         sorted(source['id'] for source in report['sources']))
+        intervals = report['intervals']
+        self.assertEqual(intervals, sorted(
+            intervals, key=lambda v: (v['start'], v['end_exclusive'], spec_json(v))))
+        for key in ('gaps', 'unchecked', 'conflicts', 'differences'):
+            self.assertEqual(report[key], sorted(report[key], key=spec_json), key)
+        self.assertEqual(len(report['gaps']),
+                         len({spec_json(entry) for entry in report['gaps']}))
+        for item in report['items']:
+            observations = item['observations']
+            self.assertEqual(observations, sorted(observations, key=spec_json))
+            for obs in observations:
+                self.assertEqual(obs['reasons'], sorted(obs['reasons']))
+                values = obs['values']
+                self.assertEqual(values, sorted(
+                    values, key=lambda v: (v['start'], v['end_exclusive'], spec_json(v))))
+        for conflict in report['conflicts'] + report['differences']:
+            for side in (conflict['left'], conflict['right']):
+                values = side['values']
+                self.assertEqual(values, sorted(
+                    values, key=lambda v: (v['start'], v['end_exclusive'], spec_json(v))))
+            intersections = conflict['intersections']
+            self.assertEqual(intersections, sorted(intersections, key=spec_json))
+            if conflict['reason'] != 'constraint':
+                self.assertLessEqual(spec_json(conflict['left']),
+                                     spec_json(conflict['right']))
+
+    def test_ordering_across_report_shapes(self):
+        ws = self.ws
+        code, report = report_of(self, ws.manifest([], name='empty.json'))
+        self.assertEqual(code, 2)
+        self.check_order(report)
+        partial_log = ws.source('s0001', 'efi-console', 'a.log',
+                                'MAP invalid header\nFDT not supplied\nGOP unavailable',
+                                complete=False)
+        code, report = report_of(self, ws.manifest([partial_log]))
+        self.assertEqual(code, 2)
+        self.check_order(report)
+        ws2 = Workspace(self)
+        log_source = ws2.source('s0001', 'efi-console', 'a.log',
+                                Z_LOG.replace('MEM 0 2000 3000 8', 'MEM 0 2000 4000 8'))
+        other_log = ws2.source('s0003', 'efi-console', 'c.log',
+                               Z_LOG.replace('MEM 0 2000 3000 8', 'MEM 0 2000 3000 9'))
+        ranges_source = ws2.source('s0002', 'ranges', 'b.json', ranges_text(z_entries()))
+        linux_negative = ws2.source('s0004', 'ranges', 'd.json',
+                                    ranges_text([], [negative('framebuffer')]),
+                                    stage='linux')
+        partial = ws2.source('s0005', 'ranges', 'p.json',
+                             ranges_text([entry('payload', 'p0001', 0x2000, 0x1000)]),
+                             complete=False)
+        failure = dict(item='payload', stage='linux', run=RUN, reason='denied')
+        code, report = report_of(self, ws2.manifest(
+            [log_source, other_log, ranges_source, linux_negative, partial],
+            [failure]))
+        self.assertEqual(code, 2)
+        self.check_order(report)
+        self.assertTrue(report['conflicts'])
+        self.assertTrue(report['differences'])
+        self.assertTrue(report['gaps'])
+        self.assertTrue(report['unchecked'])
+
+
+class ComparisonMatrix(unittest.TestCase):
+    TARGETS = [
+        ('X', 'hyp_region@80000000', 'fixed', 0x80000000, 0x80100000),
+        ('R', 'r0001', 'reserved', 0x4000, 0x5000),
+        ('D', 'adsp_region', 'dynamic', 0x400000, 0x1000000),
+        ('V', 'framebuffer', 'framebuffer', 0x60000000, 0x60100000),
+        ('P', 'p0001', 'payload', 0x1000, 0x2000),
+    ]
+    CLASSES = [
+        ('F', 7, 8),
+        ('G0', 0, 8),
+        ('G11', 11, 8),
+        ('O5', 5, 8),
+        ('O7high', 7, 1 << 63),
+        ('O2', 2, 0),
+    ]
+
+    def setUp(self):
+        self.ws = Workspace(self)
+
+    def matrix_entries(self):
+        return [entry('bank', 'bank', 0x1000, 0x1fffff000),
+                entry('payload', 'p0001', 0x1000, 0x1000),
+                entry('reserved', 'r0001', 0x4000, 0x1000),
+                entry('dynamic', 'adsp_region', 0x400000, 12582912),
+                entry('framebuffer', 'framebuffer', 0x60000000, 0x100000)]
+
+    def console(self, kind, attr, start, end):
+        pages = (end - start) // 4096 if kind == 7 and not attr & (1 << 63) else 0
+        return ('MAP v1 count=1 stride=48\n'
+                'MEM %d %x %x %x\n'
+                'END pages=%d largest=%d\n'
+                'BANK 1000 1fffff000\n'
+                'FDT END\n'
+                'GOP unavailable') % (kind, start, end, attr, pages, pages)
+
+    def test_mem_comparison_matrix_every_cell(self):
+        ws = self.ws
+        for cls, kind, attr in self.CLASSES:
+            for label, node, role, start, end in self.TARGETS:
+                with self.subTest(cls=cls, target=label):
+                    log_source = ws.source('s0001', 'efi-console', 'a.log',
+                                           self.console(kind, attr, start, end))
+                    ranges_source = ws.source('s0002', 'ranges', 'b.json',
+                                              ranges_text(self.matrix_entries()))
+                    code, report = report_of(self, ws.manifest(
+                        [log_source, ranges_source]))
+                    self.assertEqual(code, 2)
+                    overlaps = [c for c in report['conflicts'] if c['reason'] == 'overlap']
+                    if cls == 'F' and label in ('X', 'R', 'D', 'V'):
+                        self.assertEqual(len(overlaps), 1)
+                        self.assertEqual(report['conflicts'], overlaps)
+                        conflict = overlaps[0]
+                        self.assertEqual(conflict['reason'], 'overlap')
+                        self.assertIs(conflict['same_stage'], label != 'X')
+                        self.assertEqual({conflict['left']['role'],
+                                          conflict['right']['role']},
+                                         {'mem', role})
+                        self.assertEqual({conflict['left']['node'],
+                                          conflict['right']['node']},
+                                         {'mem', node})
+                        self.assertEqual(conflict['intersections'],
+                                         [dict(left_index=0, right_index=0, start=start,
+                                               bytes=end - start, end_exclusive=end)])
+                    else:
+                        self.assertEqual(report['conflicts'], [])
+
+    def test_g_over_reserved_is_clear_with_raw_bytes(self):
+        ws = self.ws
+        log = Z_LOG.replace('MEM 0 2000 3000 8', 'MEM 0 2000 5000 8')
+        path, _, _ = ws.z(log=log)
+        raw = subprocess.run([sys.executable, str(SCRIPT), str(path)],
+                             capture_output=True, timeout=30)
+        self.assertEqual(raw.returncode, 0)
+        self.assertEqual(raw.stderr, b'')
+        report = json.loads(raw.stdout)
+        self.assertEqual(raw.stdout, (spec_json(report) + '\n').encode('ascii'))
+        self.assertEqual(report['conflicts'], [])
+        self.assertEqual(report['gaps'], [])
+        self.assertEqual(report['unchecked'], [])
+        self.assertEqual(report['differences'], [])
+
+    def test_g_over_fixed_is_clear_with_raw_bytes(self):
+        ws = self.ws
+        repo = copy_repo(ws.root / 'repo')
+        reservations = json.loads((repo / 'rev07c-reservations.json').read_text())
+        reservations['fixed'].append(dict(node='gx_fixed@4000', start='0x4000',
+                                          end_exclusive='0x5000'))
+        (repo / 'rev07c-reservations.json').write_text(json.dumps(reservations))
+        entries = [item for item in z_entries() if item['node'] != 'r0001']
+        entries.append(entry('reserved', 'r0001', 0x9000, 0x1000))
+        log = Z_LOG.replace('MEM 0 2000 3000 8', 'MEM 0 2000 5000 8')
+        log_source = ws.source('s0001', 'efi-console', 'a.log', log)
+        ranges_source = ws.source('s0002', 'ranges', 'b.json', ranges_text(entries))
+        path = ws.manifest([log_source, ranges_source])
+        raw = subprocess.run([sys.executable, str(repo / 'evidence.py'), str(path)],
+                             capture_output=True, timeout=30)
+        self.assertEqual(raw.returncode, 0)
+        self.assertEqual(raw.stderr, b'')
+        report = json.loads(raw.stdout)
+        self.assertEqual(raw.stdout, (spec_json(report) + '\n').encode('ascii'))
+        self.assertEqual(report['conflicts'], [])
+        self.assertEqual(report['gaps'], [])
+        self.assertEqual(report['unchecked'], [])
+        self.assertEqual(report['differences'], [])
 
 
 class PathsAndErrors(unittest.TestCase):
@@ -1566,6 +2102,122 @@ class PathsAndErrors(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(len(observations(report, 'payload')), 2)
         self.assertEqual(observations(report, 'payload')[0]['source'], 's0001')
+
+    def test_hardlink_reads_bytes_once_and_checks_each_digest(self):
+        ws = self.ws
+        data = self.payload.encode()
+        ws.write('a.json', data)
+        os.link(ws.root / 'a.json', ws.root / 'hard.json')
+        target = str((ws.root / 'a.json').resolve())
+        alias = str((ws.root / 'hard.json').resolve())
+        source_a = dict(id='s0001', stage='uefi', run=RUN, type='ranges', unit='bytes',
+                        complete=True, file='a.json', sha256=sha(data))
+        source_b = dict(source_a, id='s0002', file='hard.json')
+        real_open = os.open
+        opened = []
+
+        def counting_open(name, flags, *args, **kwargs):
+            try:
+                real = os.path.realpath(name)
+            except OSError:
+                real = name
+            if real in (target, alias):
+                opened.append(real)
+            return real_open(name, flags, *args, **kwargs)
+
+        with mock.patch('os.open', side_effect=counting_open):
+            report = evidence.evaluate(str(ws.manifest([source_a, source_b])))
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(len(observations(report, 'payload')), 2)
+        bad = dict(source_b, sha256='0' * 64)
+        for order, bad_source in (([source_a, bad], bad), ([dict(bad, id='s0001'),
+                                                            dict(source_a, id='s0002')],
+                                                           dict(bad, id='s0001'))):
+            opened.clear()
+            with mock.patch('os.open', side_effect=counting_open):
+                try:
+                    evidence.evaluate(str(ws.manifest(order)))
+                except evidence.Invalid as error:
+                    self.assertEqual((error.source, error.reason),
+                                     (bad_source['id'], 'digest'))
+                else:
+                    self.fail('expected Invalid')
+            self.assertEqual(len(opened), 1)
+
+    def test_fstat_and_close_errors_are_file(self):
+        ws = self.ws
+        source = ws.source('s0001', 'ranges', 'a.json', self.payload)
+        path = ws.manifest([source])
+        data_stat = os.stat(ws.root / 'a.json')
+        manifest_stat = os.stat(path)
+        real_fstat = os.fstat
+
+        def failing_data_fstat(fd):
+            info = real_fstat(fd)
+            if (info.st_dev, info.st_ino) == (data_stat.st_dev, data_stat.st_ino):
+                raise OSError('simulated fstat failure')
+            return info
+
+        def failing_entry_fstat(fd):
+            info = real_fstat(fd)
+            if (info.st_dev, info.st_ino) == (manifest_stat.st_dev, manifest_stat.st_ino):
+                raise OSError('simulated fstat failure')
+            return info
+
+        def run_main(arguments):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
+                code = evidence.main(arguments)
+            return code, out.getvalue(), err.getvalue()
+
+        with mock.patch('os.fstat', side_effect=failing_data_fstat):
+            code, out, err = run_main([str(path)])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '')
+        self.assertEqual(err, spec_json(dict(source='s0001', reason='file')) + '\n')
+        self.assertNotIn('simulated', err)
+        with mock.patch('os.fstat', side_effect=failing_entry_fstat):
+            code, out, err = run_main([str(path)])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '')
+        self.assertEqual(err, spec_json(dict(source='global', reason='file')) + '\n')
+        self.assertNotIn('simulated', err)
+
+        real_open, real_close = os.open, os.close
+        target = str((ws.root / 'a.json').resolve())
+        opened_fds = set()
+
+        def tracking_open(name, flags, *args, **kwargs):
+            fd = real_open(name, flags, *args, **kwargs)
+            try:
+                matches = os.path.realpath(name) == target
+            except OSError:
+                matches = False
+            if matches:
+                opened_fds.add(fd)
+            return fd
+
+        def failing_close(fd):
+            real_close(fd)
+            if fd in opened_fds:
+                opened_fds.discard(fd)
+                raise OSError('simulated close failure')
+
+        with mock.patch('os.open', side_effect=tracking_open), \
+                mock.patch('os.close', side_effect=failing_close):
+            code, out, err = run_main([str(path)])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '')
+        self.assertEqual(err, spec_json(dict(source='s0001', reason='file')) + '\n')
+        self.assertNotIn('simulated', err)
+
+        second = dict(source, id='s0002', file='missing.json')
+        forward = ws.manifest([source, second], name='forward.json')
+        reversed_order = ws.manifest([second, source], name='reversed.json')
+        with mock.patch('os.fstat', side_effect=failing_data_fstat):
+            self.assertEqual(ws.error_of(forward), ('s0001', 'file'))
+        with mock.patch('os.fstat', side_effect=failing_data_fstat):
+            self.assertEqual(ws.error_of(reversed_order), ('s0002', 'file'))
 
     def test_digest_before_encoding_and_content(self):
         ws = self.ws
@@ -1696,7 +2348,7 @@ class PathsAndErrors(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out.getvalue(), '')
         self.assertEqual(err.getvalue(),
-                         evidence.canon(dict(source='s0001', reason='internal')) + '\n')
+                         spec_json(dict(source='s0001', reason='internal')) + '\n')
         self.assertNotIn('MARKER_EXC', err.getvalue())
         ranges_source = ws.source('s0002', 'ranges', 'b.json', ranges_text(z_entries()))
         path = ws.manifest([source, ranges_source])
@@ -1708,7 +2360,7 @@ class PathsAndErrors(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out.getvalue(), '')
         self.assertEqual(err.getvalue(),
-                         evidence.canon(dict(source='global', reason='internal')) + '\n')
+                         spec_json(dict(source='global', reason='internal')) + '\n')
         self.assertNotIn('MARKER_SUMMARY', err.getvalue())
         with mock.patch.object(evidence, '_load_fixed',
                                side_effect=RuntimeError('MARKER_BOOT')):
@@ -1718,7 +2370,7 @@ class PathsAndErrors(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out.getvalue(), '')
         self.assertEqual(err.getvalue(),
-                         evidence.canon(dict(source='global', reason='internal')) + '\n')
+                         spec_json(dict(source='global', reason='internal')) + '\n')
 
     def test_usage_and_repository_errors(self):
         ws = self.ws
@@ -1728,6 +2380,10 @@ class PathsAndErrors(unittest.TestCase):
         result = subprocess.run([sys.executable, str(SCRIPT), str(path), 'extra'],
                                 capture_output=True, text=True, timeout=30)
         cli_error(self, result, 'global', 'usage')
+        raw = subprocess.run([sys.executable, str(SCRIPT), str(path), 'extra'],
+                             capture_output=True, timeout=30)
+        self.assertEqual((raw.returncode, raw.stdout, raw.stderr),
+                         (1, b'', b'{"reason":"usage","source":"global"}\n'))
         result = subprocess.run([sys.executable, str(SCRIPT), str(path), 'a', 'b'],
                                 capture_output=True, text=True, timeout=30)
         cli_error(self, result, 'global', 'usage')
@@ -1740,6 +2396,10 @@ class PathsAndErrors(unittest.TestCase):
         result = subprocess.run([sys.executable, str(repo / 'evidence.py')],
                                 capture_output=True, text=True, timeout=30)
         cli_error(self, result, 'global', 'repository')
+        raw = subprocess.run([sys.executable, str(repo / 'evidence.py')],
+                             capture_output=True, timeout=30)
+        self.assertEqual((raw.returncode, raw.stdout, raw.stderr),
+                         (1, b'', b'{"reason":"repository","source":"global"}\n'))
         (repo / 'c2q.json').write_bytes((ROOT / 'c2q.json').read_bytes())
         dynamic = json.loads((ROOT / 'rev07c-dynamic.json').read_text())
         dynamic['unknown'] = ['mystery']
