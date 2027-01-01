@@ -4,6 +4,7 @@ import re
 import struct
 import subprocess
 import sys
+import build_manifest
 from xnu_bootstrap import PAGE, POOL, VIRT, relocate
 from xnu_objects import inspect_object, metadata
 
@@ -128,6 +129,8 @@ def build(platform=False,identify=False,timer=False,queue=False,context=False):
     timer = timer or queue
     identify = identify or timer
     platform = platform or identify
+    build_manifest.begin('cold', {'platform':platform, 'identify':identify, 'timer':timer,
+                                  'queue':queue, 'context':context})
     OUT.mkdir(parents=True,exist_ok=True)
     text,entry,_,targets = relocate((OBJS/'start.o').read_bytes(),RAM,RAM+0x4000,
                                     RAM+0x10000,cold=True)
@@ -223,6 +226,7 @@ SECTIONS {
     # Keep the ELF headers out of QEMU's address space and all code in virt RAM.
     (OUT/'cold.ld').write_text(f'ENTRY(_start)\nSECTIONS {{ . = {RAM:#x}; .text : {{ *(.text) }} }}\n')
     zig = [sys.executable,'-m','ziglang']
+    outputs = []
     for label,virt,flags in labels:
         inputs = fragments.copy()
         script,extra = OUT/'cold.ld',[]
@@ -259,6 +263,8 @@ SECTIONS {
         elf = (OUT/(label+'.elf')).read_bytes()
         if elf.count(inputs['tree'])!=1 or text not in elf:
             raise ValueError(f'Stale tree or entry in {label}.elf')
+        outputs.append('out/virt/'+label+'.elf')
+    build_manifest.finish('cold', outputs)
 
 
 if __name__=='__main__':
@@ -270,4 +276,8 @@ if __name__=='__main__':
     parser.add_argument('--queue',action='store_true')
     parser.add_argument('--context',action='store_true')
     args = parser.parse_args()
-    build(args.platform,args.identify,args.timer,args.queue,args.context)
+    try:
+        build(args.platform,args.identify,args.timer,args.queue,args.context)
+    except build_manifest.StaleBuild as exc:
+        print(exc,file=sys.stderr)
+        sys.exit(1)

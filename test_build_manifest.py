@@ -1,4 +1,5 @@
 import ast
+import tarfile
 import atexit
 import contextlib
 import hashlib
@@ -1020,3 +1021,921 @@ class ManifestLifecycle(ManifestTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('invalid value outputs', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
+
+
+BRK = (0xd4200000 | (0xc2 << 5)).to_bytes(4, 'little')
+
+
+def fake_content(rel):
+    if rel == 'out/virt/trap.bin':
+        return b'\0' * 0x10 + BRK + b'\0' * 0x20
+    return ('manifest fixture %s\n' % rel).encode()
+
+
+def copy_repository(destination):
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in REPO.iterdir():
+        if path.is_file():
+            if path.name.startswith('test_') or path.name.startswith('.'):
+                continue
+            shutil.copyfile(path, destination / path.name)
+    for folder in ('early', 'configs', 'dts', 'patches'):
+        shutil.copytree(REPO / folder, destination / folder, dirs_exist_ok=True)
+
+
+def make_records(root, sources=None, cold=None, early=None):
+    root = Path(root)
+    bm = load_manifest(root)
+    defaults = {
+        'sources': sources or {'entry': True, 'source': 'vendored', 'xnu': False},
+        'cold': cold or {'context': True},
+        'smp': {},
+        'early': early or {'mode': 'xnu'},
+        'efi': {},
+    }
+    built = {}
+    for stage in bm.STAGES:
+        bm.begin(stage, defaults[stage])
+        options = bm.normalize_options(stage, defaults[stage], promote=True)
+        outputs = bm.expected_outputs(stage, options)
+        for rel in outputs:
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(fake_content(rel))
+        with contextlib.redirect_stdout(io.StringIO()):
+            bm.finish(stage, outputs)
+        built[stage] = (options, outputs)
+    return bm, built
+
+
+def complete_targets(bm):
+    targets = []
+    targets.extend(bm.expected_outputs('sources', bm.normalize_options(
+        'sources', {'entry': True, 'source': 'vendored', 'xnu': False}, promote=True)))
+    targets.extend(bm.expected_outputs('cold', bm.normalize_options(
+        'cold', {'context': True}, promote=True)))
+    targets.extend(bm.expected_outputs('smp', {}))
+    targets.extend(bm.expected_outputs('early', {'mode': 'xnu'}))
+    targets.extend(bm.expected_outputs('efi', {}))
+    return targets
+
+
+def check_real_records(bm, environ):
+    """Require the five complete build records; strict only in GitHub Actions."""
+    targets = complete_targets(bm)
+    try:
+        bm.require(targets)
+    except bm.StaleBuild as exc:
+        stages = sorted({item[0] for item in exc.problems}, key=bm.STAGE_ORDER.get)
+        label = ', '.join(stages) if stages else 'unknown'
+        if environ.get('GITHUB_ACTIONS') == 'true':
+            raise AssertionError('complete build records required: ' + label)
+        raise unittest.SkipTest('complete build records required: ' + label)
+    return targets
+
+
+def catch_stale(module, targets):
+    try:
+        module.require(targets)
+    except module.StaleBuild as exc:
+        return exc
+    raise AssertionError('StaleBuild not raised')
+
+
+def hash_tree(root, files):
+    return {rel: file_digest(Path(root) / rel) for rel in files}
+
+
+def record_files(bm, root):
+    files = set()
+    for stage in bm.STAGES:
+        record = json.loads((Path(root) / 'out/manifest' / (stage + '.json')).read_text())
+        files.update(record['inputs'])
+        files.update(record['outputs'])
+    return sorted(files)
+
+
+def run_copy_suite(case, root, bm):
+    """Repeat the four negatives and recovery on temporary copies of real files."""
+    root = Path(root).resolve()
+    targets = complete_targets(bm)
+    files = record_files(bm, root)
+    original = hash_tree(root, files)
+    originals_text = {stage: (root / 'out/manifest' / (stage + '.json')).read_text()
+                      for stage in bm.STAGES}
+    copy_root = Path(tempfile.mkdtemp(prefix='bm-real-')).resolve()
+    case.addCleanup(shutil.rmtree, copy_root, True)
+    for rel in files:
+        source = root / rel
+        target = copy_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    shutil.copyfile(MANIFEST_SOURCE, copy_root / 'build_manifest.py')
+    (copy_root / 'out/manifest').mkdir(parents=True, exist_ok=True)
+    for stage, text in originals_text.items():
+        (copy_root / 'out/manifest' / (stage + '.json')).write_text(text)
+    copy_bm = load_manifest(copy_root)
+    case.assertEqual(set(copy_bm.require(targets)), set(targets))
+    # Negative 1: replaced ADT.
+    adt = copy_root / copy_bm.ADT
+    saved = adt.read_bytes()
+    adt.write_bytes(b'replaced adt')
+    with case.assertRaises(copy_bm.StaleBuild) as caught:
+        copy_bm.require(targets)
+    lines = problem_lines(caught.exception)
+    for stage in ('sources', 'cold', 'early'):
+        case.assertTrue(any(line.startswith(stage + ': ' + copy_bm.ADT + ' changed (recorded ')
+                            for line in lines), lines)
+    case.assertEqual(command_lines(caught.exception), [
+        'python3 diagnostic_sources.py --entry', 'python3 xnu_cold.py --context',
+        'sh early/build.sh --xnu'])
+    case.assertEqual(set(copy_bm.require(['out/virt/smp2.elf'])), {'out/virt/smp2.elf'})
+    case.assertEqual(len(copy_bm.require(copy_bm.EARLY_NORMAL_BINS)), 8)
+    case.assertEqual(set(copy_bm.require(['out/c2q.efi'])), {'out/c2q.efi'})
+    adt.write_bytes(saved)
+    # Negative 2: deleted selected ELF, unselected ELF tolerated.
+    for rel, command in (('out/virt/ctxrcvearly.elf', 'python3 xnu_cold.py --context'),
+                         ('out/virt/irqrun.elf', 'python3 xnu_cold.py --queue'),
+                         ('out/virt/smp2.elf', 'python3 -c "import xnu_smp; xnu_smp.build()"')):
+        with case.subTest(rel=rel):
+            path = copy_root / rel
+            saved = path.read_bytes()
+            path.unlink()
+            exc = catch_stale(copy_bm, [rel])
+            case.assertEqual(problem_lines(exc), ['%s: %s missing' %
+                                                  (copy_bm.TARGET_STAGE[rel], rel)])
+            case.assertEqual(command_lines(exc), [command])
+            path.write_bytes(saved)
+    other = copy_root / 'out/virt/ctxurgentirq.elf'
+    saved_other = other.read_bytes()
+    other.unlink()
+    case.assertEqual(set(copy_bm.require(['out/virt/cold.elf'])), {'out/virt/cold.elf'})
+    other.write_bytes(saved_other)
+    # Negative 3: cross-configuration object.
+    obj = copy_root / 'out/xnu-objects/start.o'
+    saved_obj = obj.read_bytes()
+    obj.write_bytes(b'other configuration object')
+    exc = catch_stale(copy_bm, ['out/virt/cold.elf'])
+    lines = problem_lines(exc)
+    case.assertEqual(len(lines), 2, lines)
+    case.assertTrue(all('out/xnu-objects/start.o changed (recorded ' in line for line in lines))
+    case.assertEqual(command_lines(exc),
+                     ['python3 diagnostic_sources.py --entry', 'python3 xnu_cold.py'])
+    case.assertEqual(set(copy_bm.require(['out/virt/xnu.bin'])), {'out/virt/xnu.bin'})
+    case.assertEqual(len(copy_bm.require(copy_bm.EARLY_NORMAL_BINS)), 8)
+    case.assertEqual(set(copy_bm.require(['out/c2q.efi'])), {'out/c2q.efi'})
+    obj.write_bytes(saved_obj)
+    # Negative 4: tampered record digest and changed specification file.
+    sources_path = copy_root / 'out/manifest/sources.json'
+    saved_sources = sources_path.read_text()
+    record = json.loads(saved_sources)
+    record['inputs']['board.toml'] = '0' * 64
+    sources_path.write_text(json.dumps(record))
+    exc = catch_stale(copy_bm, [copy_bm.ADT])
+    case.assertEqual(problem_lines(exc), [
+        'sources: board.toml changed (recorded %s, found %s)' %
+        ('0' * 12, file_digest(copy_root / 'board.toml')[:12])])
+    case.assertEqual(command_lines(exc), ['python3 diagnostic_sources.py'])
+    sources_path.write_text(saved_sources)
+    spec = copy_root / 'diagnostic-sources.json'
+    saved_spec = spec.read_bytes()
+    spec.write_bytes(saved_spec + b'\n')
+    exc = catch_stale(copy_bm, [copy_bm.ADT])
+    case.assertEqual(problem_lines(exc), [
+        'sources: diagnostic-sources.json changed (recorded %s, found %s)' %
+        (digest(saved_spec)[:12], digest(saved_spec + b'\n')[:12])])
+    spec.write_bytes(saved_spec)
+    case.assertEqual(set(copy_bm.require(targets)), set(targets))
+    # Recovery: clean copy, then republish the stages in the printed order.
+    recover = Path(tempfile.mkdtemp(prefix='bm-recover-')).resolve()
+    case.addCleanup(shutil.rmtree, recover, True)
+    for rel in files:
+        target = recover / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / rel, target)
+    shutil.copyfile(MANIFEST_SOURCE, recover / 'build_manifest.py')
+    (recover / 'out/manifest').mkdir(parents=True, exist_ok=True)
+    for stage, text in originals_text.items():
+        (recover / 'out/manifest' / (stage + '.json')).write_text(text)
+    recover_bm = load_manifest(recover)
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        for stage in ('sources', 'cold', 'early'):
+            options = json.loads(originals_text[stage])['options']
+            recover_bm.begin(stage, options)
+            outputs = recover_bm.expected_outputs(stage, options)
+            recover_bm.finish(stage, outputs)
+    lines = printed.getvalue().splitlines()
+    case.assertEqual(len(lines), 41 + 98 + 10)
+    case.assertTrue(all(line.startswith('manifest ') for line in lines))
+    case.assertEqual(set(recover_bm.require(targets)), set(targets))
+    case.assertEqual(hash_tree(root, files), original)
+    for stage, text in originals_text.items():
+        case.assertEqual((root / 'out/manifest' / (stage + '.json')).read_text(), text)
+
+
+class ManifestRealRecords(ManifestTestCase):
+    def test_environment_branch_rejects_incomplete_and_skips_elsewhere(self):
+        with self.assertRaises(AssertionError) as caught:
+            check_real_records(self.bm, {'GITHUB_ACTIONS': 'true'})
+        message = str(caught.exception)
+        self.assertTrue(message.startswith('complete build records required: '))
+        for stage in self.bm.STAGES:
+            self.assertIn(stage, message)
+        for environ in ({}, {'GITHUB_ACTIONS': 'True'}, {'GITHUB_ACTIONS': '1'},
+                        {'GITHUB_ACTIONS': 'false'}, {'GITHUB_ACTIONS': 'true '}):
+            with self.subTest(environ=environ):
+                with self.assertRaises(unittest.SkipTest) as skipped:
+                    check_real_records(self.bm, environ)
+                for stage in self.bm.STAGES:
+                    self.assertIn(stage, str(skipped.exception))
+
+    def test_environment_branch_narrow_and_stale_stages(self):
+        bm, built = make_records(self.root)
+        self.assertEqual(len(check_real_records(bm, {})), 177)
+        self.assertEqual(len(check_real_records(bm, {'GITHUB_ACTIONS': 'true'})), 177)
+        bm.begin('sources', {'entry': False, 'source': 'vendored', 'xnu': True})
+        options = bm.normalize_options('sources', {'entry': False, 'source': 'vendored',
+                                                   'xnu': True}, promote=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            bm.finish('sources', bm.expected_outputs('sources', options))
+        with self.assertRaises(AssertionError) as caught:
+            check_real_records(bm, {'GITHUB_ACTIONS': 'true'})
+        self.assertIn('cold', str(caught.exception))
+        self.assertIn('smp', str(caught.exception))
+        self.assertNotIn('efi', str(caught.exception))
+        with self.assertRaises(unittest.SkipTest) as skipped:
+            check_real_records(bm, {})
+        self.assertIn('cold', str(skipped.exception))
+        (self.root / 'out/integration/mock.adt').write_bytes(b'corrupted adt')
+        with self.assertRaises(AssertionError) as caught:
+            check_real_records(bm, {'GITHUB_ACTIONS': 'true'})
+        for stage in ('sources', 'cold', 'early'):
+            self.assertIn(stage, str(caught.exception))
+        for environ in ({}, {'GITHUB_ACTIONS': 'True'}, {'GITHUB_ACTIONS': '1'}):
+            with self.assertRaises(unittest.SkipTest) as skipped:
+                check_real_records(bm, environ)
+            for stage in ('sources', 'cold', 'early'):
+                self.assertIn(stage, str(skipped.exception))
+
+    def test_copy_suite_on_fixture_records(self):
+        bm, built = make_records(self.root)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            run_copy_suite(self, self.root, bm)
+        self.assertEqual(output.getvalue(), '')
+
+    def test_real_repository_records(self):
+        bm = load_manifest(REPO)
+        check_real_records(bm, os.environ)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            run_copy_suite(self, REPO, bm)
+        self.assertEqual(output.getvalue(), '')
+
+
+NEEDS_BUILD = unittest.skipUnless(sys.version_info >= (3, 12),
+                                 'build stages need the Python 3.12 modules')
+RESULT_MARKER = 'RESULT_JSON:'
+
+
+def make_fixture_archive():
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode='w:gz') as bundle:
+        info = tarfile.TarInfo('xnu/README')
+        data = b'fixture xnu source\n'
+        info.size = len(data)
+        bundle.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def run_driver(case, root, code, cwd=None, env=None):
+    merged = dict(os.environ)
+    merged.pop('PYTHONPATH', None)
+    merged['PYTHONPATH'] = str(root)
+    if env:
+        merged.update(env)
+    result = subprocess.run([sys.executable, '-c', code], cwd=str(cwd or root), env=merged,
+                            capture_output=True, text=True)
+    case.assertEqual(result.returncode, 0, result.stderr)
+    for line in reversed(result.stdout.splitlines()):
+        if line.startswith(RESULT_MARKER):
+            return json.loads(line[len(RESULT_MARKER):])
+    case.fail('driver printed no result: ' + result.stdout + result.stderr)
+
+
+DENY_PROCESS = '''
+calls = []
+def deny(*args, **kwargs):
+    calls.append(repr(args[:1]))
+    raise AssertionError('external process started')
+subprocess.run = deny
+subprocess.check_output = deny
+subprocess.Popen = deny
+'''
+
+
+def library_driver(body, call):
+    indented = '\n'.join('        ' + line for line in call.splitlines())
+    return ('import contextlib, io, json, os, runpy, subprocess, sys\n' + DENY_PROCESS + body + '''
+out, err = io.StringIO(), io.StringIO()
+result = {}
+try:
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+''' + indented + '''
+    result['exit'] = 0
+except SystemExit as exc:
+    result['exit'] = exc.code
+except Exception as exc:
+    result['error'] = type(exc).__name__ + ': ' + str(exc)
+result['stdout'] = out.getvalue()
+result['stderr'] = err.getvalue()
+result['calls'] = calls
+print('RESULT_JSON:' + json.dumps(result))
+''')
+
+
+def cli_driver(body, argv):
+    code = library_driver(body, 'runpy.run_path(%r, run_name="__main__")' % argv[0])
+    return code.replace('import contextlib', 'import contextlib, runpy', 1).replace(
+        "os, subprocess, sys", "os, subprocess, sys")
+
+
+@NEEDS_BUILD
+class BuildStageTests(unittest.TestCase):
+    def make_copy(self):
+        root = Path(tempfile.mkdtemp(prefix='bm-stage-')).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        copy_repository(root)
+        return root
+
+    def test_cold_and_smp_begin_reject_before_external_calls(self):
+        cases = [
+            ('cold', 'out/integration/mock.adt', 'import xnu_cold\nxnu_cold.build(context=True)',
+             ['sources: out/integration/mock.adt changed',
+              'cold: out/integration/mock.adt depends on stale sources'],
+             ['python3 diagnostic_sources.py --entry', 'python3 xnu_cold.py --context']),
+            ('cold', 'out/xnu-objects/start.o', 'import xnu_cold\nxnu_cold.build(context=True)',
+             ['sources: out/xnu-objects/start.o changed',
+              'cold: out/xnu-objects/start.o depends on stale sources'],
+             ['python3 diagnostic_sources.py --entry', 'python3 xnu_cold.py --context']),
+            ('smp', 'out/xnu-objects/start.o', 'import xnu_smp\nxnu_smp.build()',
+             ['sources: out/xnu-objects/start.o changed',
+              'smp: out/xnu-objects/start.o depends on stale sources'],
+             ['python3 diagnostic_sources.py --entry',
+              'python3 -c "import xnu_smp; xnu_smp.build()"']),
+        ]
+        for stage, corrupt, call, lines, commands in cases:
+            with self.subTest(stage=stage, corrupt=corrupt):
+                root = self.make_copy()
+                make_records(root)
+                path = root / corrupt
+                path.write_bytes(path.read_bytes() + b'corrupted')
+                payload = run_driver(self, root, library_driver('', call))
+                self.assertEqual(payload['calls'], [])
+                self.assertEqual(payload['stdout'], '')
+                self.assertEqual(payload['stderr'], '')
+                error = payload['error']
+                self.assertTrue(error.startswith('StaleBuild: '), error)
+                message = error.split(': ', 1)[1]
+                self.assertTrue(message.startswith(
+                    'Stale build products. Build stopped.'), message)
+                for line in lines:
+                    self.assertIn('  ' + line, message)
+                for command in commands:
+                    self.assertIn('  ' + command, message)
+                self.assertFalse((root / 'out/manifest' / (stage + '.json')).exists())
+
+    def test_prepare_rejects_wrong_cached_archive(self):
+        root = self.make_copy()
+        code = '''
+import json, urllib.request
+from pathlib import Path
+import diagnostic_sources
+root = Path('.').resolve()
+cache = root/'cache'
+cache.mkdir(exist_ok=True)
+(cache/'x.tgz').write_bytes(b'wrong archive bytes')
+def deny(*args, **kwargs):
+    raise AssertionError('download attempted')
+urllib.request.urlopen = deny
+spec = {'repo': 'fixture/x', 'ref': 'r', 'folder': 'x', 'sha256': '0'*64}
+result = {}
+try:
+    diagnostic_sources.prepare(spec, cache, root/'dest')
+except ValueError as exc:
+    result['error'] = str(exc)
+print('RESULT_JSON:' + json.dumps(result))
+'''
+        payload = run_driver(self, root, code)
+        self.assertIn('Wrong cached revision', payload['error'])
+
+    def test_generated_objects_report_expected_outputs(self):
+        root = self.make_copy()
+        make_records(root)
+        record = json.loads((root / 'out/manifest/sources.json').read_text())
+        self.assertEqual(len(record['outputs']), 41)
+        self.assertEqual(set(record['outputs']), set(complete_targets(load_manifest(root))[:41]))
+        parser = ast.parse((REPO / 'xnu_objects.py').read_text())
+        build = next(node for node in parser.body if isinstance(node, ast.FunctionDef)
+                     and node.name == 'build')
+        returns = [node for node in ast.walk(build) if isinstance(node, ast.Return)]
+        self.assertTrue(returns)
+        assigns = {target.id for node in ast.walk(build) if isinstance(node, ast.Assign)
+                   for target in node.targets if isinstance(target, ast.Name)}
+        self.assertIn('written', assigns)
+
+    def _l1_fixture(self):
+        root = Path(tempfile.mkdtemp(prefix='bm-l1-')).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / 'out/upstream').mkdir(parents=True)
+        shutil.copyfile(MANIFEST_SOURCE, root / 'build_manifest.py')
+        shutil.copyfile(REPO / 'upstream_check.py', root / 'upstream_check.py')
+        shutil.copyfile(REPO / 'diagnostic_sources.py', root / 'diagnostic_sources.py')
+        tree = root / 'fixture-tree'
+        package = tree / 'UniXNU/scripts/unixnu'
+        package.mkdir(parents=True)
+        (package / '__init__.py').write_text('')
+        (package / 'util.py').write_text('class Error(Exception):\n    pass\n')
+        (package / 'cli.py').write_text(
+            'class Parser:\n    def parse_args(self, args):\n        return args\n\n'
+            'def parser():\n    return Parser()\n')
+        (package / 'config.py').write_text(
+            'class Context:\n'
+            '    def __init__(self, ns):\n'
+            '        self.example = True\n'
+            '        self.name = "c2q"\n'
+            '        self.config = {"XNU_SHENG_PMGR": False}\n'
+            '        self.board = object()\n\n'
+            'def active_page_size(ctx):\n'
+            '    return 4096\n')
+        (package / 'devicetree.py').write_text(
+            'from pathlib import Path\n'
+            'from .util import Error\n\n'
+            'class Image:\n'
+            '    def read_bytes(self):\n'
+            '        return b"hardware image"\n\n'
+            'def compile_hardware(ctx):\n'
+            '    return Image()\n\n'
+            'def generate(image, board):\n'
+            '    if isinstance(image, Path):\n'
+            '        return bytes(5000)\n'
+            '    raise Error("DRAM must map as one contiguous DRAM range")\n')
+        sm850 = tree / 'UniXNU-sm8250-common/dts/sm8250.dtsi'
+        sm850.parent.mkdir(parents=True)
+        sm850.write_bytes(b'fixture sm8250')
+        armcpu = tree / 'UniXNU/drivers/ArmCpu/ArmCpu.cpp'
+        armcpu.parent.mkdir(parents=True)
+        armcpu.write_text('// fixture ArmCpu\n')
+        script = tree / 'UniXNU/unixnu'
+        script.write_text(
+            'import json, os, sys\n'
+            'from pathlib import Path\n'
+            'tamper = os.environ.get("L1_TAMPER")\n'
+            'if tamper:\n'
+            '    path = Path(tamper)\n'
+            '    path.write_bytes(path.read_bytes() + b"\\n# changed during build\\n")\n'
+            'if "status" in sys.argv:\n'
+            '    order = ["p%d.patch" % i for i in range(58)] + [\n'
+            '        "c2q-bootstrap-capacity.patch", "sheng-platform-power.patch",\n'
+            '        "zzz-boot-progress.patch", "tail-a.patch", "tail-b.patch"]\n'
+            '    components = [{"id": name} for name in\n'
+            '                  ("ArmCpu", "ArmDTPlatform", "SoftwareAES", "XnuPrelink")]\n'
+            '    print(json.dumps({"configured": True, "components": components,\n'
+            '                      "patch_order": order}))\n')
+        script.chmod(0o755)
+        (root / 'build_board.py').write_text(
+            'import hashlib\n'
+            'SHA = hashlib.sha256(b"fixture sm8250").hexdigest()\n'
+            'def verify(image, facts):\n    return None\n')
+        (root / 'adt_check.py').write_text('def verify_adt(adt, core):\n    return 20\n')
+        (root / 'xnu_timer.py').write_text('def check_board(core, text):\n    return None\n')
+        (root / 'xnu_objects.py').write_text(
+            'import build_manifest\n'
+            'from pathlib import Path\n'
+            'ROOT = Path(__file__).resolve().parent\n'
+            'def build(source, status, ctx, entry_upstream=None):\n'
+            '    raw = {"entry": entry_upstream is not None, "source": "vendored", "xnu": True}\n'
+            '    options = build_manifest.normalize_options("sources", raw)\n'
+            '    outputs = [rel for rel in build_manifest.expected_outputs("sources", options)\n'
+            '               if rel != build_manifest.ADT]\n'
+            '    for rel in outputs:\n'
+            '        target = ROOT/rel\n'
+            '        target.parent.mkdir(parents=True, exist_ok=True)\n'
+            '        target.write_bytes(b"object file")\n'
+            '    return outputs\n')
+        overridden = {'upstream_check', 'diagnostic_sources', 'build_board', 'adt_check',
+                      'xnu_timer', 'xnu_objects'}
+        for name in Q_MODULES:
+            if name in overridden:
+                continue
+            (root / (name + '.py')).write_text('# placeholder\n')
+        for rel in ('board.toml', 'rev07c-candidate.json', 'rev07c-core.json',
+                    'configs/c2q_diag_defconfig', 'dts/c2q.dts',
+                    'patches/xnu/before-os.series',
+                    'patches/xnu/c2q-bootstrap-capacity.patch'):
+            source = REPO / rel
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+        shutil.copytree(REPO / 'early', root / 'early')
+        (root / 'diagnostic-sources.json').write_text('[]\n')
+        tar_bytes = make_fixture_archive()
+        (root / 'out/upstream/xnu.tgz').write_bytes(tar_bytes)
+        spec = {'repo': 'fixture/xnu', 'ref': 'fixture-ref', 'folder': 'xnu',
+                'sha256': digest(tar_bytes)}
+        (root / 'xnu-source.json').write_text(json.dumps(spec))
+        bindir = root / 'bin'
+        bindir.mkdir()
+        dtc = bindir / 'dtc'
+        dtc.write_text(
+            '#!/bin/sh\n'
+            'out=""\n'
+            'prev=""\n'
+            'for arg in "$@"; do\n'
+            '  if [ "$prev" = "-o" ]; then out="$arg"; fi\n'
+            '  prev="$arg"\n'
+            'done\n'
+            'printf dtb > "$out"\n')
+        dtc.chmod(0o755)
+        shims = root / 'shims'
+        shims.mkdir()
+        (shims / 'sitecustomize.py').write_text(
+            'import os, shutil, tempfile\n'
+            'from pathlib import Path\n'
+            '_real = tempfile.TemporaryDirectory\n'
+            '_cache = (Path(os.environ["L1_ROOT"])/"out/upstream").resolve()\n'
+            '_tree = Path(os.environ["L1_TREE"]).resolve()\n'
+            'class _Wrapped:\n'
+            '    def __init__(self, *args, **kwargs):\n'
+            '        dirarg = kwargs.get("dir")\n'
+            '        if dirarg is None and args:\n'
+            '            dirarg = args[0]\n'
+            '        self._inner = _real(*args, **kwargs)\n'
+            '        self.name = self._inner.name\n'
+            '        if dirarg is not None and Path(dirarg).resolve() == _cache:\n'
+            '            for item in ("UniXNU", "UniXNU-sm8250-common"):\n'
+            '                shutil.copytree(_tree/item, Path(self.name)/item)\n'
+            '    def __enter__(self):\n'
+            '        return self._inner.__enter__()\n'
+            '    def __exit__(self, *exc):\n'
+            '        return self._inner.__exit__(*exc)\n'
+            '    def cleanup(self):\n'
+            '        return self._inner.cleanup()\n'
+            'tempfile.TemporaryDirectory = _Wrapped\n')
+        return root
+
+    def _run_l1(self, mode, tamper):
+        root = self._l1_fixture()
+        env = dict(os.environ)
+        env['PATH'] = str(root / 'bin') + os.pathsep + env.get('PATH', '')
+        env['PYTHONPATH'] = str(root / 'shims')
+        env['L1_ROOT'] = str(root)
+        env['L1_TREE'] = str(root / 'fixture-tree')
+        if tamper:
+            env['L1_TAMPER'] = str(root / 'board.toml')
+        if mode == 'direct':
+            shutil.copytree(root / 'fixture-tree/UniXNU', root / 'out/upstream/UniXNU')
+            shutil.copytree(root / 'fixture-tree/UniXNU-sm8250-common',
+                            root / 'out/upstream/UniXNU-sm8250-common')
+            command = [sys.executable, 'upstream_check.py', '--upstream',
+                       'out/upstream/UniXNU', '--soc', 'out/upstream/UniXNU-sm8250-common',
+                       '--entry']
+        else:
+            command = [sys.executable, 'diagnostic_sources.py', '--entry']
+        result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+        record = root / 'out/manifest/sources.json'
+        text = record.read_text() if record.exists() else None
+        return root, result, text
+
+    def test_sources_wrapper_and_direct_runs_report_changed_input(self):
+        for mode in ('direct', 'wrapper'):
+            with self.subTest(mode=mode, case='tampered'):
+                root, result, text = self._run_l1(mode, tamper=True)
+                self.assertNotEqual(result.returncode, 0)
+                stderr = result.stderr
+                self.assertEqual(stderr.count('Stale build products. Build stopped.'), 1)
+                self.assertNotIn('manifest ', result.stdout + stderr)
+                self.assertIsNone(text)
+                pattern = (r'sources: board\.toml changed during build '
+                           r'\(recorded ([0-9a-f]{12}), found ([0-9a-f]{12})\)')
+                found = re.search(pattern, stderr)
+                self.assertIsNotNone(found, stderr)
+                self.assertNotEqual(found.group(1), found.group(2))
+                self.assertIn('  python3 diagnostic_sources.py --entry', stderr)
+                if mode == 'direct':
+                    self.assertNotIn('Traceback', stderr)
+                    self.assertNotIn(str(root), stderr)
+                else:
+                    self.assertIn('CalledProcessError', stderr)
+                    self.assertIn('exit status 1', stderr)
+                    start = stderr.index('Stale build products. Build stopped.')
+                    block = []
+                    for line in stderr[start:].splitlines():
+                        if line.startswith('Traceback'):
+                            break
+                        block.append(line)
+                    for line in block:
+                        self.assertNotIn(str(root), line)
+                    self.assertIn('  python3 diagnostic_sources.py --entry', block)
+                self.assertEqual((root / 'diagnostic_sources.py').read_bytes(),
+                                 (REPO / 'diagnostic_sources.py').read_bytes())
+                self.assertEqual((root / 'upstream_check.py').read_bytes(),
+                                 (REPO / 'upstream_check.py').read_bytes())
+            with self.subTest(mode=mode, case='clean'):
+                root, result, text = self._run_l1(mode, tamper=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNotNone(text)
+                record = json.loads(text)
+                self.assertEqual(record['options']['source'],
+                                 'vendored' if mode == 'direct' else 'archive')
+                self.assertTrue(record['options']['entry'])
+                manifest_lines = [line for line in result.stdout.splitlines()
+                                  if line.startswith('manifest ')]
+                self.assertEqual(len(manifest_lines), 41)
+                self.assertNotIn(str(root), result.stdout)
+                module = load_manifest(root)
+                self.assertEqual(set(module.require([module.ADT])), {module.ADT})
+
+    def test_build_sh_order_efi_record_and_unittest(self):
+        def run_build(zig='ok', test='pass', remove=None):
+            root = self.make_copy()
+            log = root.parent / (root.name + '.log')
+            self.addCleanup(lambda: log.unlink() if log.exists() else None)
+            if remove:
+                (root / remove).unlink()
+            bindir = root.parent / (root.name + '.bin')
+            bindir.mkdir()
+            self.addCleanup(shutil.rmtree, bindir, True)
+            shim = bindir / 'python3'
+            shim.write_text(
+                '#!/bin/sh\n'
+                'echo "$*" >> "$SHIM_LOG"\n'
+                'if [ "$1" = "-m" ] && [ "$2" = "ziglang" ]; then\n'
+                '  case "$SHIM_ZIG" in\n'
+                '    fail) echo "compile failed" >&2; exit 1 ;;\n'
+                '    mutate) printf "\\n/* changed */\\n" >> early/fdt.c; mkdir -p out; '
+                'printf efi > out/c2q.efi; exit 0 ;;\n'
+                '    *) mkdir -p out; printf efi > out/c2q.efi; exit 0 ;;\n'
+                '  esac\n'
+                'fi\n'
+                'if [ "$1" = "-m" ] && [ "$2" = "unittest" ]; then\n'
+                '  if [ "$SHIM_TEST" = "fail" ]; then echo "tests failed" >&2; exit 1; fi\n'
+                '  exit 0\n'
+                'fi\n'
+                'exec "$REAL_PY" "$@"\n')
+            shim.chmod(0o755)
+            env = dict(os.environ)
+            env.update({'PATH': str(bindir) + os.pathsep + env.get('PATH', ''),
+                        'SHIM_LOG': str(log), 'SHIM_ZIG': zig, 'SHIM_TEST': test,
+                        'REAL_PY': sys.executable})
+            result = subprocess.run(['sh', 'build.sh'], cwd=root, env=env,
+                                    capture_output=True, text=True)
+            lines = log.read_text().splitlines() if log.exists() else []
+            kinds = []
+            for line in lines:
+                if line.startswith('build_manifest.py begin'):
+                    kinds.append('begin')
+                elif line.startswith('-m ziglang'):
+                    kinds.append('compile')
+                elif line.startswith('build_manifest.py finish'):
+                    kinds.append('finish')
+                elif line.startswith('-m unittest'):
+                    kinds.append('unittest')
+                else:
+                    kinds.append('other:' + line)
+            return root, result, kinds
+
+        root, result, kinds = run_build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(kinds, ['begin', 'compile', 'finish', 'unittest'])
+        self.assertEqual(len([line for line in result.stdout.splitlines()
+                              if line.startswith('manifest ')]), 1)
+        self.assertTrue((root / 'out/manifest/efi.json').exists())
+
+        root, result, kinds = run_build(remove='probe.zig')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(kinds, ['begin'])
+        self.assertIn('efi: probe.zig missing', result.stderr)
+        self.assertEqual(result.stderr.count('Stale build products. Build stopped.'), 1)
+        self.assertNotIn('manifest ', result.stdout)
+        self.assertFalse((root / 'out/manifest/efi.json').exists())
+
+        root, result, kinds = run_build(zig='mutate')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(kinds, ['begin', 'compile', 'finish'])
+        self.assertIn('efi: early/fdt.c changed during build', result.stderr)
+        self.assertNotIn('manifest ', result.stdout)
+        self.assertFalse((root / 'out/manifest/efi.json').exists())
+
+        root, result, kinds = run_build(zig='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(kinds, ['begin', 'compile'])
+        self.assertNotIn('Stale build products', result.stderr)
+        self.assertFalse((root / 'out/manifest/efi.json').exists())
+
+        root, result, kinds = run_build(test='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(kinds, ['begin', 'compile', 'finish', 'unittest'])
+        self.assertTrue((root / 'out/manifest/efi.json').exists())
+        self.assertEqual(len([line for line in result.stdout.splitlines()
+                              if line.startswith('manifest ')]), 1)
+
+    def _early_script(self, args=(), records=True, tamper=False, missing=None,
+                      corrupt_sources=False):
+        root = self.make_copy()
+        if records:
+            make_records(root)
+        if missing:
+            (root / missing).unlink()
+        if corrupt_sources:
+            (root / 'out/manifest/sources.json').write_text('{broken')
+        log = root.parent / (root.name + '.log')
+        marker = root.parent / (root.name + '.mark')
+        self.addCleanup(lambda: log.unlink() if log.exists() else None)
+        self.addCleanup(lambda: marker.unlink() if marker.exists() else None)
+        bindir = root.parent / (root.name + '.bin')
+        bindir.mkdir()
+        self.addCleanup(shutil.rmtree, bindir, True)
+        shim = bindir / 'python3'
+        shim.write_text(
+            '#!/bin/sh\n'
+            'echo "$*" >> "$SHIM_LOG"\n'
+            'case "$*" in\n'
+            '  "build_manifest.py begin early"*|"build_manifest.py finish early"*) '
+            'exec "$REAL_PY" "$@" ;;\n'
+            '  *pack_fixture.py*--check*)\n'
+            '    out=$(echo "$*" | sed "s/.*--check //")\n'
+            '    mkdir -p "$(dirname "$out")"\n'
+            '    [ -e "$out" ] || printf "bin" > "$out"\n'
+            '    exit 0 ;;\n'
+            '  *pack_fixture.py*) mkdir -p out/virt; : > out/virt/embed.S; exit 0 ;;\n'
+            '  xnu_objects.py*) mkdir -p out/virt; : > out/virt/xnu_move.S; exit 0 ;;\n'
+            '  "-m ziglang"*)\n'
+            '    if [ "$SHIM_TAMPER" = "1" ] && [ ! -e "$SHIM_MARK" ]; then\n'
+            '      : > "$SHIM_MARK"\n'
+            '      printf "\\n# changed\\n" >> early/cold.S\n'
+            '    fi\n'
+            '    exit 0 ;;\n'
+            'esac\n'
+            'exec "$REAL_PY" "$@"\n')
+        shim.chmod(0o755)
+        env = dict(os.environ)
+        env.update({'PATH': str(bindir) + os.pathsep + env.get('PATH', ''),
+                    'SHIM_LOG': str(log), 'SHIM_MARK': str(marker),
+                    'SHIM_TAMPER': '1' if tamper else '0', 'REAL_PY': sys.executable})
+        result = subprocess.run(['sh', 'early/build.sh', *args], cwd=root, env=env,
+                                capture_output=True, text=True)
+        lines = log.read_text().splitlines() if log.exists() else []
+        return root, result, lines
+
+    def test_early_script_begin_and_finish_rejections(self):
+        root, result, lines = self._early_script(args=('--upstream',), corrupt_sources=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith('build_manifest.py begin early --upstream'))
+        self.assertEqual(result.stderr.count('Stale build products. Build stopped.'), 1)
+        self.assertIn('sources: out/manifest/sources.json invalid manifest', result.stderr)
+        self.assertIn('early: out/integration/mock.adt depends on stale sources', result.stderr)
+        self.assertIn('  python3 diagnostic_sources.py\n', result.stderr)
+        self.assertIn('  sh early/build.sh --upstream', result.stderr)
+        self.assertNotIn('manifest ', result.stdout)
+        self.assertFalse((root / 'out/manifest/early.json').exists())
+
+        root, result, lines = self._early_script(args=('--xnu',), records=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith('build_manifest.py begin early --xnu'))
+        self.assertEqual(result.stderr.count('Stale build products. Build stopped.'), 1)
+        self.assertIn('sources: out/manifest/sources.json missing', result.stderr)
+        self.assertIn('early: out/integration/mock.adt depends on stale sources', result.stderr)
+        self.assertIn('  python3 diagnostic_sources.py --xnu', result.stderr)
+        self.assertIn('  sh early/build.sh --xnu', result.stderr)
+        self.assertNotIn('manifest ', result.stdout)
+        self.assertFalse((root / 'out/manifest/early.json').exists())
+
+        root, result, lines = self._early_script(tamper=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(any(line.startswith('-m ziglang') for line in lines))
+        self.assertIn('build_manifest.py finish early', lines[-1])
+        self.assertEqual(result.stderr.count('Stale build products. Build stopped.'), 1)
+        self.assertIn('early: early/cold.S changed during build', result.stderr)
+        self.assertNotIn('manifest ', result.stdout)
+        self.assertFalse((root / 'out/manifest/early.json').exists())
+
+        root, result, lines = self._early_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('build_manifest.py finish early', lines[-1])
+        manifest_lines = [line for line in result.stdout.splitlines()
+                          if line.startswith('manifest ')]
+        self.assertEqual(len(manifest_lines), 8)
+        record = json.loads((root / 'out/manifest/early.json').read_text())
+        self.assertEqual(record['options'], {'mode': 'none'})
+        self.assertEqual(len(record['outputs']), 8)
+
+        root, result, lines = self._early_script(args=('--xnu',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest_lines = [line for line in result.stdout.splitlines()
+                          if line.startswith('manifest ')]
+        self.assertEqual(len(manifest_lines), 10)
+        record = json.loads((root / 'out/manifest/early.json').read_text())
+        self.assertEqual(record['options'], {'mode': 'xnu'})
+        self.assertEqual(len(record['outputs']), 10)
+
+    def test_nested_publication_states_and_source_order(self):
+        cold_text = (REPO / 'xnu_cold.py').read_text()
+        smp_text = (REPO / 'xnu_smp.py').read_text()
+        build_text = (REPO / 'build.sh').read_text()
+        early_text = (REPO / 'early/build.sh').read_text()
+        self.assertLess(cold_text.index("build_manifest.begin('cold'"),
+                        cold_text.index('xnu_smp.build()'))
+        self.assertLess(cold_text.index('xnu_smp.build()'),
+                        cold_text.index("build_manifest.finish('cold'"))
+        self.assertLess(smp_text.index("build_manifest.begin('smp'"),
+                        smp_text.index("build_manifest.finish('smp'"))
+        self.assertLess(build_text.index('build_manifest.py begin efi'),
+                        build_text.index('-m ziglang build-exe'))
+        self.assertLess(build_text.index('-m ziglang build-exe'),
+                        build_text.index('build_manifest.py finish efi'))
+        self.assertLess(build_text.index('build_manifest.py finish efi'),
+                        build_text.index('-m unittest'))
+        self.assertLess(early_text.index('build_manifest.py begin early'),
+                        early_text.index('compile -c'))
+        self.assertLess(early_text.index('compile -c'),
+                        early_text.index('build_manifest.py finish early'))
+        root = self.make_copy()
+        bm, built = make_records(root)
+        self.assertTrue((root / 'out/manifest/cold.json').exists())
+        cold_options = bm.normalize_options('cold', {'context': True}, promote=True)
+        cold_outputs = bm.expected_outputs('cold', cold_options)
+        smp_outputs = bm.expected_outputs('smp', {})
+        # Scenario A: smp.finish rejects because an smp input changed mid-build.
+        bm.begin('cold', cold_options)
+        self.assertFalse((root / 'out/manifest/cold.json').exists())
+        bm.begin('smp', {})
+        self.assertFalse((root / 'out/manifest/smp.json').exists())
+        smp_input = root / 'early/smp.S'
+        smp_input.write_bytes(smp_input.read_bytes() + b'\n# changed\n')
+        with self.assertRaises(bm.StaleBuild) as caught:
+            bm.finish('smp', smp_outputs)
+        self.assertTrue(str(caught.exception).startswith(bm.BUILD_HEADER))
+        self.assertIn('smp: early/smp.S changed during build', str(caught.exception))
+        self.assertEqual(command_lines(caught.exception),
+                         ['python3 -c "import xnu_smp; xnu_smp.build()"'])
+        self.assertFalse((root / 'out/manifest/smp.json').exists())
+        self.assertFalse((root / 'out/manifest/cold.json').exists())
+        # Scenario B: smp publishes, then cold.finish rejects; smp stays valid.
+        fresh = self.make_copy()
+        bm, built = make_records(fresh)
+        bm.begin('cold', cold_options)
+        bm.begin('smp', {})
+        with contextlib.redirect_stdout(io.StringIO()):
+            bm.finish('smp', smp_outputs)
+        self.assertTrue((fresh / 'out/manifest/smp.json').exists())
+        adt = fresh / 'out/integration/mock.adt'
+        adt.write_bytes(adt.read_bytes() + b'changed')
+        with self.assertRaises(bm.StaleBuild) as caught:
+            bm.finish('cold', cold_outputs)
+        message = str(caught.exception)
+        self.assertIn('cold: out/integration/mock.adt changed during build', message)
+        self.assertFalse((fresh / 'out/manifest/cold.json').exists())
+        self.assertTrue((fresh / 'out/manifest/smp.json').exists())
+        self.assertEqual(set(bm.require(['out/virt/smp2.elf'])), {'out/virt/smp2.elf'})
+        exc = catch_stale(bm, ['out/virt/cold.elf'])
+        self.assertIn('cold: out/manifest/cold.json missing', problem_lines(exc))
+
+    def test_smp_build_cli_rejection_uses_build_header(self):
+        root = self.make_copy()
+        make_records(root)
+        obj = root / 'out/xnu-objects/start.o'
+        obj.write_bytes(obj.read_bytes() + b'corrupted')
+        driver = ('import contextlib, io, json, runpy, subprocess, sys\n' + DENY_PROCESS + '''
+sys.argv = ["xnu_smp.py", "--build"]
+out, err = io.StringIO(), io.StringIO()
+result = {}
+try:
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        runpy.run_path("xnu_smp.py", run_name="__main__")
+    result["exit"] = 0
+except SystemExit as exc:
+    result["exit"] = exc.code
+except Exception as exc:
+    result["error"] = type(exc).__name__ + ": " + str(exc)
+result["stdout"] = out.getvalue()
+result["stderr"] = err.getvalue()
+result["calls"] = calls
+print('RESULT_JSON:' + json.dumps(result))
+''')
+        payload = run_driver(self, root, driver)
+        self.assertEqual(payload['exit'], 1)
+        self.assertEqual(payload['calls'], [])
+        self.assertEqual(payload['stdout'], '')
+        self.assertNotIn('Traceback', payload['stderr'])
+        self.assertEqual(payload['stderr'].count('Stale build products. Build stopped.'), 1)
+        self.assertNotIn('QEMU was not started', payload['stderr'])
+        self.assertIn('sources: out/xnu-objects/start.o changed', payload['stderr'])
+        self.assertIn('smp: out/xnu-objects/start.o depends on stale sources',
+                      payload['stderr'])
+        self.assertFalse((root / 'out/manifest/smp.json').exists())
+

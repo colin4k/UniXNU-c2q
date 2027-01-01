@@ -143,6 +143,7 @@ def build(source, status, ctx, entry_upstream=None):
           '-g0','-Iosfmk','-Ipexpert','-DARM64_BOARD_CONFIG_BCM2837=1','-c']
     out = ROOT/'out/xnu-objects'
     out.mkdir(exist_ok=True)
+    written = []
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         folder = Path(tmp)
         subprocess.run([*cc,'-isystem',darwin,ROOT/'early/xnu_layout.c','-o',folder/'layout.o'],cwd=source,check=True)
@@ -158,9 +159,12 @@ def build(source, status, ctx, entry_upstream=None):
             import xnu_entry
             xnu_entry.build(source,entry_upstream,folder,ctx)
             (folder/'assym.s').replace(out/'assym.s')
+            written.append('out/xnu-objects/assym.s')
         for obj in folder.glob('*.o'):
             obj.replace(out/obj.name)
+            written.append('out/xnu-objects/'+obj.name)
     print('Built',len(SOURCES)+2*int(bool(entry_upstream)),'XNU assembly objects. No linked kernel.')
+    return sorted(written)
 
 
 def embed_move():

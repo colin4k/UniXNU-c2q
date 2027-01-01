@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 
+import build_manifest
 import xnu_hotplug
 import xnu_interlock
 import xnu_rearm
@@ -21,12 +22,14 @@ OUT = ROOT/'out/virt'
 OBJS = ROOT/'out/xnu-objects'
 SIZES = (2,4,8)
 METHODS = ('hvc','smc')
+KINDS = ('smp','migrate','parallel','timeslice','stream','smpwait','interlock','rearm','hotplug')
 ROUNDS = 8
 OFFSETS = dict(TH_KSTACKPTR=352, TH_CTH_SELF=336, TH_THREAD_ID=1296, ACT_CPUDATAP=472,
                CPU_ACTIVE_THREAD=40, CPU_TPIDR_EL0=1264, SS64_KERNEL_SP=96, SS64_KERNEL_LR=88)
 
 
 def build():
+    build_manifest.begin('smp', {})
     OUT.mkdir(parents=True,exist_ok=True)
     lines = (OBJS/'assym.s').read_text().splitlines()
     layout = [f'#define {key} {value}' for key,value in OFFSETS.items()]
@@ -53,11 +56,12 @@ SECTIONS {
 }
 ''')
     zig = [sys.executable,'-m','ziglang']
+    outputs = []
     for count in SIZES:
         flags = ['-target','aarch64-freestanding-none','-DQEMU_VIRT_ONLY',f'-DCPU_COUNT={count}','-g0']
         obj = OUT/f'smp{count}.o'
         subprocess.run([*zig,'cc',*flags,'-c',asm,'-o',obj],check=True)
-        for kind in ('smp','migrate','parallel','timeslice','stream','smpwait','interlock','rearm','hotplug'):
+        for kind in KINDS:
             code = OUT/f'{kind}{count}.c.o'
             image = OUT/f'{kind}{count}.elf'
             defines = ['-DMIGRATE'] if kind!='smp' else []
@@ -84,6 +88,9 @@ SECTIONS {
             linked = image.read_bytes()
             if any(data not in linked for data in pieces.values()):
                 raise ValueError('SMP image lacks pinned XNU code')
+            outputs.append('out/virt/'+kind+str(count)+'.elf')
+    build_manifest.finish('smp', outputs)
+
 
 
 def check_virt(tree,count,method):
@@ -442,6 +449,10 @@ if __name__=='__main__':
     parser.add_argument('--build',action='store_true',help='build from diagnostic_sources.py --entry objects')
     parser.add_argument('--trace',action='store_true',help='verify QEMU per-CPU execution and IRQ order')
     args = parser.parse_args()
-    if args.build:
-        build()
-    run(args.trace)
+    try:
+        if args.build:
+            build()
+        run(args.trace)
+    except build_manifest.StaleBuild as exc:
+        print(exc,file=sys.stderr)
+        sys.exit(1)

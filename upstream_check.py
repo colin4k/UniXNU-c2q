@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from adt_check import verify_adt
+import build_manifest
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,22 @@ ROOT = Path(__file__).resolve().parent
 OUT = ROOT/'out/integration'
 
 
+def source_kind(upstream, soc):
+    """Tell verified archives from a directly supplied source tree.
+
+    diagnostic_sources.py extracts verified archives into a private temporary
+    directory under out/upstream and passes both trees from that directory.
+    """
+    cache = (ROOT/'out/upstream').resolve()
+    parent = upstream.parent
+    if parent == soc.parent and parent.parent == cache and parent != cache:
+        return 'archive'
+    return 'vendored'
+
+
 def integrate(upstream, soc, xnu=False, entry=False):
+    kind = source_kind(upstream, soc)
+    build_manifest.begin('sources', {'entry': entry, 'source': kind, 'xnu': xnu})
     sys.path.insert(0, str(upstream/'scripts'))
     from unixnu import cli, config, devicetree as dt
     from unixnu.util import Error
@@ -61,12 +77,14 @@ def integrate(upstream, soc, xnu=False, entry=False):
         print(f'ADT: {count} nodes, verified CPUs, PSCI, timer and GIC')
         (OUT/'mock.adt').write_bytes(adt)
         print(components,len(status['patch_order']),len(adt))
+        outputs = ['out/integration/mock.adt']
         if xnu or entry:
             import diagnostic_sources
             import xnu_objects
             spec = json.loads((ROOT/'xnu-source.json').read_text())
             diagnostic_sources.prepare(spec,ROOT/'out/upstream',work)
-            xnu_objects.build(work/'xnu',status,ctx,upstream if entry else None)
+            outputs += xnu_objects.build(work/'xnu',status,ctx,upstream if entry else None)
+    build_manifest.finish('sources', outputs)
 
 
 if __name__=='__main__':
@@ -76,4 +94,8 @@ if __name__=='__main__':
     parser.add_argument('--xnu',action='store_true')
     parser.add_argument('--entry',action='store_true')
     args = parser.parse_args()
-    integrate(args.upstream.resolve(),args.soc.resolve(),args.xnu,args.entry)
+    try:
+        integrate(args.upstream.resolve(),args.soc.resolve(),args.xnu,args.entry)
+    except build_manifest.StaleBuild as exc:
+        print(exc,file=sys.stderr)
+        sys.exit(1)

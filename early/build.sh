@@ -2,6 +2,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p out/virt
+case "${1:-}" in
+    --upstream|--xnu) python3 build_manifest.py begin early "$1" ;;
+    *) python3 build_manifest.py begin early ;;
+esac
 compile() {
     python3 -m ziglang cc -target aarch64-freestanding-none -DQEMU_VIRT_ONLY -mstrict-align -mgeneral-regs-only -Xclang -target-feature -Xclang -neon -Xclang -target-feature -Xclang -fp-armv8 -ffreestanding -fno-stack-protector -fno-builtin -fpie -Os "$@"
 }
@@ -44,3 +48,11 @@ if [ "${1:-}" = "--xnu" ]; then
     link_image xnu entry.S xnu_virt xnu_stage out/virt/adt.o out/virt/xnu_move.o
     python3 early/pack_fixture.py --adt --check out/virt/xnu.bin
 fi
+outputs="out/virt/virt.bin out/virt/trap.bin out/virt/split.bin out/virt/high.bin out/virt/ro.bin out/virt/gap.bin out/virt/xn.bin out/virt/badargs.bin"
+if [ "${1:-}" = "--upstream" ] || [ "${1:-}" = "--xnu" ]; then
+    outputs="$outputs out/virt/upstream.bin"
+fi
+if [ "${1:-}" = "--xnu" ]; then
+    outputs="$outputs out/virt/xnu.bin"
+fi
+python3 build_manifest.py finish early $outputs
