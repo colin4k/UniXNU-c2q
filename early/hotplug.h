@@ -1,17 +1,23 @@
-// QEMU virt only. Cycle one secondary at a time so the boot CPU can
-// verify both the forwarded deadlines and each fresh PSCI context.
+// QEMU virt only. Serial shutdowns followed by shared-deadline waves.
+extern void hp_batch_begin(unsigned);
+extern void hp_batch_check(unsigned,uint64_t);
+extern unsigned hp_tickets(unsigned);
+extern uint64_t hp_deliveries(void);
 extern void hp_init(void);
 extern void hp_depart(unsigned,uint64_t);
 extern uint64_t hp_dispatch(unsigned);
 extern unsigned hp_rejoin(unsigned,uint64_t);
 extern unsigned hp_check_local(void);
 
-#define HP_CYCLES 2
+#define HP_SERIAL 2
+#define HP_CYCLES 4
+static uint64_t batch_start, deliveries[HP_CYCLES-HP_SERIAL];
+static unsigned arrivals[HP_CYCLES-HP_SERIAL];
 #define PPI (1u<<27)
 #define HP_COOKIE(i,g) (COOKIE(i)+((uint64_t)(g)<<16))
 struct hp_record {
     uint64_t start,due,notified,sgi,ppi,drained,off,on,cookie,joined,local_due,local_irq;
-    uint64_t order,fires,offline,online;
+    uint64_t order,fires,offline,online,tickets;
 };
 static struct hp_record history[CPU_COUNT][HP_CYCLES];
 static struct {
@@ -98,10 +104,12 @@ static void offline_cpu(unsigned i,unsigned g)
 {
     struct hp_record *r=&history[i][g-1];
     mask_irqs(i);
-    r->start=REG(cntvct_el0);
-    // First pass is overdue at rescan. Second pass allows a deferred PPI.
-    r->due=r->start+(g==1 ? 0 : REG(cntfrq_el0)/100);
+    r->start=g<=HP_SERIAL ? REG(cntvct_el0) : batch_start;
+    r->due=r->start;
+    if (g==2) r->due+=REG(cntfrq_el0)/100;
+    if (g==4) r->due+=REG(cntfrq_el0)/50;
     hp_depart(g,r->due);
+    if (g>HP_SERIAL) r->tickets=hp_tickets(i);
     STORE(&cores[i].online,0);
     STORE(&state[i].leaving,g);
     SYNC();
@@ -115,6 +123,21 @@ static __attribute__((noinline)) void power_on(unsigned i,unsigned g)
     SYNC();
     CHECK(!psci_call(0xc4000003,i,(uintptr_t)secondary,HP_COOKIE(i,g),use_smc));
 }
+static void check_off(unsigned i,unsigned g)
+{
+    struct hp_record *r=&history[i][g-1];
+    wait_until(&state[i].leaving,g);
+    do { r->offline=affinity_info(i); } while (!r->offline);
+    CHECK(r->offline==1 && !LOAD(&cores[i].online));
+    r->off=REG(cntvct_el0);
+}
+static void check_on(unsigned i,unsigned g)
+{
+    struct hp_record *r=&history[i][g-1];
+    wait_until(&state[i].ready,g);
+    r->online=affinity_info(i);
+    CHECK(!r->online && LOAD(&cores[i].online) && r->cookie==HP_COOKIE(i,g));
+}
 static __attribute__((noinline)) void restart_cpu(unsigned i,unsigned g)
 {
     struct hp_record *r=&history[i][g-1];
@@ -126,18 +149,50 @@ static __attribute__((noinline)) void restart_cpu(unsigned i,unsigned g)
         CHECK(service_irq(i,r,27)==UINT64_MAX);
     }
     r->drained=REG(cntvct_el0);
-    wait_until(&state[i].leaving,g);
-    do { r->offline=affinity_info(i); } while (!r->offline);
-    CHECK(r->offline==1 && !LOAD(&cores[i].online));
-    r->off=REG(cntvct_el0);
+    check_off(i,g);
     power_on(i,g);
-    wait_until(&state[i].ready,g);
-    r->online=affinity_info(i);
-    CHECK(!r->online && LOAD(&cores[i].online) && r->cookie==HP_COOKIE(i,g));
+    check_on(i,g);
+}
+static __attribute__((noinline)) void restart_batch(unsigned g)
+{
+    struct hp_record *leader=&history[1][g-1];
+    for (unsigned i=1;i<CPU_COUNT;i++) CHECK(LOAD(&cores[i].online) && affinity_info(i)==0);
+    hp_batch_begin(CPU_COUNT-1);
+    batch_start=REG(cntvct_el0);
+    for (unsigned i=1;i<CPU_COUNT;i++) STORE(&state[i].request,g);
+    for (unsigned i=1;i<CPU_COUNT;i++) {
+        check_off(i,g);
+        CHECK(LOAD(&state[i].ack)==g);
+    }
+    // GICv3 has one pending SGI 0 for all notifications while IRQs are masked.
+    hp_batch_check(g,leader->due);
+    CHECK(MMIO(SGI(0)+0x200)&1);
+    uint64_t next=service_irq(1,leader,0);
+    if (next!=UINT64_MAX) {
+        CHECK(next==leader->due && g==4);
+        CHECK(service_irq(1,leader,27)==UINT64_MAX);
+    }
+    leader->drained=REG(cntvct_el0);
+    deliveries[g-HP_SERIAL-1]=hp_deliveries();
+    for (unsigned i=1;i<CPU_COUNT;i++) {
+        struct hp_record *r=&history[i][g-1];
+        r->sgi=leader->sgi;
+        r->ppi=leader->ppi;
+        r->drained=leader->drained;
+        power_on(i,g);
+    }
+    for (unsigned i=1;i<CPU_COUNT;i++) check_on(i,g);
+}
+static __attribute__((noinline)) void hp_arrive(unsigned i,unsigned g)
+{
+    unsigned *mask=&arrivals[g-HP_SERIAL-1];
+    CHECK(!(__atomic_fetch_or(mask,1u<<i,__ATOMIC_ACQ_REL)&(1u<<i)));
+    while (LOAD(mask)!=(1u<<CPU_COUNT)-2) __asm__ volatile("yield");
 }
 static void resume_cpu(unsigned i,unsigned g)
 {
     struct hp_record *r=&history[i][g-1];
+    if (g>HP_SERIAL) hp_arrive(i,g);
     r->joined=REG(cntvct_el0);
     r->local_due=r->joined+REG(cntfrq_el0)/1000;
     r->order=hp_rejoin(g,r->local_due);
@@ -149,7 +204,7 @@ static void resume_cpu(unsigned i,unsigned g)
 static void report(void) __attribute__((noreturn));
 static void report(void)
 {
-    word(0x43325148504c0001ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
+    word(0x43325148504c0002ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
     word(HP_CYCLES);
     for (unsigned i=0;i<CPU_COUNT;i++) {
         CHECK(LOAD(&cores[i].done));
@@ -161,8 +216,10 @@ static void report(void)
             word(r->start); word(r->due); word(r->notified); word(r->sgi); word(r->ppi); word(r->drained);
             word(r->off); word(r->on); word(r->cookie); word(r->joined); word(r->local_due); word(r->local_irq);
             word(r->order); word(r->fires); word(r->offline); word(r->online);
+            if (k>=HP_SERIAL) word(r->tickets);
         }
     }
+    for (unsigned k=0;k<HP_CYCLES-HP_SERIAL;k++) word(deliveries[k]);
     word(0x48504c20454e4400ULL);
     stop();
 }
@@ -185,8 +242,9 @@ static void idle(void *last)
     } else resume_cpu(i,g);
     if (!i) {
         online_all();
-        for (unsigned epoch=1;epoch<=HP_CYCLES;epoch++)
+        for (unsigned epoch=1;epoch<=HP_SERIAL;epoch++)
             for (unsigned n=1;n<CPU_COUNT;n++) restart_cpu(n,epoch);
+        for (unsigned g=HP_SERIAL+1;g<=HP_CYCLES;g++) restart_batch(g);
         STORE(&started,1);
     } else if (g<HP_CYCLES) {
         wait_until(&state[i].request,g+1);

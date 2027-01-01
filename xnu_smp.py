@@ -373,7 +373,8 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
             if trace:
                 xnu_hotplug.verify_trace(record,count,trace_events(log.read_text(),points))
             label = (f"PSCI {stats['restarts']} restarts, {stats['moved']} XNU timers drained, "
-                     f"{stats['local']} local callbacks after restart")
+                     f"{stats['local']} local callbacks, {stats['batches']} batches, "
+                     f"{stats['waiters']} forced queue waiters")
         elif rearm:
             record = read_record(result.stdout,xnu_rearm.fields(count,method,hz))
             stats = xnu_rearm.verify(record,count,hz)

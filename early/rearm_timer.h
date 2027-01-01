@@ -67,12 +67,19 @@ static void check_detached(struct collision *c,mpqueue_head_t *q)
     REQUIRE_LOCK(priority_queue_min(&q->mpq_pqhead,struct timer_call,tc_pqlink)!=target);
     ++c->detached;
 }
+#ifdef C2Q_HOTPLUG
+static unsigned batch_n;
+static void hp_ticket(unsigned,unsigned);
+#endif
 static void clock_take(mpqueue_head_t *q)
 {
     unsigned i=clock_index(q), cpu=cpu_id();
     struct collision *c=&collisions[worker_id()];
     REQUIRE_LOCK(!held_queues[cpu] || (i&1 && held_queues[cpu]==(1u<<(i-1))));
     unsigned ticket=issue(&clock_lock[i]);
+#ifdef C2Q_HOTPLUG
+    if (!i && cpu && batch_n) hp_ticket(cpu,ticket);
+#endif
     unsigned editing=edit_gate[cpu];
     if (editing) {
         REQUIRE_LOCK(i==(cpu^1));

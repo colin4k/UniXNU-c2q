@@ -1,10 +1,10 @@
-// Linked only into the PSCI hotplug probe. One departing CPU at a time.
+// Linked only into the PSCI hotplug probe.
 void queue_failed(void) { smp_fail(0x7400); }
 extern void notify_boot(unsigned);
 extern void ml_cpu_down(void);
 struct hp_set {
     struct guarded_call first, second, local;
-    unsigned epoch, order, local_fires;
+    unsigned id, epoch, order, local_fires, issued, tickets;
     uint64_t due, local_due;
 };
 static struct hp_set sets[8];
@@ -18,15 +18,76 @@ static void empty_clock(unsigned i)
     REQUIRE_LOCK(clock_lock[i].next==clock_lock[i].serving && !held_queues[i]);
 }
 
+static unsigned ticket_base, queued;
+static uint64_t deliveries;
+
+void hp_batch_begin(unsigned n)
+{
+    empty_clock(0);
+    REQUIRE_LOCK(!cpu_id() && n && n<=7);
+    batch_n=n;
+    ticket_base=clock_lock[0].next;
+    queued=0;
+    deliveries=0;
+}
+// All first tickets must be outstanding together, before any insertion.
+// This rendezvous is outside the critical section and only used in this probe.
+static __attribute__((noinline)) void hp_ticket(unsigned i,unsigned ticket)
+{
+    struct hp_set *p=&sets[i];
+    unsigned t=ticket-ticket_base;
+    if (!p->issued) {
+        REQUIRE_LOCK(t<batch_n && ACQUIRE(&clock_lock[0].serving)==ticket_base);
+        p->tickets=t;
+        __atomic_fetch_add(&queued,1,__ATOMIC_ACQ_REL);
+        while (ACQUIRE(&queued)<batch_n) __asm__ volatile("yield");
+    } else {
+        REQUIRE_LOCK(p->issued==1 && t>=batch_n && t<2*batch_n);
+        p->tickets|=t<<8;
+    }
+    ++p->issued;
+}
+unsigned hp_tickets(unsigned i) { return sets[i].tickets; }
+
+void hp_batch_check(unsigned epoch,uint64_t due)
+{
+    mpqueue_head_t *q=clock_queue(0);
+    REQUIRE_LOCK(!cpu_id() && queued==batch_n && q->count==2*batch_n);
+    REQUIRE_LOCK(clock_lock[0].next==ticket_base+q->count && clock_lock[0].serving==clock_lock[0].next);
+    REQUIRE_LOCK(!deliveries && q->earliest_soft_deadline==due);
+    timer_call_t head=priority_queue_min(&q->mpq_pqhead,struct timer_call,tc_pqlink);
+    REQUIRE_LOCK(head && head->tc_pqlink.deadline==due);
+    timer_call_t item;
+    unsigned count=0;
+    qe_foreach_element(item,&q->head,tc_qlink) {
+        REQUIRE_LOCK(item->tc_soft_deadline==due && ++count<=q->count);
+    }
+    REQUIRE_LOCK(count==q->count);
+    for (unsigned i=1;i<=batch_n;i++) {
+        struct hp_set *p=&sets[i];
+        REQUIRE_LOCK(p->epoch==epoch && !p->order && p->issued==2 && p->due==due);
+        REQUIRE_LOCK(!p->first.owner && !p->second.owner);
+        REQUIRE_LOCK(p->first.call.tc_queue==&q->head && p->second.call.tc_queue==&q->head);
+    }
+}
+uint64_t hp_deliveries(void) { return deliveries; }
+static bool complete_pair(struct hp_set *p)
+{
+    return p->order==21 || (batch_n && p->order==12);
+}
 static void migrated_callback(void *arg,void *token)
 {
-    unsigned i=ACQUIRE(&source_cpu);
-    struct hp_set *p=&sets[i];
-    REQUIRE_LOCK(!cpu_id() && i && arg==p && ticks()>=p->due);
-    struct guarded_call *g=p->order ? &p->first : &p->second;
-    REQUIRE_LOCK(token==g && !g->owner && !g->call.tc_queue && !held_queues[0]);
-    REQUIRE_LOCK(g->call.tc_soft_deadline==p->due && p->order<=2);
-    p->order=p->order*10+(g==&p->first ? 1 : 2);
+    struct hp_set *p=arg;
+    unsigned i=p->id;
+    REQUIRE_LOCK(!cpu_id() && i && i<8 && p==&sets[i] && ticks()>=p->due);
+    REQUIRE_LOCK(batch_n ? i<=batch_n : i==ACQUIRE(&source_cpu));
+    struct guarded_call *g=token;
+    REQUIRE_LOCK(g==&p->first || g==&p->second);
+    REQUIRE_LOCK(!g->owner && !g->call.tc_queue && !held_queues[0]);
+    unsigned which=g==&p->first ? 1 : 2;
+    REQUIRE_LOCK(g->call.tc_soft_deadline==p->due && p->order<=2 && p->order!=which);
+    p->order=p->order*10+which;
+    if (batch_n) deliveries=(deliveries<<4)|(2*(i-1)+which);
 }
 static void local_callback(void *arg,void *token)
 {
@@ -34,7 +95,7 @@ static void local_callback(void *arg,void *token)
     struct hp_set *p=&sets[i];
     REQUIRE_LOCK(i && arg==p && token==&p->local && ticks()>=p->local_due);
     REQUIRE_LOCK(!held_queues[i] && !p->local.owner && !p->local.call.tc_queue);
-    REQUIRE_LOCK(++p->local_fires==p->epoch && p->order==21);
+    REQUIRE_LOCK(++p->local_fires==p->epoch && complete_pair(p));
 }
 void hp_init(void)
 {
@@ -48,6 +109,7 @@ void hp_init(void)
     priority_queue_init(&rt->queue.mpq_pqhead);
     rt->queue.earliest_soft_deadline=UINT64_MAX;
     struct hp_set *p=&sets[i];
+    p->id=i;
     timer_call_setup(&p->first.call,migrated_callback,p);
     timer_call_setup(&p->second.call,migrated_callback,p);
     timer_call_setup(&p->local.call,local_callback,p);
@@ -65,6 +127,7 @@ void hp_depart(unsigned epoch,uint64_t due)
     REQUIRE_LOCK(i && getCpuDatap()->cpu_running && p->local_fires+1==epoch);
     p->epoch=epoch;
     p->order=0;
+    p->issued=0;
     p->due=due;
     // XNU requires LOCAL calls to be canceled before shutdown in debug builds.
     add_timer(&p->local,due,TIMER_CALL_LOCAL);
@@ -83,26 +146,33 @@ static kern_return_t hp_xcall(unsigned target,void (*fn)(void *),void *arg)
     struct hp_set *p=&sets[i];
     REQUIRE_LOCK(!target && fn==timer_queue_expire_local && arg==(void *)&ml_cpu_down);
     REQUIRE_LOCK(!getCpuDatap()->cpu_running && !clock_queue(i)->count);
-    REQUIRE_LOCK(clock_queue(0)->count==2 && clock_queue(0)->earliest_soft_deadline==p->due);
+    // Peers may still be inserting. Inspect shared queue metadata only after OFF.
+    if (batch_n) REQUIRE_LOCK(p->issued==2);
+    else {
+        REQUIRE_LOCK(clock_queue(0)->count==2 && clock_queue(0)->earliest_soft_deadline==p->due);
+        RELEASE(&source_cpu,i);
+    }
     REQUIRE_LOCK(p->first.call.tc_queue==&clock_queue(0)->head);
     REQUIRE_LOCK(p->second.call.tc_queue==&clock_queue(0)->head);
-    RELEASE(&source_cpu,i);
     notify_boot(i);
     return KERN_SUCCESS;
 }
 uint64_t hp_dispatch(unsigned from)
 {
     unsigned i=cpu_id();
-    unsigned src=ACQUIRE(&source_cpu);
+    unsigned src=batch_n ? from : ACQUIRE(&source_cpu);
     REQUIRE_LOCK(from==src && (!i || i==src));
     timer_queue_expire_local(NULL);
     rtclock_timer_t *rt=&getCpuDatap()->rtclock_timer;
     if (rt->deadline!=UINT64_MAX) {
         REQUIRE_LOCK(!i && !sets[src].order && rt->deadline==sets[src].due);
-        REQUIRE_LOCK(rt->queue.count==2 && rt->queue.earliest_soft_deadline==rt->deadline);
+        REQUIRE_LOCK(rt->queue.count==(batch_n ? 2*batch_n : 2) && rt->queue.earliest_soft_deadline==rt->deadline);
     } else {
         empty_clock(i);
-        REQUIRE_LOCK(sets[src].order==21 && rt->queue.earliest_soft_deadline==UINT64_MAX);
+        REQUIRE_LOCK(rt->queue.earliest_soft_deadline==UINT64_MAX);
+        if (!i && batch_n) {
+            for (unsigned j=1;j<=batch_n;j++) REQUIRE_LOCK(complete_pair(&sets[j]));
+        } else REQUIRE_LOCK(complete_pair(&sets[src]));
     }
     return rt->deadline;
 }
@@ -111,7 +181,7 @@ unsigned hp_rejoin(unsigned epoch,uint64_t due)
     unsigned i=cpu_id();
     struct hp_set *p=&sets[i];
     REQUIRE_LOCK(getCpuDatap()->cpu_number==i);
-    REQUIRE_LOCK(i && !getCpuDatap()->cpu_running && p->epoch==epoch && p->order==21);
+    REQUIRE_LOCK(i && !getCpuDatap()->cpu_running && p->epoch==epoch && complete_pair(p));
     empty_clock(i);
     REQUIRE_LOCK(!p->first.call.tc_queue && !p->second.call.tc_queue && !p->local.call.tc_queue);
     rtclock_timer_t *rt=&getCpuDatap()->rtclock_timer;
