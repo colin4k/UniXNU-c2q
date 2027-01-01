@@ -32,6 +32,8 @@ python3 qemu_check.py --bios-dir /usr/share/seabios
 
 可用 --efi 指定 QEMU_EFI.fd。脚本不挂载磁盘，不联网，收到完整诊断输出即终止虚拟机。仅私有镜像相关测试需额外准备 [本地固件](HARDWARE.md)。
 
+只做早期构建时，sh early/build.sh 在 out/manifest/early.json 写记录并在编译前核对上游：无参数生成 8 个普通镜像，只依赖早期源文件与早期记录，不依赖 ADT；`--upstream` 还要求有效的 sources 记录与 out/integration/mock.adt；`--xnu` 另外需要 sources 记录中的 bcopy.o 与 xnu_objects.py。sh build.sh 在测试前先发布 efi 记录。旧 out/ 没有 out/manifest/ 记录，升级后需按报错提示先重建一次。这些记录防止误混用旧产物，不防御同时伪造产物和记录；检查通过或 QEMU 通过都不代表完整内核、真机或 iOS 启动。记录格式、报错含义与各阶段重建顺序见 [XNU.md](XNU.md)。
+
 本地复测使用 QEMU 10.0.13 和 Debian EDK2 2025.02。结果如下，描述符个数会随固件变化。
 
 | 路径 | RAM | FDT 结果（起点、长度） | 其他输出 |
