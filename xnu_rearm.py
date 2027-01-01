@@ -1,0 +1,152 @@
+"""Verify WaitQ rearming, migration and IRQ delivery on paired CPUs."""
+from collections import Counter
+from itertools import zip_longest
+
+CYCLES = 8
+BEFORE_SWITCH,BLOCKED,AFTER_EXPIRY,OVERLAP = range(4)
+SYMBOLS = set("""
+    rearm_register rearm_block rearm_resume rearm_take rearm_deliver
+    rearm_claim rearm_event waitq_assert_wait64 waitq_thread_insert
+    schedule_call cancel_call thread_timer_expire clear_wait_internal
+    waitq_pull_thread_locked waitq_lock_wait waitq_thread_remove waitq_wakeup64_one
+    thread_go thread_unblock thread_setrun run_queue_enqueue run_queue_dequeue
+""".split())
+TIMES = ('start_a','due_a','irq_a','start_b','due_b','irq_b','event','old','expired','back')
+
+
+def fields(n,method,hz):
+    if n not in (2,4,8) or method not in ('hvc','smc') or hz not in (19200000,62500000):
+        raise ValueError('Invalid rearm profile')
+    data = dict(magic=0x4332515241520001,cpus=n,psci=range(2,0x80000000),cntfrq=hz,
+                cycles=CYCLES,tickets=6*CYCLES*(n//2))
+    for i in range(n):
+        visits = CYCLES+int(i%2==0)
+        values = dict(affinity=i,entry=2 if method=='smc' else 1,offline=int(i!=0),
+                      runs=visits,restored=visits,irq=2*CYCLES)
+        data.update({f'cpu{i}.{k}':v for k,v in values.items()})
+    for i in range(0,n,2):
+        for k in range(CYCLES):
+            row = dict(old_token=2*k+1,new_token=2*k+2)
+            row.update(dict.fromkeys(TIMES,range(1,1<<64)))
+            row['state'] = range(2,6)
+            data.update({f'cpu{i}.cycle{k}.{key}':v for key,v in row.items()})
+    data['end'] = 0x52415220454e4400
+    return data
+
+
+def verify(record,n,hz):
+    stats = Counter()
+    for i in range(0,n,2):
+        last = 0
+        for k in range(CYCLES):
+            label = f'cpu{i}.cycle{k}.'
+            start,due,irq,restart,limit,second,event,old,expired,back = (
+                record[label+name] for name in TIMES)
+            mode = k%4
+            state = record[label+'state']
+            if due-start!=hz//1000 or limit-restart!=2*(hz//1000):
+                raise ValueError(label+'timer interval')
+            if not last<=start<due<=irq<=event<=restart<limit<=second<=expired<=back:
+                raise ValueError(label+'migration or timer order')
+            # State is (active references before retirement << 1) | armed.
+            # The old reference can overlap the XNU callback's lock retry.
+            if state not in (2,4,5) or not restart<=old<=back:
+                raise ValueError(label+'stale reference')
+            if mode in (BEFORE_SWITCH,BLOCKED) and (old>second or state!=5):
+                raise ValueError(label+'new wait must remain armed')
+            if mode==AFTER_EXPIRY and (old<expired or state!=2):
+                raise ValueError(label+'completed timer')
+            if mode==OVERLAP:
+                if old<second:
+                    raise ValueError(label+'before IRQ dispatch')
+                stats[{5:'still_armed',4:'clearing',2:'retired'}[state]]+=1
+            last=back
+            stats['moves']+=2
+            stats['stale']+=1
+            stats['replays']+=2+2*int(k>0)
+    return stats
+
+
+IRQ = ['IRQ','receive_sgi']
+WAKE = ['thread_go','thread_unblock']
+PUBLISH = ['thread_setrun','run_queue_enqueue']
+RESUME = ['rearm_take','run_queue_dequeue','waitq_wakeup64_one','Switch_context','rearm_resume']
+COMMIT = ['Switch_context','rearm_block']
+OLD = IRQ+['rearm_deliver','rearm_deliver']
+CURRENT = ['rearm_deliver','thread_timer_expire','clear_wait_internal','waitq_pull_thread_locked',
+           'waitq_thread_remove',*WAKE,*PUBLISH,'rearm_deliver']
+
+
+def paths(k):
+    arm = ['rearm_register','waitq_assert_wait64','waitq_thread_insert','schedule_call']
+    if k:
+        arm.append('rearm_deliver')  # replay a token after slot reuse
+    a = arm+COMMIT+IRQ+['rearm_claim']+OLD+RESUME
+    b = IRQ+['rearm_event','waitq_wakeup64_one',*WAKE,'cancel_call']+PUBLISH+RESUME+arm+COMMIT+IRQ+['rearm_claim']+CURRENT
+    return a,b
+
+
+def verify_trace(record,n,trace):
+    actual = [[] for _ in range(n)]
+    positions = [[] for _ in range(n)]
+    retries = set()
+    for index,(i,name) in enumerate(trace):
+        if not 0<=i<n:
+            raise ValueError('unexpected CPU')
+        if name=='waitq_lock_wait':
+            # This branch is optional when another pair owns the FIFO.
+            # Keep its location so a callback observed mid-expiry must
+            # coincide with a real drop and reacquisition of the lock.
+            key = (i,len(actual[i]))
+            if n==2 or not i%2 or key in retries or not actual[i] or actual[i][-1]!='waitq_pull_thread_locked':
+                raise ValueError(f'CPU {i}: unexpected WaitQ retry')
+            retries.add(key)
+            continue
+        actual[i].append(name)
+        positions[i].append(index)
+    init = ['install_cpu','machine_load_context','idle']
+    begin = init+['Switch_context','relay','rearm_resume']
+    cycles = [paths(k) for k in range(CYCLES)]
+    for i in range(n):
+        expected = list(init if i%2 else begin)
+        for pair in cycles:
+            expected.extend(pair[i%2])
+        if not i%2:
+            expected.append('Switch_context')
+        for j,(want,got) in enumerate(zip_longest(expected,actual[i],fillvalue='<end>')):
+            if want!=got:
+                raise ValueError(f'CPU {i} call {j}: expected {want}, observed {got}')
+
+    for i in range(0,n,2):
+        a,b = len(begin),len(init)
+        for k,(owner,peer) in enumerate(cycles):
+            x = positions[i][a:a+len(owner)]
+            y = positions[i+1][b:b+len(peer)]
+            mode = k%4
+            claim = owner.index('rearm_claim')
+            old = claim+1
+            # The SGI must come from the CPU that claimed the old timer.
+            valid = x[claim]<y[0] and y[-1]<x[owner.index('rearm_take')]
+            if mode==BEFORE_SWITCH:
+                switch = peer.index('rearm_block')-1
+                valid &= y[switch-1]<x[old] and x[old+len(OLD)-1]<y[switch]
+            elif mode==BLOCKED:
+                block = peer.index('rearm_block')
+                valid &= y[block]<x[old] and x[old+len(OLD)-1]<y[block+1]
+            elif mode==AFTER_EXPIRY:
+                valid &= y[-1]<x[old]
+            else:
+                valid &= y[peer.index('rearm_claim')]<x[old]
+                state = record[f'cpu{i}.cycle{k}.state']
+                if state==5:
+                    valid &= x[old+2]<y[peer.index('clear_wait_internal')]
+                if state==4:
+                    removal = peer.index('waitq_thread_remove')
+                    valid &= (i+1,b+removal) in retries
+                    valid &= x[old+2]<y[removal] and x[old+3]>y[removal-1]
+                if state==2:
+                    valid &= x[old+3]>y[-2]
+            if not valid:
+                raise ValueError(f'CPU {i} cycle {k}: cross-CPU callback order')
+            a+=len(owner)
+            b+=len(peer)

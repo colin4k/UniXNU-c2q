@@ -98,18 +98,18 @@ def fifo_unit(wait):
     ]
 
 
-def smp_wait_unit(headers,wait,sched,timer,*,independent=False):
+def smp_wait_unit(headers,wait,sched,timer,*,adapter='smp_wait.c'):
     """Shared FIFO, with either a scheduler ticket or separate locks."""
     return [
         *headers,
         '#undef SCHED\n#define SCHED(name) name',
         *(['#define C2Q_INTERLOCK 1',(ROOT/'early/interlock_env.h').read_text()]
-          if independent else []),
+          if adapter!='smp_wait.c' else []),
         '#undef thread_lock_assert',
         '#define thread_lock_assert(t,...) check(locked_waiter==(t))',
         (ROOT/'early/waitq_env.h').read_text(),
         (ROOT/'early/deadline_env.h').read_text(),
-        (ROOT/('early/interlock.c' if independent else 'early/smp_wait.c')).read_text(),
+        (ROOT/'early'/adapter).read_text(),
         part(wait,'bool\nwaitq_wait_possible(', '__startup_func\nstatic void\nwaitq_bootstrap('),
         part(timer,'void\ntimer_start(', 'void\ntimer_stop('),
         part(sched,'void\ncheck_monotonic_time(', 'boolean_t\nthread_allowed_for_handoff('),
@@ -221,7 +221,8 @@ def compile_queue(src,work,compile_arm,kernel):
     (work/'migration.c').write_text('\n'.join(migration))
     timed = (src/'osfmk/kern/timer.c').read_text()
     (work/'smpwait.c').write_text('\n'.join(smp_wait_unit(headers,wait,sched,timed)))
-    (work/'interlock.c').write_text('\n'.join(smp_wait_unit(headers,wait,sched,timed,independent=True)))
+    for adapter in ('interlock.c','rearm.c'):
+        (work/adapter).write_text('\n'.join(smp_wait_unit(headers,wait,sched,timed,adapter=adapter)))
     switch = [
         '#define C2Q_CONTEXT_PROBE 1',
         *unit,
@@ -273,6 +274,7 @@ def compile_queue(src,work,compile_arm,kernel):
                                ('resident',work/'resident.c','c'),
                                ('callouts',work/'callouts.c','c'),
                                ('switchcalls',work/'switchcalls.c','c'),
+                               ('rearm',work/'rearm.c','c'),
                                ('interlock',work/'interlock.c','c'),
                                ('smpwait',work/'smpwait.c','c'),
                                ('migration',work/'migration.c','c'),
