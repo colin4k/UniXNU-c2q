@@ -2743,6 +2743,35 @@ class ManifestDirectoryScan(ManifestTestCase):
         for path in cache_dirs:
             path.chmod(0o755)
 
+    def test_nested_tree_inputs_are_recorded_and_recover(self):
+        depth = 60
+        for folder, leaf, stage, raw in (
+                ('early', 'nested.c', 'early', {'mode': 'xnu'}),
+                ('patches', 'nested.patch', 'sources',
+                 {'entry': True, 'source': 'vendored', 'xnu': False})):
+            with self.subTest(folder=folder):
+                root = Path(tempfile.mkdtemp(prefix='bm-nest-')).resolve()
+                self.addCleanup(shutil.rmtree, root, True)
+                shutil.copytree(template(), root, dirs_exist_ok=True)
+                deep_rel = folder + '/' + 'a/' * depth + leaf
+                make_deep_tree(root / folder, depth, leaf)
+                bm, built = make_records(root)
+                options = spec_normalize(stage, raw, promote=True)
+                outputs = spec_outputs(stage, options)
+                record = json.loads((root / 'out/manifest/sources.json').read_text())
+                self.assertIn(deep_rel, record['inputs'])
+                if folder == 'early':
+                    self.assertIn(deep_rel, bm.early_files(root))
+                else:
+                    self.assertIn(deep_rel, bm.source_files(root))
+                self.assertEqual(len(bm.require(outputs)), len(outputs))
+                bm.begin(stage, raw)
+                buffer = io.StringIO()
+                with contextlib.redirect_stdout(buffer):
+                    bm.finish(stage, outputs)
+                self.assertEqual(len(buffer.getvalue().splitlines()), len(outputs))
+                self.assertEqual(set(bm.require(outputs)), set(outputs))
+
     def test_deep_directory_scan_uses_explicit_stack(self):
         depth = 1010
         configs = (
@@ -2789,7 +2818,13 @@ class ManifestDirectoryScan(ManifestTestCase):
                     self.assertEqual(len(bm.require(targets)), 177)
                     if folder == 'early':
                         self.assertIn(deep_rel, bm.early_files(root))
-                    self.assertIn(deep_rel, bm.source_files(root))
+                        self.assertNotIn(deep_rel, bm.source_files(root))
+                    else:
+                        self.assertIn(deep_rel, bm.source_files(root))
+                    inputs = bm.expected_inputs('sources', spec_normalize(
+                        'sources', {'entry': True, 'source': 'vendored', 'xnu': False},
+                        promote=True), root)
+                    self.assertIn(deep_rel, inputs)
                     record = json.loads((root / 'out/manifest/sources.json').read_text())
                     self.assertIn(deep_rel, record['inputs'])
                     if stage == 'early':
