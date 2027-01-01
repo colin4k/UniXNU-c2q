@@ -18,6 +18,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parent
 MANIFEST_SOURCE = REPO / 'build_manifest.py'
+IS_ROOT = hasattr(os, 'geteuid') and os.geteuid() == 0
 
 EARLY_NAMES = (
     'build.sh chain_ipc.c chain_wait.c cold.S contention.c context.S context.c deadline.c '
@@ -269,7 +270,13 @@ def spec_token(value):
 
 
 def spec_valid_path(name):
-    if not isinstance(name, str) or not name or '\\' in name or '\0' in name:
+    if not isinstance(name, str) or not name or '\\' in name:
+        return False
+    try:
+        name.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    if any(ord(char) < 0x20 or 0x7f <= ord(char) <= 0x9f for char in name):
         return False
     if name.startswith('/') or re.match(r'^[A-Za-z]:', name):
         return False
@@ -828,6 +835,20 @@ class ManifestTestCase(unittest.TestCase):
         self.assertEqual(len(found), len(set(found)))
         return exc
 
+    def run_cli(self, root, *argv, env=None):
+        merged = dict(os.environ)
+        if env:
+            merged.update(env)
+        return subprocess.run([sys.executable, str(root / 'build_manifest.py'), *argv],
+                              cwd=root, env=merged, capture_output=True, text=True)
+
+    def fresh_records(self):
+        """Independent copy of the shared read-only five-stage fixture."""
+        root = Path(tempfile.mkdtemp(prefix='bm-fresh-')).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        shutil.copytree(records_template(), root, dirs_exist_ok=True)
+        return root, load_manifest(root)
+
 
 class ManifestInterface(ManifestTestCase):
     def test_require_is_read_only_and_path_free(self):
@@ -969,21 +990,26 @@ class ManifestInterface(ManifestTestCase):
         targets = complete_targets(self.bm)
         bm = self.bm
         counts = {'scans': {}, 'hash': {}}
-        original_rglob = Path.rglob
+        original_scandir = os.scandir
         original_hash = bm._hash_path
 
-        def rglob(self, pattern):
-            if self.parent == bm.ROOT and self.name in ('early', 'dts', 'patches'):
-                counts['scans'][self.name] = counts['scans'].get(self.name, 0) + 1
-            return original_rglob(self, pattern)
+        def scandir(path='.'):
+            try:
+                candidate = Path(path)
+            except TypeError:
+                candidate = None
+            if candidate is not None and candidate.parent == bm.ROOT and \
+                    candidate.name in ('early', 'dts', 'patches'):
+                counts['scans'][candidate.name] = counts['scans'].get(candidate.name, 0) + 1
+            return original_scandir(path)
 
         def hash_path(path):
             key = path.relative_to(self.root).as_posix()
             counts['hash'][key] = counts['hash'].get(key, 0) + 1
             return original_hash(path)
 
-        Path.rglob = rglob
-        self.addCleanup(setattr, Path, 'rglob', original_rglob)
+        self.bm.os.scandir = scandir
+        self.addCleanup(setattr, self.bm.os, 'scandir', original_scandir)
         bm._hash_path = hash_path
         try:
             bm.require(targets)
@@ -1012,7 +1038,7 @@ class ManifestInterface(ManifestTestCase):
             self.assertIn('out/integration/mock.adt', counts['hash'])
         finally:
             bm._hash_path = original_hash
-            Path.rglob = original_rglob
+            self.bm.os.scandir = original_scandir
 
     def test_option_normalization_matches_spec(self):
         bm = self.bm
@@ -2111,10 +2137,6 @@ class ManifestLifecycle(ManifestTestCase):
             rebuild_commands(self.bm, commands, 'vendored')
         self.assertEqual(set(self.bm.require(['out/virt/cold.elf'])), {'out/virt/cold.elf'})
 
-    def run_cli(self, root, *argv):
-        return subprocess.run([sys.executable, str(root / 'build_manifest.py'), *argv],
-                              cwd=root, env=dict(os.environ), capture_output=True, text=True)
-
     def test_record_filesystem_failures_are_build_refusals(self):
         # The record path is a directory: begin must refuse without a traceback.
         built = self.build_all()
@@ -2307,6 +2329,1254 @@ print('RESULT_JSON:' + json.dumps(result))
         self.assertEqual(result.returncode, 1)
         self.assertIn('invalid value outputs', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
+
+
+class ManifestDirectoryScan(ManifestTestCase):
+    """Directory enumeration is shared, explicit-stack and never silently skips."""
+
+    def assert_refusal(self, exc, header, lines, commands, forbidden=()):
+        self.assertEqual(str(exc), refusal_text(header, lines, commands))
+        for item in forbidden:
+            self.assertNotIn(item, str(exc))
+
+    @staticmethod
+    def cold_depends():
+        return ['cold: %s depends on stale sources' % path
+                for path in sorted([SPEC_ADT] + list(SPEC_O2))]
+
+    @staticmethod
+    def sim_shim():
+        return (
+            'import json, os\n'
+            '_real = os.scandir\n'
+            'blocked = set(json.loads(os.environ.get("SHIM_BLOCK", "[]")))\n'
+            'def scandir(path="."):\n'
+            '    if str(path) in blocked:\n'
+            '        raise PermissionError(13, "Permission denied", str(path))\n'
+            '    return _real(path)\n'
+            'os.scandir = scandir\n')
+
+    @unittest.skipIf(IS_ROOT, 'real permissions are not enforced for root')
+    def test_real_unlistable_directories_reject_every_stage_entry(self):
+        self.touch('early/hidden/new.c', b'hidden early source\n')
+        self.touch('patches/hidden/new.patch', b'hidden patch\n')
+        hidden_early = self.root / 'early/hidden'
+        hidden_patch = self.root / 'patches/hidden'
+        built = self.build_all()
+        targets = self.all_targets(built)
+        self.assertEqual(len(self.bm.require(targets)), 177)
+        early_digest = digest(b'hidden early source\n')[:12]
+        patch_digest = digest(b'hidden patch\n')[:12]
+
+        # E: a directory the process may enter but not list.
+        hidden_early.chmod(0o111)
+        self.addCleanup(hidden_early.chmod, 0o755)
+        self.assertEqual(set(self.bm.require([SPEC_EFI])), {SPEC_EFI})
+        self.assert_refusal(self.catch(['out/virt/virt.bin']), self.bm.RUN_HEADER,
+                            ['early: early/hidden unreadable'], ['sh early/build.sh'],
+                            [str(self.root)])
+        self.assert_refusal(self.catch([SPEC_ADT]), self.bm.RUN_HEADER,
+                            ['sources: early/hidden unreadable'],
+                            ['python3 diagnostic_sources.py'], [str(self.root)])
+        self.assert_refusal(self.catch(['out/virt/cold.elf']), self.bm.RUN_HEADER,
+                            ['sources: early/hidden unreadable',
+                             'cold: early/hidden unreadable'] + self.cold_depends(),
+                            ['python3 diagnostic_sources.py --entry',
+                             'python3 xnu_cold.py'], [str(self.root)])
+        with self.assertRaises(self.bm.StaleBuild) as caught:
+            self.begin('early', {'mode': 'none'})
+        self.assert_refusal(caught.exception, self.bm.BUILD_HEADER,
+                            ['early: early/hidden unreadable'], ['sh early/build.sh'],
+                            [str(self.root)])
+        self.assertFalse((self.root / 'out/manifest/early.pending.json').exists())
+        self.assertFalse(self.record_path('early').exists())
+        result = self.run_cli(self.root, 'begin', 'early')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            self.bm.BUILD_HEADER, ['early: early/hidden unreadable'],
+            ['sh early/build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+        hidden_early.chmod(0o755)
+        self.begin('early', {'mode': 'none'})
+        hidden_early.chmod(0o111)
+        outputs = spec_outputs('early', {'mode': 'none'})
+        with self.assertRaises(self.bm.StaleBuild) as caught:
+            self.bm.finish('early', outputs)
+        self.assert_refusal(caught.exception, self.bm.BUILD_HEADER,
+                            ['early: early/hidden unreadable',
+                             'early: early/hidden/new.c changed during build '
+                             '(recorded %s, found missing)' % early_digest],
+                            ['sh early/build.sh'], [str(self.root)])
+        self.assertFalse(self.record_path('early').exists())
+        self.assertFalse((self.root / 'out/manifest/early.pending.json').exists())
+        hidden_early.chmod(0o755)
+        result = self.run_cli(self.root, 'begin', 'early')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hidden_early.chmod(0o111)
+        result = self.run_cli(self.root, 'finish', 'early', *outputs)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            self.bm.BUILD_HEADER,
+            ['early: early/hidden unreadable',
+             'early: early/hidden/new.c changed during build '
+             '(recorded %s, found missing)' % early_digest],
+            ['sh early/build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+        hidden_early.chmod(0o755)
+
+        # S: the same directory failure is attributed to the sources stage.
+        self.build_all()
+        hidden_patch.chmod(0o111)
+        self.addCleanup(hidden_patch.chmod, 0o755)
+        self.assertEqual(set(self.bm.require([SPEC_EFI])), {SPEC_EFI})
+        self.assertEqual(set(self.bm.require(['out/virt/virt.bin'])),
+                         {'out/virt/virt.bin'})
+        self.assert_refusal(self.catch([SPEC_ADT]), self.bm.RUN_HEADER,
+                            ['sources: patches/hidden unreadable'],
+                            ['python3 diagnostic_sources.py'], [str(self.root)])
+        self.assert_refusal(self.catch(['out/virt/cold.elf']), self.bm.RUN_HEADER,
+                            ['sources: patches/hidden unreadable'] + self.cold_depends(),
+                            ['python3 diagnostic_sources.py --entry',
+                             'python3 xnu_cold.py'], [str(self.root)])
+        with self.assertRaises(self.bm.StaleBuild) as caught:
+            self.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
+        self.assert_refusal(caught.exception, self.bm.BUILD_HEADER,
+                            ['sources: patches/hidden unreadable'],
+                            ['python3 diagnostic_sources.py --entry'], [str(self.root)])
+        self.assertFalse((self.root / 'out/manifest/sources.pending.json').exists())
+        self.assertFalse(self.record_path('sources').exists())
+        result = self.run_cli(self.root, 'begin', 'sources', '--entry')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            self.bm.BUILD_HEADER, ['sources: patches/hidden unreadable'],
+            ['python3 diagnostic_sources.py --entry']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+        hidden_patch.chmod(0o755)
+        self.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
+        hidden_patch.chmod(0o111)
+        outputs = spec_outputs('sources', spec_normalize(
+            'sources', {'entry': True, 'source': 'vendored', 'xnu': False}, promote=True))
+        with self.assertRaises(self.bm.StaleBuild) as caught:
+            self.bm.finish('sources', outputs)
+        self.assert_refusal(caught.exception, self.bm.BUILD_HEADER,
+                            ['sources: patches/hidden unreadable',
+                             'sources: patches/hidden/new.patch changed during build '
+                             '(recorded %s, found missing)' % patch_digest],
+                            ['python3 diagnostic_sources.py --entry'], [str(self.root)])
+        self.assertFalse(self.record_path('sources').exists())
+        self.assertFalse((self.root / 'out/manifest/sources.pending.json').exists())
+        hidden_patch.chmod(0o755)
+        result = self.run_cli(self.root, 'begin', 'sources', '--entry')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hidden_patch.chmod(0o111)
+        result = self.run_cli(self.root, 'finish', 'sources', *outputs)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            self.bm.BUILD_HEADER,
+            ['sources: patches/hidden unreadable',
+             'sources: patches/hidden/new.patch changed during build '
+             '(recorded %s, found missing)' % patch_digest],
+            ['python3 diagnostic_sources.py --entry']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+        hidden_patch.chmod(0o755)
+
+        # A zero-permission directory cannot be listed even when it is empty.
+        self.build_all()
+        zero = self.root / 'early/hidden0'
+        zero.mkdir()
+        zero.chmod(0o000)
+        self.addCleanup(zero.chmod, 0o700)
+        self.assert_refusal(self.catch(['out/virt/virt.bin']), self.bm.RUN_HEADER,
+                            ['early: early/hidden0 unreadable'], ['sh early/build.sh'],
+                            [str(self.root)])
+        result = self.run_cli(self.root, 'begin', 'early')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, refusal_text(
+            self.bm.BUILD_HEADER, ['early: early/hidden0 unreadable'],
+            ['sh early/build.sh']) + '\n')
+        zero.chmod(0o755)
+        dts_zero = self.root / 'dts/hidden0'
+        dts_zero.mkdir()
+        (dts_zero / 'extra.dts').write_bytes(b'hidden dts\n')
+        dts_zero.chmod(0o000)
+        self.addCleanup(dts_zero.chmod, 0o700)
+        self.assert_refusal(self.catch([SPEC_ADT]), self.bm.RUN_HEADER,
+                            ['sources: dts/hidden0 unreadable'],
+                            ['python3 diagnostic_sources.py'], [str(self.root)])
+        result = self.run_cli(self.root, 'begin', 'sources', '--entry')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, refusal_text(
+            self.bm.BUILD_HEADER, ['sources: dts/hidden0 unreadable'],
+            ['python3 diagnostic_sources.py --entry']) + '\n')
+        dts_zero.chmod(0o755)
+
+        # The scanned base directory itself cannot be listed.
+        self.build_all()
+        base = self.root / 'early'
+        base.chmod(0o111)
+        self.addCleanup(base.chmod, 0o755)
+        self.assert_refusal(self.catch(['out/virt/virt.bin']), self.bm.RUN_HEADER,
+                            ['early: early unreadable'], ['sh early/build.sh'],
+                            [str(self.root)])
+        result = self.run_cli(self.root, 'begin', 'early')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, refusal_text(
+            self.bm.BUILD_HEADER, ['early: early unreadable'],
+            ['sh early/build.sh']) + '\n')
+        base.chmod(0o755)
+        patches = self.root / 'patches'
+        patches.chmod(0o111)
+        self.addCleanup(patches.chmod, 0o755)
+        self.assert_refusal(self.catch([SPEC_ADT]), self.bm.RUN_HEADER,
+                            ['sources: patches unreadable'],
+                            ['python3 diagnostic_sources.py'], [str(self.root)])
+        result = self.run_cli(self.root, 'begin', 'sources', '--entry')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, refusal_text(
+            self.bm.BUILD_HEADER, ['sources: patches unreadable'],
+            ['python3 diagnostic_sources.py --entry']) + '\n')
+        patches.chmod(0o755)
+
+    def simulated_root(self):
+        root, _bm = self.fresh_records()
+        self.touch_in(root, 'early/hidden/new.c', b'hidden early source\n')
+        self.touch_in(root, 'patches/hidden/new.patch', b'hidden patch\n')
+        make_records(root)
+        return root, load_manifest(root)
+
+    def test_simulated_unlistable_directories_without_real_permissions(self):
+        shim = Path(tempfile.mkdtemp(prefix='bm-sim-')).resolve()
+        self.addCleanup(shutil.rmtree, shim, True)
+        (shim / 'sitecustomize.py').write_text(self.sim_shim())
+        real_scandir = os.scandir
+        early_digest = digest(b'hidden early source\n')[:12]
+        patch_digest = digest(b'hidden patch\n')[:12]
+
+        def library_block(blocked_path):
+            state = {blocked_path}
+
+            def denied(path='.'):
+                if str(path) in state:
+                    raise PermissionError(13, 'Permission denied', str(path))
+                return real_scandir(path)
+            return denied
+
+        root, bm = self.simulated_root()
+        os.scandir = library_block(str(root / 'early/hidden'))
+        try:
+            self.assert_refusal(catch_stale(bm, ['out/virt/virt.bin']), bm.RUN_HEADER,
+                                ['early: early/hidden unreadable'], ['sh early/build.sh'],
+                                [str(root)])
+            self.assert_refusal(catch_stale(bm, [SPEC_ADT]), bm.RUN_HEADER,
+                                ['sources: early/hidden unreadable'],
+                                ['python3 diagnostic_sources.py'], [str(root)])
+            with self.assertRaises(bm.StaleBuild) as caught:
+                bm.begin('early', {'mode': 'none'})
+            self.assert_refusal(caught.exception, bm.BUILD_HEADER,
+                                ['early: early/hidden unreadable'], ['sh early/build.sh'],
+                                [str(root)])
+            self.assertFalse((root / 'out/manifest/early.pending.json').exists())
+            self.assertFalse((root / 'out/manifest/early.json').exists())
+        finally:
+            os.scandir = real_scandir
+        env = {'PYTHONPATH': str(shim),
+               'SHIM_BLOCK': json.dumps([str(root / 'early/hidden')])}
+        result = self.run_cli(root, 'begin', 'early', env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER, ['early: early/hidden unreadable'],
+            ['sh early/build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(root), result.stderr)
+
+        root, bm = self.simulated_root()
+        os.scandir = library_block(str(root / 'patches/hidden'))
+        try:
+            self.assertEqual(set(bm.require(['out/virt/virt.bin'])),
+                             {'out/virt/virt.bin'})
+            self.assertEqual(set(bm.require([SPEC_EFI])), {SPEC_EFI})
+            self.assert_refusal(catch_stale(bm, [SPEC_ADT]), bm.RUN_HEADER,
+                                ['sources: patches/hidden unreadable'],
+                                ['python3 diagnostic_sources.py'], [str(root)])
+            with self.assertRaises(bm.StaleBuild) as caught:
+                bm.begin('sources', {'entry': False, 'source': 'vendored', 'xnu': False})
+            self.assert_refusal(caught.exception, bm.BUILD_HEADER,
+                                ['sources: patches/hidden unreadable'],
+                                ['python3 diagnostic_sources.py'], [str(root)])
+            self.assertFalse((root / 'out/manifest/sources.pending.json').exists())
+            self.assertFalse((root / 'out/manifest/sources.json').exists())
+        finally:
+            os.scandir = real_scandir
+        env = {'PYTHONPATH': str(shim),
+               'SHIM_BLOCK': json.dumps([str(root / 'patches/hidden')])}
+        result = self.run_cli(root, 'begin', 'sources', '--entry', env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER, ['sources: patches/hidden unreadable'],
+            ['python3 diagnostic_sources.py --entry']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(root), result.stderr)
+
+        root, bm = self.simulated_root()
+        bm.begin('early', {'mode': 'none'})
+        os.scandir = library_block(str(root / 'early/hidden'))
+        try:
+            with self.assertRaises(bm.StaleBuild) as caught:
+                bm.finish('early', spec_outputs('early', {'mode': 'none'}))
+        finally:
+            os.scandir = real_scandir
+        self.assert_refusal(caught.exception, bm.BUILD_HEADER,
+                            ['early: early/hidden unreadable',
+                             'early: early/hidden/new.c changed during build '
+                             '(recorded %s, found missing)' % early_digest],
+                            ['sh early/build.sh'], [str(root)])
+        result = self.run_cli(root, 'begin', 'early',
+                              env={'PYTHONPATH': str(shim), 'SHIM_BLOCK': '[]'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = {'PYTHONPATH': str(shim),
+               'SHIM_BLOCK': json.dumps([str(root / 'early/hidden')])}
+        result = self.run_cli(root, 'finish', 'early',
+                              *spec_outputs('early', {'mode': 'none'}), env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER,
+            ['early: early/hidden unreadable',
+             'early: early/hidden/new.c changed during build '
+             '(recorded %s, found missing)' % early_digest],
+            ['sh early/build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(root), result.stderr)
+
+        root, bm = self.simulated_root()
+        outputs = spec_outputs('sources', spec_normalize(
+            'sources', {'entry': True, 'source': 'vendored', 'xnu': False}, promote=True))
+        bm.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
+        os.scandir = library_block(str(root / 'patches/hidden'))
+        try:
+            with self.assertRaises(bm.StaleBuild) as caught:
+                bm.finish('sources', outputs)
+        finally:
+            os.scandir = real_scandir
+        self.assert_refusal(caught.exception, bm.BUILD_HEADER,
+                            ['sources: patches/hidden unreadable',
+                             'sources: patches/hidden/new.patch changed during build '
+                             '(recorded %s, found missing)' % patch_digest],
+                            ['python3 diagnostic_sources.py --entry'], [str(root)])
+        result = self.run_cli(root, 'begin', 'sources', '--entry',
+                              env={'PYTHONPATH': str(shim), 'SHIM_BLOCK': '[]'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = {'PYTHONPATH': str(shim),
+               'SHIM_BLOCK': json.dumps([str(root / 'patches/hidden')])}
+        result = self.run_cli(root, 'finish', 'sources', *outputs, env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER,
+            ['sources: patches/hidden unreadable',
+             'sources: patches/hidden/new.patch changed during build '
+             '(recorded %s, found missing)' % patch_digest],
+            ['python3 diagnostic_sources.py --entry']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(root), result.stderr)
+
+    def test_cache_directories_are_pruned_before_enumeration(self):
+        root, bm = self.fresh_records()
+        for rel in ('early/__pycache__/cached.c', 'early/nested/__pycache__/cached.c',
+                    'patches/__pycache__/cached.patch'):
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b'cache')
+        targets = spec_complete_targets()
+        # Records were published without cache entries, so acceptance proves the
+        # cache directories were pruned rather than listed.
+        self.assertEqual(set(bm.require(targets)), set(targets))
+        self.assertEqual(len(bm.early_files(root)), 95)
+        self.assertTrue(all('__pycache__' not in rel for rel in bm.source_files(root)))
+        real_scandir = os.scandir
+        probed = []
+
+        def spy(path='.'):
+            probed.append(str(path))
+            return real_scandir(path)
+
+        os.scandir = spy
+        try:
+            self.assertEqual(len(bm.require(targets)), 177)
+        finally:
+            os.scandir = real_scandir
+        self.assertFalse(any(path.endswith('__pycache__') or '/__pycache__/' in path
+                             for path in probed), probed[:5])
+        cache_dirs = (root / 'early/__pycache__', root / 'early/nested/__pycache__',
+                      root / 'patches/__pycache__')
+        for path in cache_dirs:
+            path.chmod(0o000)
+            self.addCleanup(path.chmod, 0o755)
+        self.assertEqual(set(bm.require(targets)), set(targets))
+        result = self.run_cli(root, 'begin', 'early', '--xnu')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        early_outputs = spec_outputs('early', {'mode': 'xnu'})
+        result = self.run_cli(root, 'finish', 'early', *early_outputs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_cli(root, 'begin', 'sources', '--entry')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source_outputs = spec_outputs('sources', spec_normalize(
+            'sources', {'entry': True, 'source': 'vendored', 'xnu': False}, promote=True))
+        result = self.run_cli(root, 'finish', 'sources', *source_outputs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for stage in ('early', 'sources'):
+            record = json.loads(
+                (root / ('out/manifest/%s.json' % stage)).read_text())
+            for rel in record['inputs']:
+                self.assertNotIn('__pycache__', rel)
+        self.assertEqual(set(bm.require(targets)), set(targets))
+        for path in cache_dirs:
+            path.chmod(0o755)
+
+    def test_deep_directory_scan_uses_explicit_stack(self):
+        depth = 1010
+        configs = (
+            ('early', 'deep.c', 'early', {'mode': 'xnu'}, ['--xnu'],
+             ['python3 diagnostic_sources.py --xnu', 'sh early/build.sh --xnu'],
+             ['early: out/integration/mock.adt depends on stale sources',
+              'early: out/xnu-objects/bcopy.o depends on stale sources']),
+            ('patches', 'deep.patch', 'sources',
+             {'entry': True, 'source': 'vendored', 'xnu': False}, ['--entry'],
+             ['python3 diagnostic_sources.py --entry'], []),
+        )
+        for folder, leaf, stage, raw, flags, commands, extra in configs:
+            with self.subTest(folder=folder):
+                options = spec_normalize(stage, raw, promote=True)
+                outputs = spec_outputs(stage, options)
+                deep_rel = folder + '/' + 'a/' * depth + leaf
+                chain_rel = folder + '/' + 'a/' * depth
+                deep_pattern = folder + r'/(?:a/)*a'
+                prefixes = ['sources', 'early'] if folder == 'early' else ['sources']
+
+                def make_root():
+                    root = Path(tempfile.mkdtemp(prefix='bm-deep-')).resolve()
+                    self.addCleanup(shutil.rmtree, root, True)
+                    shutil.copytree(template(), root, dirs_exist_ok=True)
+                    self.addCleanup(remove_deep_tree, root / folder, depth)
+                    return root
+
+                def stderr_pattern(header):
+                    body = ['  %s: %s unreadable' % (prefix, deep_pattern)
+                            for prefix in prefixes] + ['  ' + line for line in extra]
+                    body.append(SPEC_REBUILD_HEADER)
+                    body.extend('  ' + command for command in commands)
+                    return '^' + re.escape(header) + '\n' + '\n'.join(body) + '\n$'
+
+                root = make_root()
+                bm = load_manifest(root)
+                limit = os.pathconf(root, 'PC_PATH_MAX') if hasattr(os, 'pathconf') \
+                    else 65536
+                reachable = len(str(root / chain_rel)) + len(leaf) + 2 < limit
+                if reachable:
+                    make_deep_tree(root / folder, depth, leaf)
+                    bm, built = make_records(root)
+                    targets = complete_targets(bm)
+                    self.assertEqual(len(bm.require(targets)), 177)
+                    if folder == 'early':
+                        self.assertIn(deep_rel, bm.early_files(root))
+                    self.assertIn(deep_rel, bm.source_files(root))
+                    record = json.loads((root / 'out/manifest/sources.json').read_text())
+                    self.assertIn(deep_rel, record['inputs'])
+                    if stage == 'early':
+                        record = json.loads((root / 'out/manifest/early.json').read_text())
+                        self.assertIn(deep_rel, record['inputs'])
+                    bm.begin(stage, raw)
+                    buffer = io.StringIO()
+                    with contextlib.redirect_stdout(buffer):
+                        bm.finish(stage, outputs)
+                    self.assertEqual(len(buffer.getvalue().splitlines()), len(outputs))
+                    self.assertEqual(set(bm.require(outputs)), set(outputs))
+                    result = self.run_cli(root, 'begin', stage, *flags)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    result = self.run_cli(root, 'finish', stage, *outputs)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(result.stdout.splitlines()), len(outputs))
+                else:
+                    make_records(root)
+                    bm.begin(stage, raw)
+                    make_deep_tree(root / folder, depth, leaf)
+                    with self.assertRaises(bm.StaleBuild) as caught:
+                        bm.finish(stage, outputs)
+                    message = str(caught.exception)
+                    self.assertTrue(message.startswith(bm.BUILD_HEADER), message)
+                    lines = problem_lines(caught.exception)
+                    self.assertEqual(len(lines), len(prefixes) + len(extra), lines[:2])
+                    for index, prefix in enumerate(prefixes):
+                        self.assertRegex(lines[index],
+                                         r'^%s: %s unreadable$' % (prefix, deep_pattern))
+                    self.assertEqual(lines[len(prefixes):], extra)
+                    self.assertEqual(command_lines(caught.exception), commands)
+                    self.assertNotIn(str(root), message)
+                    self.assertFalse((root / 'out/manifest' / (stage + '.json')).exists())
+                    result = self.run_cli(root, 'begin', stage, *flags)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, '')
+                    self.assertEqual(result.stderr.count(bm.BUILD_HEADER), 1)
+                    self.assertRegex(result.stderr, stderr_pattern(bm.BUILD_HEADER))
+                    self.assertNotIn('Traceback', result.stderr)
+                    self.assertNotIn(str(root), result.stderr)
+                    cli_root = make_root()
+                    cli_bm = make_records(cli_root)[0]
+                    result = self.run_cli(cli_root, 'begin', stage, *flags)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    make_deep_tree(cli_root / folder, depth, leaf)
+                    result = self.run_cli(cli_root, 'finish', stage, *outputs)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, '')
+                    self.assertEqual(result.stderr.count(cli_bm.BUILD_HEADER), 1)
+                    self.assertRegex(result.stderr, stderr_pattern(cli_bm.BUILD_HEADER))
+                    self.assertNotIn('Traceback', result.stderr)
+                    self.assertNotIn(str(cli_root), result.stderr)
+                    self.assertNotIn('RecursionError', result.stderr)
+
+    @staticmethod
+    def touch_in(root, rel, data):
+        target = Path(root) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
+
+
+
+class ManifestDiagnostics(ManifestTestCase):
+    """External text passes one check before it can appear in a diagnostic."""
+
+    def assert_diagnostic(self, exc, header, lines, commands, forbidden=()):
+        self.assertEqual(str(exc), refusal_text(header, lines, commands))
+        for item in forbidden:
+            self.assertNotIn(item, str(exc))
+
+    def test_record_and_pending_text_is_checked_before_diagnostics(self):
+        root, bm = self.fresh_records()
+        unsafe = 'early/ok\n' + str(root) + '/leak'
+        root_text = str(root)
+        record_path = root / 'out/manifest/sources.json'
+        original = record_path.read_text()
+
+        def mutate(mutator):
+            data = json.loads(original)
+            mutator(data)
+            return json.dumps(data, indent=2, sort_keys=True) + '\n'
+
+        record_cases = [
+            ('inputs key newline',
+             mutate(lambda r, k=unsafe: r['inputs'].__setitem__(k, '0' * 64)),
+             'invalid value inputs'),
+            ('inputs key absolute',
+             mutate(lambda r, k=root_text + '/leak.c': r['inputs'].__setitem__(k, '0' * 64)),
+             'invalid value inputs'),
+            ('inputs key parent',
+             mutate(lambda r: r['inputs'].__setitem__('early/../escape.c', '0' * 64)),
+             'invalid value inputs'),
+            ('inputs key surrogate',
+             mutate(lambda r: r['inputs'].__setitem__('\ud800', '0' * 64)),
+             'invalid value inputs'),
+            ('inputs key control',
+             mutate(lambda r: r['inputs'].__setitem__('early/bad\x01.c', '0' * 64)),
+             'invalid value inputs'),
+            ('inputs value newline',
+             mutate(lambda r, k=unsafe: r['inputs'].__setitem__('board.toml', k)),
+             'invalid value inputs'),
+            ('inputs value absolute',
+             mutate(lambda r, k=root_text + '/leak': r['inputs'].__setitem__('board.toml', k)),
+             'invalid value inputs'),
+            ('outputs key newline',
+             mutate(lambda r, k=unsafe: r['outputs'].__setitem__(k, '0' * 64)),
+             'invalid value outputs'),
+            ('outputs key absolute',
+             mutate(lambda r, k=root_text + '/leak.o': r['outputs'].__setitem__(k, '0' * 64)),
+             'invalid value outputs'),
+            ('outputs value newline',
+             mutate(lambda r, k=unsafe: r['outputs'].__setitem__(SPEC_ADT, k)),
+             'invalid value outputs'),
+            ('outputs value absolute',
+             mutate(lambda r, k=root_text + '/fake': r['outputs'].__setitem__(SPEC_ADT, k)),
+             'invalid value outputs'),
+            ('options key newline',
+             mutate(lambda r, k=unsafe: r['options'].__setitem__(k, True)),
+             'unexpected key options'),
+            ('options value newline',
+             mutate(lambda r, k=unsafe: r['options'].__setitem__('source', k)),
+             'invalid value options'),
+            ('options value absolute',
+             mutate(lambda r, k=root_text + '/leak': r['options'].__setitem__('source', k)),
+             'invalid value options'),
+            ('options not object',
+             mutate(lambda r, k=unsafe: r.__setitem__('options', [k])),
+             'invalid value options'),
+            ('stage value newline',
+             mutate(lambda r, k=unsafe: r.__setitem__('stage', k)),
+             'stage mismatch (expected sources, found <invalid>)'),
+            ('stage value absolute',
+             mutate(lambda r, k=root_text + '/leak': r.__setitem__('stage', k)),
+             'stage mismatch (expected sources, found <invalid>)'),
+            ('stage value list',
+             mutate(lambda r, k=unsafe: r.__setitem__('stage', [k])),
+             'invalid value stage'),
+            ('schema value newline',
+             mutate(lambda r, k=unsafe: r.__setitem__('schema_version', k)),
+             'invalid value schema_version'),
+            ('kind key newline',
+             mutate(lambda r, k=unsafe: r.__setitem__(k, 'x')),
+             'unexpected key <invalid>'),
+            ('kind field newline value',
+             mutate(lambda r, k=unsafe: r.__setitem__('kind', k)),
+             'unexpected key kind'),
+            ('inputs not object',
+             mutate(lambda r, k=unsafe: r.__setitem__('inputs', [k])),
+             'invalid value inputs'),
+            ('outputs not object',
+             mutate(lambda r, k=unsafe: r.__setitem__('outputs', {k: 1})),
+             'invalid value outputs'),
+        ]
+        forbidden = (unsafe, root_text, '/leak', 'escape.c', '\ud800', '\x01')
+        for name, text, reason in record_cases:
+            with self.subTest(library=name):
+                record_path.write_text(text)
+                exc = catch_stale(bm, [SPEC_ADT])
+                self.assert_diagnostic(exc, bm.RUN_HEADER,
+                                       ['sources: out/manifest/sources.json ' + reason],
+                                       ['python3 diagnostic_sources.py'], forbidden)
+        for name, text, reason in record_cases:
+            with self.subTest(cli=name):
+                record_path.write_text(text)
+                result = self.run_cli(root, 'begin', 'early', '--xnu')
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr, refusal_text(
+                    bm.BUILD_HEADER,
+                    ['sources: out/manifest/sources.json ' + reason,
+                     'early: out/integration/mock.adt depends on stale sources',
+                     'early: out/xnu-objects/bcopy.o depends on stale sources'],
+                    ['python3 diagnostic_sources.py --xnu',
+                     'sh early/build.sh --xnu']) + '\n')
+                self.assertNotIn('Traceback', result.stderr)
+                for item in forbidden:
+                    self.assertNotIn(item, result.stderr)
+        record_path.write_text(original)
+
+        pending_path = root / 'out/manifest/efi.pending.json'
+        pending_cases = [
+            ('inputs key newline',
+             lambda d, k=unsafe: d['inputs'].__setitem__(k, '0' * 64),
+             'invalid value inputs'),
+            ('inputs key absolute',
+             lambda d, k=root_text + '/leak.c': d['inputs'].__setitem__(k, '0' * 64),
+             'invalid value inputs'),
+            ('inputs key parent',
+             lambda d: d['inputs'].__setitem__('early/../escape.c', '0' * 64),
+             'invalid value inputs'),
+            ('inputs key surrogate',
+             lambda d: d['inputs'].__setitem__('\ud800', '0' * 64),
+             'invalid value inputs'),
+            ('inputs key control',
+             lambda d: d['inputs'].__setitem__('early/bad\x01.c', '0' * 64),
+             'invalid value inputs'),
+            ('inputs value newline',
+             lambda d, k=unsafe: d['inputs'].__setitem__('probe.zig', k),
+             'invalid value inputs'),
+            ('inputs value absolute',
+             lambda d, k=root_text + '/leak': d['inputs'].__setitem__('probe.zig', k),
+             'invalid value inputs'),
+            ('options key newline',
+             lambda d, k=unsafe: d.__setitem__('options', {k: True}),
+             'unexpected key options'),
+            ('options not object',
+             lambda d, k=unsafe: d.__setitem__('options', [k]),
+             'invalid value options'),
+            ('stage value newline',
+             lambda d, k=unsafe: d.__setitem__('stage', k),
+             'stage mismatch (expected efi, found <invalid>)'),
+            ('stage value absolute',
+             lambda d, k=root_text + '/leak': d.__setitem__('stage', k),
+             'stage mismatch (expected efi, found <invalid>)'),
+            ('schema value newline',
+             lambda d, k=unsafe: d.__setitem__('schema_version', k),
+             'invalid value schema_version'),
+            ('extra key newline',
+             lambda d, k=unsafe: d.__setitem__(k, 'x'),
+             'unexpected key <invalid>'),
+            ('kind field newline value',
+             lambda d, k=unsafe: d.__setitem__('kind', k),
+             'unexpected key kind'),
+            ('inputs not object',
+             lambda d, k=unsafe: d.__setitem__('inputs', [k]),
+             'invalid value inputs'),
+        ]
+        for name, damage, reason in pending_cases:
+            with self.subTest(library_pending=name):
+                bm.begin('efi', {})
+                data = json.loads(pending_path.read_text())
+                damage(data)
+                pending_path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+                with self.assertRaises(bm.StaleBuild) as caught:
+                    bm.finish('efi', [SPEC_EFI])
+                self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
+                                       ['efi: out/manifest/efi.json ' + reason],
+                                       ['sh build.sh'], forbidden)
+                self.assertFalse((root / 'out/manifest/efi.json').exists())
+                self.assertFalse(pending_path.exists())
+            with self.subTest(cli_pending=name):
+                bm.begin('efi', {})
+                data = json.loads(pending_path.read_text())
+                damage(data)
+                pending_path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+                result = self.run_cli(root, 'finish', 'efi', SPEC_EFI)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr, refusal_text(
+                    bm.BUILD_HEADER, ['efi: out/manifest/efi.json ' + reason],
+                    ['sh build.sh']) + '\n')
+                self.assertNotIn('Traceback', result.stderr)
+                for item in forbidden:
+                    self.assertNotIn(item, result.stderr)
+
+        for name, value in (('newline', unsafe), ('absolute', root_text + '/leak')):
+            with self.subTest(early_pending_options=name):
+                outputs = spec_outputs('early', {'mode': 'none'})
+                bm.begin('early', {'mode': 'none'})
+                early_pending = root / 'out/manifest/early.pending.json'
+                data = json.loads(early_pending.read_text())
+                data['options'] = {'mode': value}
+                early_pending.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+                with self.assertRaises(bm.StaleBuild) as caught:
+                    bm.finish('early', outputs)
+                self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
+                                       ['early: out/manifest/early.json invalid value options'],
+                                       ['sh early/build.sh'], forbidden)
+                bm.begin('early', {'mode': 'none'})
+                data = json.loads(early_pending.read_text())
+                data['options'] = {'mode': value}
+                early_pending.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+                result = self.run_cli(root, 'finish', 'early', *outputs)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr, refusal_text(
+                    bm.BUILD_HEADER,
+                    ['early: out/manifest/early.json invalid value options'],
+                    ['sh early/build.sh']) + '\n')
+                self.assertNotIn('Traceback', result.stderr)
+                for item in forbidden:
+                    self.assertNotIn(item, result.stderr)
+
+    def test_cli_arguments_scan_text_and_manifest_output_never_echo_unsafe_text(self):
+        root, bm = self.fresh_records()
+        unsafe = 'early/ok\n' + str(root) + '/leak'
+        root_text = str(root)
+        bm.begin('efi', {})
+        result = self.run_cli(root, 'finish', 'efi', unsafe)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER,
+            ['efi: out/manifest/efi.json invalid value outputs',
+             'efi: out/manifest/efi.json missing key outputs'],
+            ['sh build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(unsafe, result.stderr)
+        self.assertNotIn(root_text, result.stderr)
+        for argv, message in (
+                (('begin', 'sources', '--entry', unsafe), 'Unknown option <invalid>\n'),
+                (('begin', unsafe), 'Unknown build stage: <invalid>\n'),
+                (('begin', 'early', unsafe), 'Invalid early options\n')):
+            with self.subTest(argv=argv[:2]):
+                result = self.run_cli(root, *argv)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr, message)
+                self.assertNotIn(unsafe, result.stderr)
+                self.assertNotIn(root_text, result.stderr)
+        for value in (unsafe, root_text + '/leak', 'early/../leak', '\ud800'):
+            with self.subTest(value=value[:8]):
+                with self.assertRaises(ValueError) as caught:
+                    bm.require([value])
+                self.assertEqual(str(caught.exception), 'Invalid manifest target')
+        with self.assertRaises(ValueError) as caught:
+            bm.begin('early', {'mode': unsafe})
+        self.assertEqual(str(caught.exception), 'Invalid manifest option mode')
+        with self.assertRaises(ValueError) as caught:
+            bm.begin('early', {'mode': 'none', 'extra': unsafe})
+        self.assertEqual(str(caught.exception), 'Invalid manifest option keys')
+
+        # Scanned names are validated before they can become keys or diagnostics.
+        (root / 'early/bad\nname.c').write_bytes(b'x')
+        (root / 'early/sub\nname').mkdir()
+        (root / 'early/sub\nname/inner.c').write_bytes(b'x')
+        self.assertEqual(len(bm.early_files(root)), 95)
+        self.assert_diagnostic(catch_stale(bm, ['out/virt/virt.bin']), bm.RUN_HEADER,
+                               ['early: out/manifest/early.json invalid value inputs'],
+                               ['sh early/build.sh'],
+                               (root_text, 'bad\nname', 'sub\nname'))
+        with self.assertRaises(bm.StaleBuild) as caught:
+            bm.begin('early', {'mode': 'none'})
+        self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
+                               ['early: out/manifest/early.json invalid value inputs'],
+                               ['sh early/build.sh'],
+                               (root_text, 'bad\nname', 'sub\nname'))
+        self.assertFalse((root / 'out/manifest/early.pending.json').exists())
+        self.assertFalse((root / 'out/manifest/early.json').exists())
+        result = self.run_cli(root, 'begin', 'early')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+            ['sh early/build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(root_text, result.stderr)
+        self.assertNotIn('bad\nname', result.stderr)
+        (root / 'early/bad\nname.c').unlink()
+        (root / 'early/sub\nname/inner.c').unlink()
+        (root / 'early/sub\nname').rmdir()
+
+        (root / 'patches/x\nname.patch').write_bytes(b'x')
+        (root / 'dts/sub\nname').mkdir()
+        (root / 'dts/sub\nname/x.dts').write_bytes(b'x')
+        self.assertTrue(all('name' not in rel for rel in bm.source_files(root)))
+        self.assert_diagnostic(catch_stale(bm, [SPEC_ADT]), bm.RUN_HEADER,
+                               ['sources: out/manifest/sources.json invalid value inputs'],
+                               ['python3 diagnostic_sources.py'],
+                               (root_text, 'x\nname', 'sub\nname'))
+        with self.assertRaises(bm.StaleBuild) as caught:
+            bm.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
+        self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
+                               ['sources: out/manifest/sources.json invalid value inputs'],
+                               ['python3 diagnostic_sources.py --entry'],
+                               (root_text, 'x\nname', 'sub\nname'))
+        self.assertFalse((root / 'out/manifest/sources.pending.json').exists())
+        result = self.run_cli(root, 'begin', 'sources', '--entry')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER,
+            ['sources: out/manifest/sources.json invalid value inputs'],
+            ['python3 diagnostic_sources.py --entry']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(root_text, result.stderr)
+        (root / 'patches/x\nname.patch').unlink()
+        (root / 'dts/sub\nname/x.dts').unlink()
+        (root / 'dts/sub\nname').rmdir()
+
+        # A name that appears during the build is refused before any record or
+        # manifest line is written.
+        bm.begin('sources', {'entry': True, 'source': 'vendored', 'xnu': False})
+        (root / 'patches/late\nname.patch').write_bytes(b'x')
+        outputs = spec_outputs('sources', spec_normalize(
+            'sources', {'entry': True, 'source': 'vendored', 'xnu': False}, promote=True))
+        buffer = io.StringIO()
+        with self.assertRaises(bm.StaleBuild) as caught:
+            with contextlib.redirect_stdout(buffer):
+                bm.finish('sources', outputs)
+        self.assertEqual(buffer.getvalue(), '')
+        self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
+                               ['sources: out/manifest/sources.json invalid value inputs'],
+                               ['python3 diagnostic_sources.py --entry'],
+                               (root_text, 'late\nname'))
+        self.assertFalse((root / 'out/manifest/sources.json').exists())
+        self.assertFalse((root / 'out/manifest/sources.pending.json').exists())
+        (root / 'patches/late\nname.patch').unlink()
+
+        # The published manifest line has fixed stage and kind fields.
+        bm.begin('efi', {})
+        result = self.run_cli(root, 'finish', 'efi', SPEC_EFI)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'manifest efi image out/c2q.efi %s\n' %
+                         digest((root / SPEC_EFI).read_bytes()))
+
+    def test_exception_text_is_never_spliced_into_diagnostics(self):
+        root, bm = self.fresh_records()
+        secret = str(root) + '/secret-abs/leak'
+        real_scandir = os.scandir
+        state = {'suffix': '/early'}
+
+        def denied(path='.'):
+            if str(path).replace('\\', '/').endswith(state['suffix']):
+                raise PermissionError(13, 'Permission denied for ' + secret, secret)
+            return real_scandir(path)
+
+        os.scandir = denied
+        try:
+            exc = catch_stale(bm, ['out/virt/virt.bin'])
+            self.assert_diagnostic(exc, bm.RUN_HEADER, ['early: early unreadable'],
+                                   ['sh early/build.sh'],
+                                   (secret, 'secret-abs', 'Permission denied', str(root)))
+            state['suffix'] = '/dts'
+            exc = catch_stale(bm, [SPEC_ADT])
+            self.assert_diagnostic(exc, bm.RUN_HEADER, ['sources: dts unreadable'],
+                                   ['python3 diagnostic_sources.py'],
+                                   (secret, 'secret-abs', 'Permission denied', str(root)))
+        finally:
+            os.scandir = real_scandir
+        shim = Path(tempfile.mkdtemp(prefix='bm-shim-')).resolve()
+        self.addCleanup(shutil.rmtree, shim, True)
+        (shim / 'sitecustomize.py').write_text(
+            'import os\n'
+            'from pathlib import Path\n'
+            'secret = os.environ["SHIM_SECRET"]\n'
+            'suffix = os.environ.get("SHIM_SUFFIX", "")\n'
+            'if suffix:\n'
+            '    _scandir = os.scandir\n'
+            '    def scandir(path="."):\n'
+            '        if str(path).replace("\\\\", "/").endswith(suffix):\n'
+            '            raise PermissionError(13, "Permission denied for " + secret, secret)\n'
+            '        return _scandir(path)\n'
+            '    os.scandir = scandir\n'
+            'if os.environ.get("SHIM_READ"):\n'
+            '    _read = Path.read_bytes\n'
+            '    def read_bytes(self):\n'
+            '        if self.name == "sources.json":\n'
+            '            raise OSError(5, "Input/output error at " + secret, secret)\n'
+            '        return _read(self)\n'
+            '    Path.read_bytes = read_bytes\n')
+        env = {'PYTHONPATH': str(shim), 'SHIM_SECRET': secret, 'SHIM_SUFFIX': '/early'}
+        result = self.run_cli(root, 'begin', 'early', env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER, ['early: early unreadable'], ['sh early/build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(secret, result.stderr)
+        self.assertNotIn(str(root), result.stderr)
+        env = {'PYTHONPATH': str(shim), 'SHIM_SECRET': secret, 'SHIM_READ': '1'}
+        result = self.run_cli(root, 'begin', 'early', '--xnu', env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER,
+            ['sources: out/manifest/sources.json unreadable',
+             'early: out/integration/mock.adt depends on stale sources',
+             'early: out/xnu-objects/bcopy.o depends on stale sources'],
+            ['python3 diagnostic_sources.py --xnu', 'sh early/build.sh --xnu']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn('Input/output error', result.stderr)
+        self.assertNotIn(secret, result.stderr)
+        bm.begin('efi', {})
+        real_replace = os.replace
+
+        def deny_replace(*args, **kwargs):
+            raise OSError(5, 'replace failed for ' + secret, secret)
+
+        os.replace = deny_replace
+        try:
+            with self.assertRaises(bm.StaleBuild) as caught:
+                bm.finish('efi', [SPEC_EFI])
+        finally:
+            os.replace = real_replace
+        self.assert_diagnostic(caught.exception, bm.BUILD_HEADER,
+                               ['efi: out/manifest/efi.json unreadable'], ['sh build.sh'],
+                               (secret, 'replace failed', str(root)))
+        self.assertFalse((root / 'out/manifest/efi.json').exists())
+
+
+class ManifestCompositeRecovery(ManifestTestCase):
+    """Staged and upstream failures combine into the complete rebuild order."""
+
+    UPSTREAM_CONFIGS = (
+        ('cold', {'context': True}, 'python3 xnu_cold.py --context',
+         'python3 diagnostic_sources.py --entry', SPEC_ADT),
+        ('cold', {'queue': True}, 'python3 xnu_cold.py --queue',
+         'python3 diagnostic_sources.py --entry', SPEC_ADT),
+        ('smp', {}, 'python3 -c "import xnu_smp; xnu_smp.build()"',
+         'python3 diagnostic_sources.py --entry', 'out/xnu-objects/start.o'),
+        ('early', {'mode': 'xnu'}, 'sh early/build.sh --xnu',
+         'python3 diagnostic_sources.py --xnu', SPEC_ADT),
+        ('early', {'mode': 'upstream'}, 'sh early/build.sh --upstream',
+         'python3 diagnostic_sources.py', SPEC_ADT),
+    )
+    NO_UPSTREAM_CONFIGS = (
+        ('sources', {'entry': True, 'source': 'vendored', 'xnu': False},
+         'python3 diagnostic_sources.py --entry'),
+        ('early', {'mode': 'none'}, 'sh early/build.sh'),
+        ('efi', {}, 'sh build.sh'),
+    )
+    UPSTREAM_FAULTS = ('pending_missing', 'upstream_missing', 'both_missing',
+                       'upstream_record_corrupt', 'options_invalid',
+                       'options_invalid_and_record_corrupt')
+    CONTROL_FAULTS = ('pending_missing', 'options_invalid', 'record_corrupt_only',
+                      'pending_missing_and_record_corrupt')
+
+    def execute_returned(self, root, bm, commands, source_option):
+        """Run the returned rebuild commands verbatim, recreating each stage output."""
+        fixture = records_template()
+
+        def restore(rel):
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((fixture / rel).read_bytes())
+
+        printed = []
+        for command in commands:
+            if command.startswith('python3 diagnostic_sources.py'):
+                raw = {'entry': '--entry' in command, 'source': source_option,
+                       'xnu': '--xnu' in command}
+                stage = 'sources'
+            elif command.startswith('python3 xnu_cold.py'):
+                raw = {name: ('--' + name) in command for name in SPEC_OPTION_KEYS['cold']}
+                stage = 'cold'
+            elif command == SPEC_SMP_COMMAND:
+                raw, stage = {}, 'smp'
+            elif command.startswith('sh early/build.sh'):
+                mode = ('xnu' if '--xnu' in command else
+                        'upstream' if '--upstream' in command else 'none')
+                raw, stage = {'mode': mode}, 'early'
+            elif command == 'sh build.sh':
+                raw, stage = {}, 'efi'
+            else:
+                raise AssertionError('unexpected rebuild command: ' + command)
+            bm.begin(stage, raw)
+            options = spec_normalize(stage, raw, promote=True)
+            if stage == 'cold' and options['context']:
+                bm.begin('smp', {})
+                for rel in spec_outputs('smp', {}):
+                    restore(rel)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bm.finish('smp', spec_outputs('smp', {}))
+            for rel in spec_outputs(stage, options):
+                restore(rel)
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                bm.finish(stage, spec_outputs(stage, options))
+            printed.extend(buffer.getvalue().splitlines())
+        return printed
+
+    def test_pending_and_upstream_faults_generate_exact_commands_and_recover(self):
+        for stage, raw, stage_command, upstream_command, upstream_path in \
+                self.UPSTREAM_CONFIGS:
+            options = spec_normalize(stage, raw, promote=True)
+            outputs = spec_outputs(stage, options)
+            for fault in self.UPSTREAM_FAULTS:
+                with self.subTest(stage=stage, raw=raw, fault=fault):
+                    root, bm = self.fresh_records()
+                    source_option = json.loads(
+                        (root / 'out/manifest/sources.json').read_text())['options']['source']
+                    bm.begin(stage, raw)
+                    pending_path = root / 'out/manifest' / (stage + '.pending.json')
+                    expected_commands = [stage_command]
+                    evidence = []
+                    record_rel = 'out/manifest/%s.json' % stage
+                    if fault == 'pending_missing':
+                        pending_path.unlink()
+                        evidence.append((stage, record_rel, 'missing'))
+                    elif fault == 'options_invalid':
+                        data = json.loads(pending_path.read_text())
+                        data['options'] = ['invalid']
+                        pending_path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+                        evidence.append((stage, record_rel, 'invalid value options'))
+                    elif fault == 'upstream_missing':
+                        (root / upstream_path).unlink()
+                        expected_commands = [upstream_command, stage_command]
+                        evidence.extend([('sources', upstream_path, 'missing'),
+                                         (stage, upstream_path, 'missing')])
+                    elif fault == 'both_missing':
+                        pending_path.unlink()
+                        (root / upstream_path).unlink()
+                        expected_commands = [upstream_command, stage_command]
+                        evidence.extend([
+                            (stage, record_rel, 'missing'),
+                            ('sources', upstream_path, 'missing'),
+                            (stage, upstream_path, 'depends on stale sources')])
+                    elif fault == 'upstream_record_corrupt':
+                        (root / 'out/manifest/sources.json').write_text('{broken')
+                        expected_commands = [upstream_command, stage_command]
+                        evidence.extend([
+                            ('sources', 'out/manifest/sources.json', 'invalid manifest'),
+                            (stage, upstream_path, 'depends on stale sources')])
+                    else:
+                        data = json.loads(pending_path.read_text())
+                        data['options'] = ['invalid']
+                        pending_path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+                        (root / 'out/manifest/sources.json').write_text('{broken')
+                        expected_commands = [upstream_command, stage_command]
+                        evidence.extend([
+                            (stage, record_rel, 'invalid value options'),
+                            ('sources', 'out/manifest/sources.json', 'invalid manifest'),
+                            (stage, upstream_path, 'depends on stale sources')])
+                    with self.assertRaises(bm.StaleBuild) as caught:
+                        bm.finish(stage, outputs)
+                    message = str(caught.exception)
+                    self.assertTrue(message.startswith(bm.BUILD_HEADER), message)
+                    found = problem_lines(caught.exception)
+                    self.assertEqual(command_lines(caught.exception), expected_commands)
+                    for stage_name, path, reason in evidence:
+                        self.assertIn('%s: %s %s' % (stage_name, path, reason), found)
+                    self.assertEqual({line.split(':', 1)[0] for line in found},
+                                     {item[0] for item in evidence}, found)
+                    self.assertEqual(len(found), len(set(found)))
+                    self.assertNotIn(str(root), message)
+                    self.assertFalse((root / record_rel).exists())
+                    self.assertFalse(pending_path.exists())
+                    self.execute_returned(root, bm, command_lines(caught.exception),
+                                          source_option)
+                    self.assertEqual(set(bm.require(outputs)), set(outputs))
+
+    def test_stages_without_upstream_never_gain_extra_commands(self):
+        for stage, raw, stage_command in self.NO_UPSTREAM_CONFIGS:
+            options = spec_normalize(stage, raw, promote=True)
+            outputs = spec_outputs(stage, options)
+            for fault in self.CONTROL_FAULTS:
+                with self.subTest(stage=stage, raw=raw, fault=fault):
+                    root, bm = self.fresh_records()
+                    source_option = json.loads(
+                        (root / 'out/manifest/sources.json').read_text())['options']['source']
+                    bm.begin(stage, raw)
+                    pending_path = root / 'out/manifest' / (stage + '.pending.json')
+                    if fault == 'record_corrupt_only':
+                        (root / 'out/manifest/sources.json').write_text('{broken')
+                        buffer = io.StringIO()
+                        with contextlib.redirect_stdout(buffer):
+                            bm.finish(stage, outputs)
+                        printed = buffer.getvalue().splitlines()
+                        self.assertEqual(len(printed), len(outputs))
+                        self.assertTrue(all(line.startswith('manifest ') for line in printed))
+                        self.assertEqual(set(bm.require(outputs)), set(outputs))
+                        continue
+                    if fault in ('pending_missing', 'pending_missing_and_record_corrupt'):
+                        pending_path.unlink()
+                        reason = 'missing'
+                    else:
+                        data = json.loads(pending_path.read_text())
+                        data['options'] = ['invalid']
+                        pending_path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+                        reason = 'invalid value options'
+                    if fault == 'pending_missing_and_record_corrupt':
+                        (root / 'out/manifest/sources.json').write_text('{broken')
+                    with self.assertRaises(bm.StaleBuild) as caught:
+                        bm.finish(stage, outputs)
+                    self.assertEqual(command_lines(caught.exception), [stage_command])
+                    self.assertEqual(
+                        problem_lines(caught.exception),
+                        ['%s: out/manifest/%s.json %s' % (stage, stage, reason)])
+                    if stage == 'sources' and fault == 'pending_missing_and_record_corrupt':
+                        self.assertEqual(
+                            (root / 'out/manifest/sources.json').read_text(), '{broken')
+                    else:
+                        self.assertFalse((root / ('out/manifest/%s.json' % stage)).exists())
+                    self.assertFalse(pending_path.exists())
+                    self.assertNotIn(str(root), str(caught.exception))
+                    self.execute_returned(root, bm, [stage_command], source_option)
+                    self.assertEqual(set(bm.require(outputs)), set(outputs))
+
+
+class ManifestUnrelatedLeaves(ManifestTestCase):
+    """Non-input leaves are ignored; input-suffix and directory links still fail."""
+
+    def test_unrelated_leaf_items_do_not_affect_any_stage(self):
+        built = self.build_all()
+        targets = self.all_targets(built)
+        os.symlink('missing-target', self.root / 'early/unrelated.txt')
+        os.mkfifo(self.root / 'early/pipe.txt')
+        self.touch('early/notes.txt', b'not an input')
+        self.assertEqual(self.bm.early_files(self.root), spec_early_scan(self.root))
+        self.assertEqual(len(self.bm.early_files(self.root)), 95)
+        self.assertEqual(len(self.bm.require(targets)), 177)
+        for stage in self.bm.STAGES:
+            raw = SPEC_FULL_RAW[stage]
+            self.begin(stage, raw)
+            options = spec_normalize(stage, raw, promote=True)
+            self.finish(stage, spec_outputs(stage, options))
+        for stage in self.bm.STAGES:
+            record = self.read_record(stage)
+            for rel in ('early/unrelated.txt', 'early/pipe.txt', 'early/notes.txt'):
+                self.assertNotIn(rel, record['inputs'])
+        self.assertEqual(len(self.bm.require(targets)), 177)
+
+    def test_input_suffix_links_and_directory_links_are_rejected(self):
+        def case(setup):
+            root, bm = self.fresh_records()
+            setup(root)
+            return root, bm
+
+        root, bm = case(lambda r: os.symlink('missing-target', r / 'early/bad.c'))
+        exc = catch_stale(bm, ['out/virt/virt.bin'])
+        self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                                                ['early: early/bad.c unreadable'],
+                                                ['sh early/build.sh']))
+        self.assertNotIn(str(root), str(exc))
+        exc = catch_stale(bm, [SPEC_ADT])
+        self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                                                ['sources: early/bad.c unreadable'],
+                                                ['python3 diagnostic_sources.py']))
+        result = self.run_cli(root, 'begin', 'early')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, refusal_text(
+            bm.BUILD_HEADER, ['early: early/bad.c unreadable'],
+            ['sh early/build.sh']) + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(root), result.stderr)
+
+        for name in ('dirlink', 'dirlink.txt'):
+            with self.subTest(dirlink=name):
+                root, bm = case(lambda r, n=name: os.symlink(r / 'dts', r / 'early' / n))
+                exc = catch_stale(bm, ['out/virt/virt.bin'])
+                self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                                                        ['early: early/%s unreadable' % name],
+                                                        ['sh early/build.sh']))
+        root, bm = case(lambda r: os.mkfifo(r / 'early/pipe.c'))
+        exc = catch_stale(bm, ['out/virt/virt.bin'])
+        self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                                                ['early: early/pipe.c unreadable'],
+                                                ['sh early/build.sh']))
+        root, bm = case(lambda r: os.mkfifo(r / 'early/pipe.txt'))
+        self.assertEqual(set(bm.require(['out/virt/virt.bin'])), {'out/virt/virt.bin'})
+        root, bm = case(lambda r: (r / 'early/notes.txt').write_bytes(b'notes\n'))
+        self.assertEqual(set(bm.require(['out/virt/virt.bin'])), {'out/virt/virt.bin'})
+
+        for rel in ('patches/unrelated.txt', 'dts/unrelated.dts'):
+            with self.subTest(dangling=rel):
+                root, bm = case(lambda r, p=rel: os.symlink('missing-target', r / p))
+                exc = catch_stale(bm, [SPEC_ADT])
+                self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                                                        ['sources: %s unreadable' % rel],
+                                                        ['python3 diagnostic_sources.py']))
+                self.assertNotIn(str(root), str(exc))
+                self.assertEqual(set(bm.require([SPEC_EFI])), {SPEC_EFI})
+                self.assertEqual(set(bm.require(['out/virt/virt.bin'])),
+                                 {'out/virt/virt.bin'})
+                result = self.run_cli(root, 'begin', 'sources', '--entry')
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr, refusal_text(
+                    bm.BUILD_HEADER, ['sources: %s unreadable' % rel],
+                    ['python3 diagnostic_sources.py --entry']) + '\n')
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertNotIn(str(root), result.stderr)
+        for setup, rel in (
+                (lambda r: os.symlink(r / 'dts', r / 'patches/dirlink'), 'patches/dirlink'),
+                (lambda r: os.mkfifo(r / 'dts/pipe'), 'dts/pipe')):
+            with self.subTest(leaf=rel):
+                root, bm = case(setup)
+                exc = catch_stale(bm, [SPEC_ADT])
+                self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                                                        ['sources: %s unreadable' % rel],
+                                                        ['python3 diagnostic_sources.py']))
+        root, bm = case(lambda r: os.symlink('missing-target', r / 'feeds.toml'))
+        exc = catch_stale(bm, [SPEC_ADT])
+        self.assertEqual(str(exc), refusal_text(bm.RUN_HEADER,
+                                                ['sources: feeds.toml unreadable'],
+                                                ['python3 diagnostic_sources.py']))
+        root, bm = case(lambda r: (r / 'patches/unrelated.txt').write_bytes(b'patch text\n'))
+        exc = catch_stale(bm, [SPEC_ADT])
+        self.assertEqual(str(exc), refusal_text(
+            bm.RUN_HEADER, ['sources: out/manifest/sources.json missing key inputs'],
+            ['python3 diagnostic_sources.py']))
+        self.assertIn('patches/unrelated.txt', bm.source_files(root))
+        self.assertNotIn('patches/unrelated.txt', bm.early_files(root))
+        self.assertEqual(bm.source_files(root), spec_source_files(root))
 
 
 BRK = (0xd4200000 | (0xc2 << 5)).to_bytes(4, 'little')
@@ -2752,6 +4022,121 @@ def run_copy_suite(case, root, bm):
     case.assertEqual(hash_tree(root, files), original)
     for stage, text in originals_text.items():
         case.assertEqual((root / 'out/manifest' / (stage + '.json')).read_text(), text)
+
+
+_FIXTURE_TEMPLATES = {}
+
+
+def cached_template(key, builder):
+    if key not in _FIXTURE_TEMPLATES:
+        root = builder()
+        atexit.register(shutil.rmtree, root, True)
+        _FIXTURE_TEMPLATES[key] = root
+    return _FIXTURE_TEMPLATES[key]
+
+
+def repo_template():
+    """Read-only copy of the repository layout used by entry-level fixtures."""
+    def build():
+        root = Path(tempfile.mkdtemp(prefix='bm-repo-')).resolve()
+        copy_repository(root)
+        return root
+    return cached_template('repo', build)
+
+
+def records_template():
+    """Read-only five-stage fixture shared by tests that copy per case."""
+    def build():
+        root = Path(tempfile.mkdtemp(prefix='bm-records-')).resolve()
+        shutil.copytree(repo_template(), root, dirs_exist_ok=True)
+        make_records(root)
+        return root
+    return cached_template('records', build)
+
+
+def alt_fixture_template():
+    """Read-only second configuration fixture with self-consistent records."""
+    def build():
+        root = Path(tempfile.mkdtemp(prefix='bm-alt-')).resolve()
+        shutil.copytree(records_template(), root, dirs_exist_ok=True)
+        bm = load_manifest(root)
+        originals = {}
+        for stage in SPEC_STAGES:
+            record = json.loads((root / 'out/manifest' / (stage + '.json')).read_text())
+            originals[stage] = record['options']
+        config = root / 'configs/c2q_diag_defconfig'
+        config.write_bytes(config.read_bytes() + b'\n# configuration B\n')
+        for rel in SPEC_O2:
+            path = root / rel
+            path.write_bytes(path.read_bytes() + b'\n# configuration B object\n')
+        for stage in ('cold', 'smp', 'early', 'efi'):
+            options = spec_normalize(stage, originals[stage], promote=True)
+            for rel in spec_outputs(stage, options):
+                path = root / rel
+                path.write_bytes(path.read_bytes() + b'\n# configuration B output\n')
+        with contextlib.redirect_stdout(io.StringIO()):
+            for stage in SPEC_STAGES:
+                raw = originals[stage]
+                bm.begin(stage, raw)
+                options = spec_normalize(stage, raw, promote=True)
+                bm.finish(stage, spec_outputs(stage, options))
+        targets = complete_targets(bm)
+        assert set(bm.require(targets)) == set(targets)
+        return root
+    return cached_template('alt', build)
+
+
+def refusal_text(header, lines, commands):
+    """Complete diagnostic text as printed by str(StaleBuild)."""
+    return '\n'.join([header] + ['  ' + line for line in lines] +
+                     [SPEC_REBUILD_HEADER] + ['  ' + command for command in commands])
+
+
+def make_deep_tree(base, depth, leaf=None):
+    """Create depth single-letter directories below base without long paths."""
+    base.mkdir(parents=True, exist_ok=True)
+    previous = os.getcwd()
+    try:
+        os.chdir(base)
+        for _ in range(depth):
+            try:
+                os.mkdir('a')
+            except FileExistsError:
+                pass
+            os.chdir('a')
+        if leaf:
+            Path(leaf).write_bytes(b'deep leaf\n')
+    finally:
+        os.chdir(previous)
+
+
+def remove_deep_tree(base, depth):
+    """Remove a deep directory chain from the bottom up without recursion."""
+    if not base.exists():
+        return
+    previous = os.getcwd()
+    try:
+        os.chdir(base)
+        reached = 0
+        for _ in range(depth):
+            try:
+                os.chdir('a')
+            except OSError:
+                break
+            reached += 1
+        for entry in os.scandir('.'):
+            try:
+                os.unlink(entry.name)
+            except OSError:
+                pass
+        for _ in range(reached):
+            os.chdir('..')
+            try:
+                os.rmdir('a')
+            except OSError:
+                pass
+    finally:
+        os.chdir(previous)
 
 
 class ManifestRealRecords(ManifestTestCase):
@@ -3432,6 +4817,10 @@ print('RESULT_JSON:' + json.dumps(result))
         fifo = variant('fifo')
         os.mkfifo(fifo / 'UniXNU' / 'pipe')
         expected_cases.append(('fifo', fifo, 'vendored'))
+        deep = variant('deep_tree')
+        make_deep_tree(deep / 'UniXNU' / 'deep', 1010, 'leaf.txt')
+        self.addCleanup(remove_deep_tree, deep / 'UniXNU' / 'deep', 1010)
+        expected_cases.append(('deep_tree', deep, 'vendored'))
         if hasattr(os, 'geteuid') and os.geteuid() != 0:
             locked = variant('locked_dir')
             locked_dir = locked / 'UniXNU' / 'locked'
@@ -3541,6 +4930,53 @@ print('RESULT_JSON:' + json.dumps(results))
         self.assertEqual(result.stdout, '')
         self.assertFalse((root / 'out/manifest/sources.json').exists())
         self.assertFalse((root / 'out/manifest/sources.pending.json').exists())
+
+    def test_cli_require_rejects_unlistable_early_directory(self):
+        root = Path(tempfile.mkdtemp(prefix='bm-req-')).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        shutil.copytree(records_template(), root, dirs_exist_ok=True)
+        hidden = root / 'early/hidden'
+        hidden.mkdir()
+        (hidden / 'new.c').write_bytes(b'hidden early source\n')
+        make_records(root)
+        bm = load_manifest(root)
+        expected_lines = (['sources: early/hidden unreadable',
+                           'smp: early/hidden unreadable'] +
+                          ['smp: %s depends on stale sources' % path
+                           for path in sorted(SPEC_O2)])
+        expected_start = refusal_text(SPEC_BUILD_HEADER, expected_lines,
+                                      ['python3 diagnostic_sources.py --entry',
+                                       SPEC_SMP_COMMAND])
+        expected_run = refusal_text(SPEC_RUN_HEADER, expected_lines,
+                                    ['python3 diagnostic_sources.py --entry',
+                                     SPEC_SMP_COMMAND])
+        shim = Path(tempfile.mkdtemp(prefix='bm-req-shim-')).resolve()
+        self.addCleanup(shutil.rmtree, shim, True)
+        (shim / 'sitecustomize.py').write_text(ManifestDirectoryScan.sim_shim())
+        env = dict(os.environ)
+        env['PYTHONPATH'] = str(shim)
+        env['SHIM_BLOCK'] = json.dumps([str(hidden)])
+        if not IS_ROOT:
+            hidden.chmod(0o111)
+            self.addCleanup(hidden.chmod, 0o755)
+            exc = catch_stale(bm, ['out/virt/smp2.elf'])
+            self.assertEqual(str(exc), expected_run)
+            self.assertNotIn(str(root), str(exc))
+            result = subprocess.run([sys.executable, 'xnu_smp.py', '--build'], cwd=root,
+                                    env=dict(os.environ), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(result.stderr, expected_start + '\n')
+            self.assertNotIn('Traceback', result.stderr)
+            self.assertNotIn(str(root), result.stderr)
+            hidden.chmod(0o755)
+        result = subprocess.run([sys.executable, 'xnu_smp.py', '--build'], cwd=root,
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, expected_start + '\n')
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertNotIn(str(root), result.stderr)
 
     def test_build_sh_order_efi_record_and_unittest(self):
         def run_build(zig='ok', test='pass', remove=None):
@@ -3840,9 +5276,10 @@ class EntryPointTests(unittest.TestCase):
     def make_copy(self, records=True):
         root = Path(tempfile.mkdtemp(prefix='bm-entry-')).resolve()
         self.addCleanup(shutil.rmtree, root, True)
-        copy_repository(root)
         if records:
-            make_records(root)
+            shutil.copytree(records_template(), root, dirs_exist_ok=True)
+        else:
+            shutil.copytree(repo_template(), root, dirs_exist_ok=True)
         return root
 
     def test_batch_entries_reject_before_any_process(self):
@@ -4209,29 +5646,9 @@ print('RESULT_JSON:' + json.dumps(result))
 
     def make_alt_fixture(self):
         root = self.make_copy()
-        bm = load_manifest(root)
-        originals = {}
-        for stage in SPEC_STAGES:
-            record = json.loads((root / 'out/manifest' / (stage + '.json')).read_text())
-            originals[stage] = record['options']
-        config = root / 'configs/c2q_diag_defconfig'
-        config.write_bytes(config.read_bytes() + b'\n# configuration B\n')
-        for rel in SPEC_O2:
-            path = root / rel
-            path.write_bytes(path.read_bytes() + b'\n# configuration B object\n')
-        for stage in ('cold', 'smp', 'early', 'efi'):
-            options = spec_normalize(stage, originals[stage], promote=True)
-            for rel in spec_outputs(stage, options):
-                path = root / rel
-                path.write_bytes(path.read_bytes() + b'\n# configuration B output\n')
-        with contextlib.redirect_stdout(io.StringIO()):
-            for stage in SPEC_STAGES:
-                raw = originals[stage]
-                bm.begin(stage, raw)
-                options = spec_normalize(stage, raw, promote=True)
-                bm.finish(stage, spec_outputs(stage, options))
-        targets = complete_targets(bm)
-        self.assertEqual(set(bm.require(targets)), set(targets))
+        shutil.rmtree(root, True)
+        root.mkdir()
+        shutil.copytree(alt_fixture_template(), root, dirs_exist_ok=True)
         return root
 
     def test_entry_matrix_faults_and_recovery(self):
@@ -4259,7 +5676,7 @@ print('RESULT_JSON:' + json.dumps(result))
                        'ipc_check')
         alt_root = self.make_alt_fixture()
 
-        def apply_fault(name, root):
+        def apply_fault(name, root, alt_source):
             restores = []
 
             def change(rel, data):
@@ -4320,10 +5737,10 @@ print('RESULT_JSON:' + json.dumps(result))
                 restores.append((path, saved))
             elif name == 'start_object_changed':
                 rel = 'out/xnu-objects/start.o'
-                change(rel, (alt_root / rel).read_bytes())
+                change(rel, (alt_source / rel).read_bytes())
             elif name == 'bcopy_changed':
                 rel = 'out/xnu-objects/bcopy.o'
-                change(rel, (alt_root / rel).read_bytes())
+                change(rel, (alt_source / rel).read_bytes())
             elif name == 'smp_elf_missing':
                 change('out/virt/smp2.elf', None)
             elif name == 'cold_elf_missing':
@@ -4348,12 +5765,39 @@ print('RESULT_JSON:' + json.dumps(result))
                   'spec_changed', 'spec2_changed', 'narrow_sources', 'start_object_changed',
                   'bcopy_changed', 'smp_elf_missing', 'cold_elf_missing', 'efi_record_digest',
                   'early_record_digest', 'cold_record_digest', 'smp_record_digest')
+        old_adt = digest(fake_content(SPEC_ADT))[:12]
+        replaced_adt = digest(b'replaced adt')[:12]
+        handwritten = {
+            ('smp_elf_missing', 'smp_boot'): refusal_text(
+                SPEC_RUN_HEADER, ['smp: out/virt/smp2.elf missing'],
+                [SPEC_SMP_COMMAND]),
+            ('efi_record_digest', 'qemu_boot_efi'): refusal_text(
+                SPEC_RUN_HEADER,
+                ['efi: probe.zig changed (recorded %s, found %s)' % (
+                    'd' * 12, digest((REPO / 'probe.zig').read_bytes())[:12])],
+                ['sh build.sh']),
+            ('adt_replaced', 'qemu_boot_cold'): refusal_text(
+                SPEC_RUN_HEADER,
+                ['sources: out/integration/mock.adt changed (recorded %s, found %s)' % (
+                    old_adt, replaced_adt),
+                 'cold: out/integration/mock.adt changed (recorded %s, found %s)' % (
+                     old_adt, replaced_adt)],
+                ['python3 diagnostic_sources.py --entry', 'python3 xnu_cold.py --timer']),
+        }
+
+        def returned_commands(message):
+            lines = message.splitlines()
+            index = lines.index(SPEC_REBUILD_HEADER)
+            return [line[2:] for line in lines[index + 1:]]
+
+        def source_of(root):
+            return json.loads(
+                (root / 'out/manifest/sources.json').read_text())['options']['source']
+
         for name in faults:
             with self.subTest(fault=name):
                 root = self.make_copy()
-                source_option = json.loads(
-                    (root / 'out/manifest/sources.json').read_text())['options']['source']
-                restore = apply_fault(name, root)
+                restore = apply_fault(name, root, alt_root)
                 expected = {entry: spec_expected_refusal(root, selections[entry])
                             for entry in entry_names}
                 self.assertTrue(any(message is not None for message in expected.values()),
@@ -4377,28 +5821,41 @@ print('RESULT_JSON:' + json.dumps(result))
                         self.assertEqual(item['message'], expected[entry], (name, entry))
                         self.assertNotIn(str(root), item['message'])
                         returned[entry] = item['message']
+                for (fault, entry), text in handwritten.items():
+                    if fault == name:
+                        with self.subTest(handwritten=entry):
+                            self.assertIn(entry, returned)
+                            self.assertEqual(returned[entry], text)
                 restore()
-                bm = load_manifest(root)
-
-                def execute_returned(entry):
-                    lines = returned[entry].splitlines()
-                    index = lines.index(SPEC_REBUILD_HEADER)
-                    commands = [line[2:] for line in lines[index + 1:]]
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        rebuild_commands(bm, commands, source_option)
-                    return commands
-
+                # Every refused entry recovers on its own independent faulted copy.
                 for entry in entry_names:
                     if expected[entry] is None:
                         continue
-                    commands = execute_returned(entry)
-                    self.assertEqual(set(bm.require(selections[entry])),
-                                     set(selections[entry]), (name, entry, commands))
-                if 'qemu_batch' in returned:
-                    execute_returned('qemu_batch')
-                self.assertEqual(set(bm.require(selections['qemu_batch'])),
+                    commands = returned_commands(returned[entry])
+                    solo = self.make_copy()
+                    solo_source = source_of(solo)
+                    apply_fault(name, solo, alt_root)()
+                    solo_bm = load_manifest(solo)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rebuild_commands(solo_bm, commands, solo_source)
+                    with self.subTest(recovery=entry):
+                        self.assertEqual(set(solo_bm.require(selections[entry])),
+                                         set(selections[entry]), (name, entry, commands))
+                # A separate combined copy replays every returned command before
+                # checking that all entries reach their launch calls again.
+                combined = self.make_copy()
+                combined_source = source_of(combined)
+                apply_fault(name, combined, alt_root)()
+                combined_bm = load_manifest(combined)
+                for entry in entry_names:
+                    if expected[entry] is None:
+                        continue
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rebuild_commands(combined_bm, returned_commands(returned[entry]),
+                                         combined_source)
+                self.assertEqual(set(combined_bm.require(selections['qemu_batch'])),
                                  set(selections['qemu_batch']), name)
-                payload = run_driver(self, root, ENTRY_MATRIX_DRIVER)
+                payload = run_driver(self, combined, ENTRY_MATRIX_DRIVER)
                 for entry in entry_names:
                     item = payload['results'][entry]
                     self.assertEqual(item['status'], 'launched', (name, entry, item))

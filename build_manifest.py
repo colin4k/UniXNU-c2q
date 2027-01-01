@@ -141,25 +141,6 @@ class _Scan:
         self._deps = {}
         self._digests = {}
 
-    def _error_relative(self, error, fallback):
-        name = getattr(error, 'filename', None)
-        if isinstance(name, bytes):
-            try:
-                name = os.fsdecode(name)
-            except Exception:
-                name = None
-        if isinstance(name, str):
-            candidate = Path(name)
-            if not candidate.is_absolute():
-                candidate = self.root / candidate
-            try:
-                rel = candidate.relative_to(self.root).as_posix()
-            except ValueError:
-                rel = ''
-            if _valid_path(rel):
-                return rel
-        return fallback
-
     def _directory(self, rel, base, problems):
         try:
             link = base.is_symlink()
@@ -174,12 +155,53 @@ class _Scan:
             return False
         return True
 
-    def _entries(self, rel, base, problems):
-        try:
-            return list(base.rglob('*'))
-        except OSError as error:
-            problems.append((self._error_relative(error, rel), 'unreadable'))
-            return []
+    def _walk(self, rel_base, problems):
+        """Yield every non-directory leaf below rel_base using an explicit stack.
+
+        Both input scans share this enumeration.  Directories are listed one at
+        a time so deep trees never recurse, cache directories are pruned before
+        descending and a directory that cannot be listed is reported once by
+        its relative path instead of silently dropping its contents.  Each item
+        is (relative path, file mode or None, kind) where kind tells whether the
+        leaf is a plain entry, a link to a file, a broken link or a link to a
+        directory.
+        """
+        stack = [rel_base]
+        while stack:
+            rel = stack.pop()
+            try:
+                with os.scandir(self.root / rel) as iterator:
+                    entries = sorted(iterator, key=lambda item: item.name)
+            except OSError:
+                problems.append((rel, 'unreadable'))
+                continue
+            for entry in entries:
+                child = rel + '/' + entry.name
+                if not _valid_path(child):
+                    problems.append((child, 'invalid value inputs'))
+                    continue
+                try:
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                except OSError:
+                    problems.append((child, 'unreadable'))
+                    continue
+                if stat.S_ISLNK(mode):
+                    try:
+                        target = entry.stat(follow_symlinks=True).st_mode
+                    except OSError:
+                        yield child, None, 'link'
+                        continue
+                    if stat.S_ISDIR(target):
+                        yield child, None, 'dirlink'
+                    else:
+                        yield child, target, 'link'
+                    continue
+                if stat.S_ISDIR(mode):
+                    if entry.name == '__pycache__':
+                        continue
+                    stack.append(child)
+                    continue
+                yield child, mode, 'entry'
 
     def scan_problems(self, stage):
         """Relative filesystem failures met while enumerating a stage's inputs."""
@@ -188,41 +210,37 @@ class _Scan:
         self.early()
         if stage == 'sources':
             self.sources()
-            return tuple(sorted(set(self._early_problems) | set(self._source_problems)))
-        return self._early_problems
+            raw = set(self._early_problems) | set(self._source_problems)
+        else:
+            raw = set(self._early_problems)
+        result = set()
+        for rel, reason in raw:
+            if _valid_path(rel):
+                result.add((rel, reason))
+            else:
+                result.add((_record_rel(stage), 'invalid value inputs'))
+        return tuple(sorted(result))
 
     def early(self):
         if self._early is None:
             base = self.root / 'early'
             problems = []
             names = []
-            if not self._directory('early', base, problems):
-                self._early = ()
-                self._early_problems = tuple(sorted(set(problems)))
-            else:
-                for path in self._entries('early', base, problems):
-                    rel = path.relative_to(self.root).as_posix()
-                    inner = path.relative_to(base)
-                    if '__pycache__' in inner.parts:
-                        continue
-                    try:
-                        link = path.is_symlink()
-                        mode = path.stat().st_mode
-                    except OSError:
+            if self._directory('early', base, problems):
+                for rel, mode, kind in self._walk('early', problems):
+                    suffix = PurePosixPath(rel).suffix
+                    if kind == 'dirlink':
                         problems.append((rel, 'unreadable'))
-                        continue
-                    if stat.S_ISDIR(mode):
-                        if link:
+                    elif mode is None:
+                        if suffix in EARLY_SUFFIXES:
                             problems.append((rel, 'unreadable'))
-                        continue
-                    if not stat.S_ISREG(mode):
-                        if path.suffix in EARLY_SUFFIXES:
-                            problems.append((rel, 'unreadable'))
-                        continue
-                    if path.suffix in EARLY_SUFFIXES:
-                        names.append(rel)
-                self._early = tuple(sorted(set(names)))
-                self._early_problems = tuple(sorted(set(problems)))
+                    elif stat.S_ISREG(mode):
+                        if suffix in EARLY_SUFFIXES:
+                            names.append(rel)
+                    elif suffix in EARLY_SUFFIXES:
+                        problems.append((rel, 'unreadable'))
+            self._early = tuple(sorted(set(names)))
+            self._early_problems = tuple(sorted(set(problems)))
         return self._early
 
     def sources(self):
@@ -232,13 +250,19 @@ class _Scan:
             for name in SOURCE_OPTIONAL_FILES:
                 path = self.root / name
                 try:
-                    info = path.stat()
+                    mode = path.lstat().st_mode
                 except FileNotFoundError:
                     continue
                 except OSError:
                     problems.append((name, 'unreadable'))
                     continue
-                if not stat.S_ISREG(info.st_mode):
+                if stat.S_ISLNK(mode):
+                    try:
+                        mode = path.stat().st_mode
+                    except OSError:
+                        problems.append((name, 'unreadable'))
+                        continue
+                if not stat.S_ISREG(mode):
                     problems.append((name, 'unreadable'))
                     continue
                 names.add(name)
@@ -246,22 +270,13 @@ class _Scan:
                 base = self.root / folder
                 if not self._directory(folder, base, problems):
                     continue
-                for path in self._entries(folder, base, problems):
-                    rel = path.relative_to(self.root).as_posix()
-                    try:
-                        link = path.is_symlink()
-                        mode = path.stat().st_mode
-                    except OSError:
+                for rel, mode, kind in self._walk(folder, problems):
+                    if kind == 'dirlink' or mode is None:
                         problems.append((rel, 'unreadable'))
-                        continue
-                    if stat.S_ISDIR(mode):
-                        if link:
-                            problems.append((rel, 'unreadable'))
-                        continue
-                    if not stat.S_ISREG(mode):
+                    elif stat.S_ISREG(mode):
+                        names.add(rel)
+                    else:
                         problems.append((rel, 'unreadable'))
-                        continue
-                    names.add(rel)
             self._sources = tuple(sorted(names))
             self._source_problems = tuple(sorted(set(problems)))
         return self._sources
@@ -381,19 +396,46 @@ def _target_stage_table():
 TARGET_STAGE = _target_stage_table()
 
 
+def _safe_text(value):
+    """Single check applied to external text before it enters a diagnostic.
+
+    Record and staged-record keys and values, scanned names, command-line
+    arguments, exception details and field names all pass through this check.
+    Control characters (including newlines), absolute paths, parent directory
+    components and text that cannot be encoded as UTF-8 are rejected so callers
+    report the record path and a fixed reason instead of echoing the original.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return None
+    for char in value:
+        code = ord(char)
+        if code < 0x20 or 0x7f <= code <= 0x9f:
+            return None
+    if value.startswith('/') or re.match(r'^[A-Za-z]:', value):
+        return None
+    if any(part == '..' for part in value.split('/')):
+        return None
+    return value
+
+
 def _token(value):
-    if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,32}', value):
+    if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,32}', value) and \
+            _safe_text(value) is not None:
         return value
     return '<invalid>'
 
 
 def _valid_path(name):
-    if not isinstance(name, str) or not name or '\\' in name or '\0' in name:
+    if _safe_text(name) is None:
         return False
-    if name.startswith('/') or re.match(r'^[A-Za-z]:', name):
+    if '\\' in name:
         return False
     parts = name.split('/')
-    if any(part in ('', '.', '..') for part in parts):
+    if any(part in ('', '.') for part in parts):
         return False
     return PurePosixPath(name).as_posix() == name
 
@@ -794,8 +836,20 @@ def _valid_stage_outputs(stage, outputs):
 
 
 def _sorted_problems(problems):
-    return sorted(set(problems),
-                  key=lambda item: (STAGE_ORDER[item[0]], item[1], item[2]))
+    """Validate and order every problem line that becomes a diagnostic."""
+    cleaned = set()
+    for item in problems:
+        stage, path, reason = item
+        stage_text = _safe_text(stage)
+        if stage_text not in STAGE_ORDER:
+            stage_text = 'sources'
+        path_text = _safe_text(path)
+        reason_text = _safe_text(reason)
+        if path_text is None or reason_text is None:
+            cleaned.add((stage_text, _record_rel(stage_text), 'invalid value inputs'))
+        else:
+            cleaned.add((stage_text, path_text, reason_text))
+    return sorted(cleaned, key=lambda item: (STAGE_ORDER[item[0]], item[1], item[2]))
 
 
 def _check_sources(selection, session, problems, needed_outputs):
@@ -969,6 +1023,8 @@ def begin(stage, options):
         digest = _disk_hash(stage, rel, session, problems)
         if digest is not None:
             inputs[rel] = digest
+    if not all(_valid_path(rel) for rel in inputs):
+        problems.append((stage, record_rel, 'invalid value inputs'))
     if problems:
         for item in problems:
             flags.add(item[0])
@@ -979,7 +1035,7 @@ def begin(stage, options):
     try:
         _write_json(manifest_dir / (stage + '.pending.json'), pending)
     except OSError:
-        raise StaleBuild(BUILD_HEADER, [(stage, record_rel, 'unreadable')],
+        raise StaleBuild(BUILD_HEADER, _sorted_problems([(stage, record_rel, 'unreadable')]),
                          _commands(flags | {stage}, selection))
     return normalized
 
@@ -1072,9 +1128,18 @@ def finish(stage, outputs):
             digest = _disk_hash(stage, rel, session, problems)
             if digest is not None:
                 recorded[rel] = digest
-    selection = expected_outputs(stage, options) if options is not None else []
-    if options is not None:
-        flags |= _check_producer(selection, session, problems)
+    # Without readable staged options the selection comes from the valid outputs
+    # of this stage; upstream dependencies of that selection are still checked.
+    selection = expected_outputs(stage, options) if options is not None else \
+        _valid_stage_outputs(stage, outputs)
+    flags |= _check_producer(selection, session, problems)
+    record = {'schema_version': SCHEMA_VERSION, 'stage': stage, 'options': options,
+              'inputs': dict(sorted(pending_inputs.items())) if data is not None else {},
+              'outputs': dict(sorted(recorded.items())) if data is not None else {}}
+    if data is not None:
+        for field in ('inputs', 'outputs'):
+            if not all(_valid_path(key) for key in record[field]):
+                problems.append((stage, record_rel, 'invalid value ' + field))
     if not problems:
         try:
             pending_path.unlink()
@@ -1082,9 +1147,6 @@ def finish(stage, outputs):
             problems.append((stage, record_rel, 'missing'))
         except OSError:
             problems.append((stage, record_rel, 'unreadable'))
-    record = {'schema_version': SCHEMA_VERSION, 'stage': stage, 'options': options,
-              'inputs': dict(sorted(pending_inputs.items())) if data is not None else {},
-              'outputs': dict(sorted(recorded.items())) if data is not None else {}}
     if not problems:
         try:
             _write_json(manifest_dir / (stage + '.json'), record)
@@ -1100,11 +1162,8 @@ def finish(stage, outputs):
         for item in problems:
             flags.add(item[0])
         flags = _with_source_dependents(flags, selection)
-        if options is None:
-            commands = _commands({stage}, _valid_stage_outputs(stage, outputs))
-        else:
-            commands = _commands(flags, selection)
-        raise StaleBuild(BUILD_HEADER, _sorted_problems(problems), commands)
+        raise StaleBuild(BUILD_HEADER, _sorted_problems(problems),
+                         _commands(flags, selection))
     for rel in sorted(recorded):
         print('manifest %s %s %s %s' % (stage, _kind(stage, rel), rel, recorded[rel]))
 
