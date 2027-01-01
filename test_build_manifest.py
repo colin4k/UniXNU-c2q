@@ -528,63 +528,54 @@ class ManifestInterface(ManifestTestCase):
                                  spec_inputs(REPO, stage, options))
 
     def test_single_operation_reuses_scans_and_digests(self):
-        built = self.build_all()
+        self.build_all()
         targets = complete_targets(self.bm)
         bm = self.bm
-        counts = {'early': 0, 'sources': 0, 'hash': {}}
-        original_early = bm._Scan.early
-        original_sources = bm._Scan.sources
+        counts = {'scans': {}, 'hash': {}}
+        original_rglob = Path.rglob
         original_hash = bm._hash_path
 
-        def early(self):
-            if self._early is None:
-                counts['early'] += 1
-            return original_early(self)
-
-        def sources(self):
-            if self._sources is None:
-                counts['sources'] += 1
-            return original_sources(self)
+        def rglob(self, pattern):
+            if self.parent == bm.ROOT and self.name in ('early', 'dts', 'patches'):
+                counts['scans'][self.name] = counts['scans'].get(self.name, 0) + 1
+            return original_rglob(self, pattern)
 
         def hash_path(path):
             key = path.relative_to(self.root).as_posix()
             counts['hash'][key] = counts['hash'].get(key, 0) + 1
             return original_hash(path)
 
-        bm._Scan.early = early
-        bm._Scan.sources = sources
+        Path.rglob = rglob
+        self.addCleanup(setattr, Path, 'rglob', original_rglob)
         bm._hash_path = hash_path
-        bm.require(targets)
-        self.assertEqual(counts['early'], 1)
-        self.assertEqual(counts['sources'], 1)
-        self.assertTrue(counts['hash'])
-        self.assertTrue(all(value == 1 for value in counts['hash'].values()))
-        self.assertIn('out/integration/mock.adt', counts['hash'])
-        first = dict(counts['hash'])
-        # A later operation reads files again rather than reusing stale digests.
-        bm.require(['out/virt/cold.elf'])
-        self.assertEqual(counts['early'], 2)
-        self.assertEqual(counts['sources'], 2)
-        self.assertEqual(counts['hash']['out/integration/mock.adt'], 2)
-        # begin and finish are separate operations; each scans and hashes once.
-        counts['hash'].clear()
-        counts['early'] = counts['sources'] = 0
-        bm.begin('cold', {'context': True})
-        self.assertEqual(counts['early'], 1)
-        self.assertEqual(counts['sources'], 1)
-        self.assertTrue(all(value == 1 for value in counts['hash'].values()))
-        counts['hash'].clear()
-        counts['early'] = counts['sources'] = 0
-        outputs = spec_outputs('cold', spec_normalize('cold', {'context': True}, promote=True))
-        with contextlib.redirect_stdout(io.StringIO()):
-            bm.finish('cold', outputs)
-        self.assertEqual(counts['early'], 1)
-        self.assertEqual(counts['sources'], 1)
-        self.assertTrue(all(value == 1 for value in counts['hash'].values()))
-        self.assertIn('out/integration/mock.adt', counts['hash'])
-        bm._Scan.early = original_early
-        bm._Scan.sources = original_sources
-        bm._hash_path = original_hash
+        try:
+            bm.require(targets)
+            self.assertEqual(counts['scans'], {'early': 1, 'dts': 1, 'patches': 1})
+            self.assertTrue(counts['hash'])
+            self.assertTrue(all(value == 1 for value in counts['hash'].values()))
+            self.assertIn('out/integration/mock.adt', counts['hash'])
+            # A later operation reads files again rather than reusing stale digests.
+            bm.require(['out/virt/cold.elf'])
+            self.assertEqual(counts['scans'], {'early': 2, 'dts': 2, 'patches': 2})
+            self.assertEqual(counts['hash']['out/integration/mock.adt'], 2)
+            # begin and finish are separate operations; each scans and hashes once.
+            counts['scans'].clear()
+            counts['hash'].clear()
+            bm.begin('cold', {'context': True})
+            self.assertEqual(counts['scans'], {'early': 1, 'dts': 1, 'patches': 1})
+            self.assertTrue(all(value == 1 for value in counts['hash'].values()))
+            counts['scans'].clear()
+            counts['hash'].clear()
+            outputs = spec_outputs('cold', spec_normalize('cold', {'context': True},
+                                                          promote=True))
+            with contextlib.redirect_stdout(io.StringIO()):
+                bm.finish('cold', outputs)
+            self.assertEqual(counts['scans'], {'early': 1, 'dts': 1, 'patches': 1})
+            self.assertTrue(all(value == 1 for value in counts['hash'].values()))
+            self.assertIn('out/integration/mock.adt', counts['hash'])
+        finally:
+            bm._hash_path = original_hash
+            Path.rglob = original_rglob
 
     def test_option_normalization_matches_spec(self):
         bm = self.bm
