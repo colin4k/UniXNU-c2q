@@ -25,10 +25,14 @@ enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_
                 CTX_SND_EARLY, CTX_SND_LATE, CTX_SND_TIE_WIN, CTX_SND_TIE_LOSE };
 _Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
-enum { IPC_VARIANTS = CTX_SND_TIE_LOSE - CTX_RCV_EARLY + 1 };
+enum { IPC_VARIANTS = CTX_SND_TIE_LOSE - CTX_RCV_EARLY + 1, DUAL_VARIANTS = 6 };
 static bool ipc_irq;
-static unsigned dual_high, dual_timeout, dual_resumes, dual_boosts, dual_restores;
-static unsigned dual_first(void) { return dual_timeout ? 3-dual_timeout : dual_high; }
+enum chain_case { NO_CHAIN, CHAIN_NORMAL, CHAIN_REKEY, CHAIN_LEAF, CHAIN_MIDDLE };
+static enum chain_case chain_mode;
+static unsigned dual_high, pair_timeout, pair_resumes, pair_boosts, pair_restores;
+static bool two_senders(void) { return dual_high || chain_mode; }
+static void chain_report(uint64_t *);
+static unsigned dual_first(void) { return pair_timeout ? 3-pair_timeout : dual_high; }
 static void dual_report(void);
 static unsigned ipc_irqs, ipc_eois;
 static void port_irq_complete(const uint64_t *);
@@ -177,7 +181,7 @@ static void initialize_slot(unsigned i, unsigned generation)
         const int priorities[] = {31,20,70};
         s->thread.sched_pri = scenario == CTX_PRIORITY ? priorities[i] : BASEPRI_DEFAULT;
     }
-    if (dual_high && !i) {
+    if (two_senders() && !i) {
         s->thread.sched_mode = TH_MODE_FIXED;
         s->thread.base_pri = s->thread.sched_pri = 10;
         priority_queue_init(&s->thread.base_inheritor_queue);
@@ -211,12 +215,18 @@ thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
     unsigned base = CTX_SND_TIE_LOSE + IPC_VARIANTS + 1;
-    check(which < base+6);
-    if (which >= base) {
+    unsigned chain_base = base + DUAL_VARIANTS;
+    check(which < chain_base+CHAIN_MIDDLE);
+    if (which >= chain_base) {
+        chain_mode = which-chain_base+1;
+        pair_timeout = chain_mode == CHAIN_LEAF ? 1 : chain_mode == CHAIN_MIDDLE ? 2 : 0;
+        ipc_irq = pair_timeout != 0;
+        scenario = CTX_SEND;
+    } else if (which >= base) {
         unsigned sender = 1 + (which-base)%2;
-        dual_timeout = which >= base+2 ? sender : 0;
+        pair_timeout = which >= base+2 ? sender : 0;
         dual_high = which >= base+4 ? 3-sender : sender;
-        ipc_irq = dual_timeout != 0;
+        ipc_irq = pair_timeout != 0;
         scenario = CTX_SEND;
     } else {
         ipc_irq = which > CTX_SND_TIE_LOSE;
@@ -256,18 +266,18 @@ void ctx_sample(thread_t last, uint64_t *regs, unsigned depth)
     if (kernel_workers() && last && last != &slots[0].thread) {
         unsigned index = last == &slots[1].thread ? 1 : 2;
         check(last == &slots[index].thread);
-        if (dual_high && switches%9 >= 2 && switches%9 <= 6) {
+        if (two_senders() && switches%9 >= 2 && switches%9 <= 6) {
             check(last->active && last->state == TH_WAIT);
-        } else if (!dual_high && blocking_ipc() && switches%5 == 2) {
+        } else if (!two_senders() && blocking_ipc() && switches%5 == 2) {
             check(index == 1 && last->state == port_wait_state() && last->active);
         } else {
             kthread_call(WORKER_OFF_CORE,last,index,0);
         }
     }
     if (kernel_workers() && active) {
-        bool resumed = dual_high ? switches%9 >= 7 : blocking_ipc() && switches%5 == 4;
+        bool resumed = two_senders() ? switches%9 >= 7 : blocking_ipc() && switches%5 == 4;
         if (resumed) {
-            check(active == (dual_high ? switches%9-6 : 2));
+            check(active == (two_senders() ? switches%9-6 : 2));
             check(current_thread()->active && current_thread()->state == TH_RUN);
         } else {
             kthread_call(WORKER_RUNNING,current_thread(),active,0);
@@ -327,7 +337,7 @@ static void priority_event(thread_t old)
 unsigned ctx_complete(void)
 {
     if (scenario >= CTX_PAGES && !dynamic_stack()) return true;
-    if (dual_high) return switches == 72;
+    if (two_senders()) return switches == 72;
     if (pool_case()) return switches == (blocking_ipc() ? 40 : 24);
     if (wait_case()) return switches == (scenario == CTX_EVENT ? 4 : 5);
     return switches == (scenario == CTX_PRIORITY ? 7 : scenario == CTX_FIFO ? 60 : 64);
@@ -341,8 +351,8 @@ static thread_t publish_switch(thread_t old, thread_t next, unsigned from_irq)
     unsigned i = 0;
     while (i < nthreads && next != &slots[i].thread) ++i;
     check(i < nthreads);
-    if (dual_high) {
-        unsigned first = dual_first();
+    if (two_senders()) {
+        unsigned first = chain_mode ? 2 : dual_first();
         const unsigned order[] = {0,1,2,0,first,3-first,0,1,2};
         check(i == order[switches%9]);
     } else if (blocking_ipc()) {
@@ -694,7 +704,7 @@ void ctx_report(void)
 {
     identity();
     audit_ready();
-    check(!active && visits[0]+visits[1]+visits[2]+dual_resumes == switches+1);
+    check(!active && visits[0]+visits[1]+visits[2]+pair_resumes == switches+1);
     if (scenario == CTX_PRIORITY) {
         check(slots[1].thread.state == TH_WAIT && slots[2].thread.state == TH_WAIT);
     }
@@ -703,9 +713,11 @@ void ctx_report(void)
         check(results[21]==EndOfAllTime && results[22]==0x7fffffff);
     }
     results[10] = rate;
-    if (dual_high) {
-        unsigned variant = !dual_timeout ? dual_high :
-            dual_timeout + (dual_timeout == dual_high ? 2 : 4);
+    if (chain_mode) {
+        results[11] = CTX_SND_TIE_LOSE + IPC_VARIANTS + DUAL_VARIANTS + chain_mode;
+    } else if (dual_high) {
+        unsigned variant = !pair_timeout ? dual_high :
+            pair_timeout + (pair_timeout == dual_high ? 2 : 4);
         results[11] = CTX_SND_TIE_LOSE + IPC_VARIANTS + variant;
     } else {
         results[11] = scenario + (ipc_irq ? IPC_VARIANTS : 0);
@@ -766,7 +778,7 @@ void ctx_report(void)
         if (kernel_workers()) {
             kthread_call(WORKER_DONE,NULL,0,(uintptr_t)worker_report);
             if (blocking_ipc()) {
-                if (dual_high) dual_report();
+                if (two_senders()) dual_report();
                 else check(probe_samples == 32 && blocked == 8 && awakened == 24 && !serviced);
                 check(!wait_port && !in_port_lock && !channel_lock && !wait_preempt && !locked_waiter);
             } else {
@@ -779,8 +791,9 @@ void ctx_report(void)
         probe_finish();
         if (kernel_workers()) {
             for (unsigned i=0;i<4;i++) results[18+i] = internal_case() ? native_report[i] : worker_report[i];
-            if (dual_high) {
-                check(worker_report[0] == dual_first() && worker_report[2] == dual_boosts);
+            if (chain_mode) chain_report(worker_report);
+            else if (dual_high) {
+                check(worker_report[0] == dual_first() && worker_report[2] == pair_boosts);
             } else if (ipc_irq) results[20] = ipc_eois;
         }
         return;

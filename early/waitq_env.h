@@ -1,7 +1,7 @@
-// Single CPU. One FIFO for event tests or one priority waitq for a port.
+// Single CPU. An event FIFO or up to two distinct port priority queues.
 // The port interlock belongs to the IPC unit. Its callback checks ownership.
 static struct waitq channel;
-static struct turnstile port_ts;
+static struct turnstile port_ts, relay_ts;
 static struct waitq *wait_port;
 static bool in_port_lock;
 static thread_t locked_waiter;
@@ -15,9 +15,10 @@ static struct waitq *local_safeq(waitq_t q)
 }
 static bool local_queue(struct waitq *q)
 {
-    return q == &channel || q == &port_ts.ts_waitq;
+    return q == &channel || q == &port_ts.ts_waitq || q == &relay_ts.ts_waitq;
 }
 static int channel_lock, wait_preempt;
+static struct waitq *locked_queue;
 static void lock_waiter(thread_t t)
 {
     check(!ml_get_interrupts_enabled() && !locked_waiter && t);
@@ -30,22 +31,25 @@ static void unlock_waiter(thread_t t)
 }
 static void init_ticket(hw_lck_ticket_t *ticket)
 {
-    check((ticket == &channel.waitq_interlock || ticket == &port_ts.ts_waitq.waitq_interlock) && !channel_lock);
+    check((ticket == &channel.waitq_interlock || ticket == &port_ts.ts_waitq.waitq_interlock ||
+           ticket == &relay_ts.ts_waitq.waitq_interlock) && !channel_lock);
     ticket->lck_valid = 1;
 }
 void waitq_lock(waitq_t q)
 {
     check(!ml_get_interrupts_enabled() && local_queue(q.wq_q) && waitq_valid(q));
     take(&channel_lock);
+    locked_queue = q.wq_q;
 }
 bool waitq_held(waitq_t q)
 {
     if (wait_port && q.wq_q == wait_port) return in_port_lock;
-    return local_queue(q.wq_q) && channel_lock;
+    return channel_lock && locked_queue == q.wq_q;
 }
 void waitq_unlock(waitq_t q)
 {
     check(waitq_held(q) && (!locked_waiter || (locked_waiter->state & TH_WAKING)));
+    locked_queue = NULL;
     drop(&channel_lock);
 }
 
@@ -73,7 +77,7 @@ void waitq_unlock(waitq_t q)
 #define is_kerneltask(...) (queue_failed(),false)
 #undef turnstile_stats_update
 #define turnstile_stats_update(...)
-#define turnstile_update_inheritor_locked(ts) check((ts)==&port_ts && !(ts)->ts_inheritor)
+#define turnstile_update_inheritor_locked(ts) check(((ts)==&port_ts || (ts)==&relay_ts) && !(ts)->ts_inheritor)
 #define turnstile_kernel_update_inheritor_on_wake_locked(...) queue_failed()
 #ifndef max
 #define max(a,b) MAX(a,b)

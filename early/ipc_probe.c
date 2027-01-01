@@ -11,7 +11,8 @@ static void dispose_port(ipc_port_t p)
     ++destroyed;
 }
 
-static mach_port_name_t previous_name, live_name;
+static mach_port_name_t previous_name, names[2];
+#define live_name (names[endpoint_index])
 static unsigned receives, sends, denied, stale;
 
 // Entry zero heads the free list. Check the full permutation after every
@@ -23,11 +24,14 @@ static void check_table(ipc_space_t s)
     is_write_lock(s);
     ipc_entry_table_t table = is_active_table(s);
     task_check(ipc_entry_table_count(table) == IPC_ENTRY_TABLE_MIN);
-    task_check(s->is_table_free == IPC_ENTRY_TABLE_MIN-1-port_live && !s->is_table_hashed);
+    task_check(s->is_table_free == IPC_ENTRY_TABLE_MIN-1-live_ports[0]-live_ports[1] && !s->is_table_hashed);
     unsigned seen = 1;
-    if (port_live) {
-        task_check(MACH_PORT_INDEX(live_name) < IPC_ENTRY_TABLE_MIN);
-        seen |= 1u << MACH_PORT_INDEX(live_name);
+    for (unsigned n=0;n<2;n++) {
+        if (!live_ports[n]) continue;
+        unsigned i = MACH_PORT_INDEX(names[n]);
+        task_check(i < IPC_ENTRY_TABLE_MIN && !(seen & (1u<<i)));
+        task_check(entries[i].ie_object == ip_to_object(&endpoints[n]));
+        seen |= 1u << i;
     }
     for (unsigned i=entries[0].ie_next;i;i=entries[i].ie_next) {
         task_check(i < IPC_ENTRY_TABLE_MIN && !(seen & (1u << i)));
@@ -72,9 +76,17 @@ static void check_stale(ipc_space_t s, mach_port_name_t name)
     ++stale;
 }
 
+static unsigned chain_rounds;
+static void chain_ipc(unsigned, port_callback_t, struct port_clock *);
+
 void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, port_callback_t callback, struct port_clock *clock)
 {
     thread_t t = current_thread();
+    if (count == CHAIN_SEND_COUNT) {
+        task_check(with_send && !small && callback && clock);
+        chain_ipc(index,callback,clock);
+        return;
+    }
     bool pair = count == DUAL_SEND_COUNT;
     if (pair && (index == 0 || index == 3)) {
         task_check(callback && dual && with_send && clock && !small && t->thread_id == 0xa1);
@@ -164,6 +176,18 @@ static void close_space(task_t t, volatile uint64_t *report)
     is_release(s);
     task_check(space_freed && !os_atomic_load(&namespace.is_bits,relaxed));
     if (report) {
+        if (chain_rounds) {
+            task_check(chain_rounds == 8 && destroyed == 16 && no_senders == 16 && stale == 30);
+            task_check(!chained && !bridge && !sleeper && !ipc_time && !sending && !detached);
+            task_check(sleeps == 16 && woken+timeouts == sleeps && timed_waits == timeouts);
+            task_check(posted == removed && posted == delivered && delivered == 96-timeouts);
+            task_check(!live_ports[0] && !live_ports[1] && !in_flight[0] && !in_flight[1]);
+            report[0] = woken;
+            report[1] = destroyed;
+            report[2] = timeouts;
+            report[3] = delivered;
+            return;
+        }
         task_check(destroyed == 8 && receives == 8 && sends + denied == 8 && stale == 15);
         if (first_sender) {
             task_check(!dual && !sending && !bridge && !ipc_time && !detached && !sleeper);

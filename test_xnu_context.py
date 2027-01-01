@@ -21,6 +21,13 @@ def record(case,hz):
         return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
     if case=='ctxrefault':
         return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    chain = {
+        'ctxchain':(69,25,2510,0,96), 'ctxchainrekey':(70,29,2910,0,96),
+        'ctxchainleaf':(71,25,1616,8,88), 'ctxchainmid':(72,25,2510,8,88),
+    }
+    if case in chain:
+        mode,peak,remaining,timeouts,delivered = chain[case]
+        return header + [mode,72,0,25,16,32,42,peak,remaining,timeouts,delivered,0xffffffff,5,108]
     dual = {
         'ctxdualb':(63,1,0,16,56), 'ctxdualc':(64,2,0,16,56),
         'ctxdualexpireb':(65,2,8,8,48), 'ctxdualexpirec':(66,1,8,8,48),
@@ -290,6 +297,31 @@ class ThreadContext(unittest.TestCase):
                 verify_events(tail,round_events(head)*8)
             with self.assertRaises(ValueError):
                 verify_events(head,round_events(tail)*8)
+
+    def test_two_port_dependency_evidence(self):
+        from trace_ipc import round_events, verify_events
+        from xnu_context import CHAIN
+        for case in CHAIN:
+            events = round_events(case)*8
+            verify_events(case,events)
+            for name in ('chain_attach','chain_propagate','thread_update_turnstile_promotion_locked',
+                         'chain_detach','thread_remove_turnstile_promotion','chain_close'):
+                broken = events.copy()
+                broken.remove(name)
+                with self.assertRaises(ValueError):
+                    verify_events(case,broken)
+        # Both timeout modes have the same delivery count. They must differ
+        # in the observed C/A priorities and the second propagation step.
+        for expected,wrong in [('ctxchainmid','ctxchainleaf'),('ctxchainleaf','ctxchainmid')]:
+            with self.assertRaises(ValueError):
+                verify_events(expected,round_events(wrong)*8)
+            for hz in RATES:
+                words = record(expected,hz)
+                words[19] = record(wrong,hz)[19]
+                with self.assertRaisesRegex(ValueError,'after_detach'):
+                    verify(serial(words),expected,hz)
+        with self.assertRaises(ValueError):
+            verify_events('ctxchainrekey',round_events('ctxchain')*8)
 
     def test_ipc_irq_source_and_return(self):
         from trace_ipc import round_events, verify_events

@@ -72,7 +72,7 @@ void ipc_unmap_gic(void)
 
 void port_timer_irq(uint64_t id, const uint64_t *frame)
 {
-    check(id == 27 && active == (dual_timeout ? 0 : 2) && !irq_frame && ipc_irqs == ipc_eois);
+    check(id == 27 && active == (pair_timeout ? 0 : 2) && !irq_frame && ipc_irqs == ipc_eois);
     check((uintptr_t)frame >= (uintptr_t)slots[active].area->stack);
     check((uintptr_t)frame+176 <= (uintptr_t)&slots[active].area->context);
     check(frame[20] == (uintptr_t)ipc_irq_resume && (frame[21] & 0x8f) == 5);
@@ -85,7 +85,7 @@ void port_timer_irq(uint64_t id, const uint64_t *frame)
 
 static void port_irq_complete(const uint64_t *frame)
 {
-    check(active == (dual_timeout ? 0 : 2) && frame == irq_frame && ipc_irqs == ipc_eois+1);
+    check(active == (pair_timeout ? 0 : 2) && frame == irq_frame && ipc_irqs == ipc_eois+1);
     check(!ppi_state(0x300) && !ppi_state(0x200));
     irq_frame = NULL;
     ++ipc_eois;

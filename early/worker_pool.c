@@ -50,8 +50,9 @@ static void reap_workers(void)
 
 static thread_t pool_dispatch(thread_t old)
 {
-    if (dual_high && switches%9 && switches%9 < 7) {
-        dual_dispatch(old);
+    if (two_senders() && switches%9 && switches%9 < 7) {
+        if (chain_mode) chain_dispatch(old);
+        else dual_dispatch(old);
     } else if (!active) {
         if (!switches) {
             if (kernel_workers()) {
@@ -73,7 +74,7 @@ static thread_t pool_dispatch(thread_t old)
         check(spawn_worker() && spawn_worker() && !spawn_worker());
         make_ready(old);
     } else {
-        if (dual_high) {
+        if (two_senders()) {
             check(switches%9 == active+6);
         } else if (blocking_ipc()) {
             if (switches%5 != 4) {

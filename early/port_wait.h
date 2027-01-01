@@ -1,4 +1,4 @@
-enum { PORT_TIMEOUT_MS = 4, DUAL_SEND_COUNT = MACH_PORT_QLIMIT_DEFAULT+2 };
+enum { PORT_TIMEOUT_MS = 4, DUAL_SEND_COUNT = MACH_PORT_QLIMIT_DEFAULT+2, CHAIN_SEND_COUNT };
 struct port_clock {
     uint64_t (*now)(void);
     uint64_t ticks_per_ms, deadline;

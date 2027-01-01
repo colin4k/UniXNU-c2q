@@ -18,7 +18,9 @@ static void audit_queue(unsigned first, unsigned count, unsigned pending, unsign
     task_check(port_live && !port_locked && !reading && !space_locked && endpoint.ip_fullwaiters == fullwaiters);
     ip_mq_lock(&endpoint);
     task_check(mq->imq_msgcount == count+reserved && mq->imq_seqno == first);
-    task_check(posted == removed+direct+count && endpoint.ip_srights == 1+count+pending);
+    if (chained) task_check(in_flight[endpoint_index] == count);
+    else task_check(posted == removed+direct+count);
+    task_check(endpoint.ip_srights == 1+count+pending);
     task_check(os_atomic_load(&endpoint.ip_object.io_references,relaxed) == 1+count+pending);
     ipc_kmsg_t k = ipc_kmsg_queue_first(&mq->imq_messages);
     for (unsigned i=first;i<first+count;i++) {

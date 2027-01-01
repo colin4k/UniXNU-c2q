@@ -8,7 +8,7 @@ import tempfile
 
 from qemu_check import boot
 from xnu_cold import RAM
-from xnu_context import DUAL, IRQ_IPC, TIMED_IPC
+from xnu_context import CHAIN, DUAL, IRQ_IPC, TIMED_IPC
 from xnu_platform import BASE
 from xnu_timer import RATES
 
@@ -38,7 +38,35 @@ def dual_events(case):
     return events + ['dual_read']
 
 
+def chain_events(case):
+    events = ['chain_open'] + ['pair_block']*2
+    if case in CHAIN[2:]:
+        timed = 1 if case == 'ctxchainleaf' else 2
+        events[timed:timed] = ['ipc_deadline','timer_call_enter_with_leeway']
+    update = 'turnstile_update_thread_promotion_locked'
+    push = [update,'thread_update_turnstile_promotion_locked','chain_policy']
+    events += ['chain_start',update,update]
+    events += ['chain_attach','thread_add_turnstile_promotion','chain_policy']*2
+    events += ['chain_propagate'] + push + ['chain_check']
+    if case == 'ctxchainrekey':
+        events += (['chain_propagate'] + push*2 + ['chain_check'])*2
+    detach = ['chain_detach','thread_remove_turnstile_promotion','chain_policy']
+    if case in CHAIN[2:]:
+        events += ['ipc_wait_irq','port_timer_irq','rtclock_intr','thread_timer_expire',
+                   'waitq_pull_thread_locked','ctx_returned'] + detach
+        if case == 'ctxchainleaf':
+            events += ['chain_propagate'] + push
+    for timeout in ('ctxchainmid','ctxchainleaf'):
+        events.append('chain_receive')
+        if case != timeout:
+            events += ['waitq_wakeup64_one','sched_thread_promote_reason'] + detach
+            events.append('sched_thread_unpromote_reason')
+    return events + ['chain_close']
+
+
 def round_events(case):
+    if case in CHAIN:
+        return chain_events(case)
     if case in DUAL:
         return dual_events(case)
     if case not in TIMED_IPC + IRQ_IPC:
@@ -79,6 +107,8 @@ def entry_points(elf):
     names = set(round_events('ctxrcvlateirq')) | {'Switch_context','ipc_mqueue_post','ipc_port_release_send'}
     if elf.stem in DUAL:
         names.update(dual_events('ctxdualexpireb'))
+    if elf.stem in CHAIN:
+        names.update(chain_events('ctxchainleaf'))
     # The scheduler runs at the identity alias and IPC at the high kernel alias.
     return {symbols[name]+offset:name for name in names for offset in (0,BASE-RAM)}
 
@@ -96,7 +126,9 @@ def check_trace(case,hz):
                 calls.append(points[int(match[1],16)])
     totals = Counter(calls)
     sender = case.startswith('ctxsnd')
-    if case in DUAL:
+    if case in CHAIN:
+        counts = (72,88 if case in CHAIN[2:] else 96,96)
+    elif case in DUAL:
         posted = 48 if case in DUAL[2:] else 56
         counts = (72,posted,posted+16)
     else:
@@ -109,6 +141,6 @@ def check_trace(case,hz):
 
 
 if __name__ == '__main__':
-    for case in TIMED_IPC + IRQ_IPC + DUAL:
+    for case in TIMED_IPC + IRQ_IPC + DUAL + CHAIN:
         for hz in RATES:
             check_trace(case,hz)

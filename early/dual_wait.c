@@ -4,21 +4,25 @@ static unsigned attached, reserved, owner_updates;
 static thread_t owner;
 static struct waitq *dual_safe;
 
+static boolean_t chain_policy(thread_t);
+static bool applying_chain_policy;
 static void apply_fixed_priority(thread_t t, int pri)
 {
     check(t == locked_waiter && t->sched_mode == TH_MODE_FIXED && !t->__runq.runq);
-    if (!dual_high) {
+    if (!two_senders()) {
         check(pri == MAXPRI_KERNEL && pri == t->sched_pri);
         return;
     }
-    if (t == owner) {
+    if (applying_chain_policy) {
+        check(chain_mode && (t == current_thread() || t->state == TH_WAIT) && pri == t->base_pri);
+    } else if (t == owner) {
         check(!active && t == current_thread() && pri == t->base_pri);
     } else if (t->sched_flags & TH_SFLAG_WAITQ_PROMOTED) {
         check(t != current_thread() && pri == MINPRI_WAITQ && t->sched_pri < pri);
-        ++dual_boosts;
+        ++pair_boosts;
     } else {
         check(t == current_thread() && t->sched_pri == MINPRI_WAITQ && pri == t->base_pri);
-        ++dual_restores;
+        ++pair_restores;
     }
     t->sched_pri = pri;
     if (t == current_thread()) test_proc.current_pri = pri;
@@ -26,8 +30,9 @@ static void apply_fixed_priority(thread_t t, int pri)
 
 // Fixed-priority test policy for the receiver only. XNU owns both heaps and
 // computes the effective priority. The full task QoS policy is not linked.
-static boolean_t dual_user_policy(thread_t t)
+static boolean_t pair_user_policy(thread_t t)
 {
+    if (chain_mode) return chain_policy(t);
     check(t == owner && t == locked_waiter && t == current_thread());
     int push = thread_get_inheritor_turnstile_base_priority(t);
     if (t->user_promotion_basepri == MIN(push,MAXPRI_USER)) return FALSE;
@@ -84,7 +89,7 @@ static void dual_removed(thread_t t)
     waitq_lock(dual_safe);
     check(t->state == TH_RUN && waitq_is_null(t->waitq));
     bool changed = turnstile_recompute_priority_locked(&port_ts);
-    unsigned removed_id = dual_timeout ? dual_timeout : dual_high;
+    unsigned removed_id = pair_timeout ? pair_timeout : dual_high;
     if (dual_top()) {
         check(t == &slots[removed_id].thread && dual_top() == &slots[3-removed_id].thread);
         unsigned remaining = removed_id == dual_high ? 20 : 25;
@@ -103,6 +108,81 @@ static void dual_removed(thread_t t)
     }
     waitq_unlock(dual_safe);
     identity();
+}
+
+// Shared boundaries for both two-sender experiments.
+static void pair_wait(struct waitq *safe, thread_t t)
+{
+    uint64_t deadline = 0;
+    if (active == pair_timeout) {
+        deadline = ipc_clock.deadline;
+        check(deadline-started_at == rate/250 && rate%1000 == 0);
+        t->wait_timer = &alarm_call;
+        timer_call_setup(&alarm_call,thread_timer_expire,t);
+    }
+    check(waitq_assert_wait64_leeway(safe,IPC_MQUEUE_FULL,THREAD_ABORTSAFE,
+        TIMEOUT_URGENCY_USER_NORMAL,deadline,TIMEOUT_NO_LEEWAY) == THREAD_WAITING);
+}
+
+static void pair_send(thread_t self, unsigned ticket, port_callback_t callback)
+{
+    if (active == 1) {
+        if (!blocked && pair_timeout) init_timer_queue();
+        ipc_clock = (struct port_clock){ .now = port_now, .ticks_per_ms = rate/1000,
+                                        .expire = pair_timeout };
+    }
+    ipc_call(active,true,ticket,false,callback,&ipc_clock);
+    identity();
+    check(self->sched_pri == self->base_pri && !(self->sched_flags & TH_SFLAG_WAITQ_PROMOTED));
+    self->state = TH_WAIT; // park until A has audited and closed the port
+}
+
+static void pair_expire(void)
+{
+    check(local_cpu->rtclock_timer.queue.count == 1 && local_cpu->rtcPop == ipc_clock.deadline);
+    check(mach_absolute_time() < local_cpu->rtcPop);
+    ipc_wait_irq();
+    check(!ml_get_interrupts_enabled() && expirations == blocked/2 && ipc_eois == expirations);
+    check(local_cpu->cpu_stat.timer_cnt == expirations && !local_cpu->rtclock_timer.queue.count);
+    check(local_cpu->rtclock_timer.deadline == EndOfAllTime && !alarm_call.tc_queue);
+}
+
+static thread_t pair_block(thread_t self)
+{
+    check(self->state == (TH_RUN|TH_WAIT));
+    check(self->wait_event == IPC_MQUEUE_FULL && self->wait_result == THREAD_WAITING);
+    check(self->block_hint == kThreadWaitPortSend && self->at_safe_point);
+    self->state = TH_WAIT;
+    ++blocked;
+    thread_t next = sched_traditional_choose_thread(&test_proc,NOPRI,AST_NONE);
+    check(next == &slots[active == 1 ? 2 : 0].thread);
+    thread_t last = Switch_context(self,NULL,publish_switch(self,next,0));
+    identity();
+    audit_ready();
+    check(self == current_thread() && last == previous && self->state == TH_RUN);
+    check(waitq_wait_possible(self) && !self->block_hint && !self->pending_block_hint);
+    if (active == pair_timeout) {
+        check(self->wait_result == THREAD_TIMED_OUT && self->sched_pri == self->base_pri);
+        check_disarmed(self);
+        self->wait_timer = NULL;
+    } else {
+        check(self->wait_result == THREAD_AWAKENED && self->sched_pri == MINPRI_WAITQ);
+    }
+    probe_stack(slots[active].area,(uintptr_t)__builtin_frame_address(0));
+    ++pair_resumes;
+    return self;
+}
+
+static void resume_for_exit(thread_t self)
+{
+    for (unsigned i=1;i<=2;i++) {
+        thread_t t = &slots[i].thread;
+        check(t->state == TH_WAIT && waitq_wait_possible(t));
+        t->base_pri = t->sched_pri = i == 1 ? MAXPRI_KERNEL : BASEPRI_KERNEL;
+        t->state = TH_RUN;
+        make_ready(t);
+    }
+    make_ready(self);
 }
 
 static thread_t dual_event(enum port_action op, struct waitq *q, thread_t t)
@@ -136,42 +216,14 @@ static thread_t dual_event(enum port_action op, struct waitq *q, thread_t t)
     }
     check(q == wait_port && *slot == &port_ts);
     if (op == PORT_BLOCK) {
-        check(active == attached && self->state == (TH_RUN|TH_WAIT));
-        check(self->wait_event == IPC_MQUEUE_FULL && self->wait_result == THREAD_WAITING);
-        check(self->block_hint == kThreadWaitPortSend && self->at_safe_point);
-        self->state = TH_WAIT;
-        ++blocked;
-        thread_t next = sched_traditional_choose_thread(&test_proc,NOPRI,AST_NONE);
-        check(next == &slots[active == 1 ? 2 : 0].thread);
-        thread_t last = Switch_context(self,NULL,publish_switch(self,next,0));
-        identity();
-        audit_ready();
-        check(self == current_thread() && last == previous && self->state == TH_RUN);
-        check(waitq_wait_possible(self) && !self->block_hint && !self->pending_block_hint);
-        if (active == dual_timeout) {
-            check(self->wait_result == THREAD_TIMED_OUT && self->sched_pri == (active == dual_high ? 25 : 20));
-            check_disarmed(self);
-            self->wait_timer = NULL;
-        } else {
-            check(self->wait_result == THREAD_AWAKENED && self->sched_pri == MINPRI_WAITQ);
-        }
-        probe_stack(slots[active].area,(uintptr_t)__builtin_frame_address(0));
-        ++dual_resumes;
-        return self;
+        check(active == attached);
+        return pair_block(self);
     }
     in_port_lock = true;
     thread_t result = NULL;
     if (op == PORT_WAIT) {
         check(active == attached && self == t && !t->wait_timer);
-        uint64_t deadline = 0;
-        if (active == dual_timeout) {
-            deadline = ipc_clock.deadline;
-            check(deadline-started_at == rate/250 && rate%1000 == 0);
-            t->wait_timer = &alarm_call;
-            timer_call_setup(&alarm_call,thread_timer_expire,t);
-        }
-        check(waitq_assert_wait64_leeway(dual_safe,IPC_MQUEUE_FULL,THREAD_ABORTSAFE,
-            TIMEOUT_URGENCY_USER_NORMAL,deadline,TIMEOUT_NO_LEEWAY) == THREAD_WAITING);
+        pair_wait(dual_safe,t);
         check(dual_top() == &slots[1].thread && port_ts.ts_priority == MAXPRI_KERNEL);
     } else if (op == PORT_SPACE) {
         check(!active && attached == 2 && owner && dual_top());
@@ -198,49 +250,29 @@ static void dual_dispatch(thread_t self)
     unsigned step = switches%9;
     const unsigned ticket = DUAL_SEND_COUNT;
     if (step == 1 || step == 2) {
-        if (step == 1) {
-            if (!blocked && dual_timeout) init_timer_queue();
-            ipc_clock = (struct port_clock){ .now = port_now, .ticks_per_ms = rate/1000,
-                                            .expire = dual_timeout };
-        }
-        ipc_call(active,true,ticket,false,dual_event,&ipc_clock);
-        identity();
-        check(self->sched_pri == self->base_pri && !(self->sched_flags & TH_SFLAG_WAITQ_PROMOTED));
-        self->state = TH_WAIT; // park until A has audited and closed the port
+        pair_send(self,ticket,dual_event);
     } else if (step == 3) {
         dual_attach();
-        if (dual_timeout) {
-            check(local_cpu->rtclock_timer.queue.count == 1 && local_cpu->rtcPop == ipc_clock.deadline);
-            check(mach_absolute_time() < local_cpu->rtcPop);
-            ipc_wait_irq();
-            check(!ml_get_interrupts_enabled() && expirations == blocked/2 && ipc_eois == expirations);
-            check(local_cpu->cpu_stat.timer_cnt == expirations && !local_cpu->rtclock_timer.queue.count);
-            check(local_cpu->rtclock_timer.deadline == EndOfAllTime && !alarm_call.tc_queue);
-            dual_removed(&slots[dual_timeout].thread);
+        if (pair_timeout) {
+            pair_expire();
+            dual_removed(&slots[pair_timeout].thread);
         }
         ipc_call(0,true,ticket,false,dual_event,&ipc_clock);
-        check(!owner && READY_QUEUE.count == 2 && reserved == (dual_timeout ? 1 : 2));
+        check(!owner && READY_QUEUE.count == 2 && reserved == (pair_timeout ? 1 : 2));
         make_ready(self);
     } else {
         check(step == 6 && !active && !attached && !reserved && !wait_port);
         ipc_call(3,true,ticket,false,dual_event,&ipc_clock);
-        for (unsigned i=1;i<=2;i++) {
-            thread_t t = &slots[i].thread;
-            check(t->state == TH_WAIT && waitq_wait_possible(t));
-            t->base_pri = t->sched_pri = i == 1 ? MAXPRI_KERNEL : BASEPRI_KERNEL;
-            t->state = TH_RUN;
-            make_ready(t);
-        }
-        make_ready(self);
+        resume_for_exit(self);
     }
 }
 
 static void dual_report(void)
 {
-    check(dual_resumes == 16 && blocked == 16 && awakened == 32 && probe_samples == 48);
+    check(pair_resumes == 16 && blocked == 16 && awakened == 32 && probe_samples == 48);
     check(!attached && !reserved && !owner && !dual_safe && !wait_port && !serviced);
-    check(expirations == (dual_timeout ? 8 : 0) && ipc_irqs == expirations && ipc_eois == ipc_irqs);
-    check(dual_boosts == 16-expirations && dual_restores == dual_boosts);
-    check(owner_updates == (dual_timeout && dual_timeout != dual_high ? 24 : 32));
+    check(expirations == (pair_timeout ? 8 : 0) && ipc_irqs == expirations && ipc_eois == ipc_irqs);
+    check(pair_boosts == 16-expirations && pair_restores == pair_boosts);
+    if (!chain_mode) check(owner_updates == (pair_timeout && pair_timeout != dual_high ? 24 : 32));
     balanced();
 }

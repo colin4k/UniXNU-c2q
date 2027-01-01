@@ -1,4 +1,4 @@
-// A single owner, one live port and one fixed-size table. Unsupported
+// One namespace with up to two live ports. Unsupported
 // side effects must fail the guest rather than silently skipping work.
 #undef OS_REFCNT_DEBUG
 #define OS_REFCNT_DEBUG 0
@@ -9,8 +9,17 @@
 static struct os_refgrp is_refgrp;
 static struct ipc_space namespace;
 static struct ipc_entry entries[IPC_ENTRY_TABLE_MIN];
-static struct ipc_port endpoint;
-static bool space_locked, port_locked, reading, port_live, retired_table, space_freed;
+static struct ipc_port endpoints[2];
+static bool live_ports[2];
+static unsigned endpoint_index;
+#define endpoint (endpoints[endpoint_index])
+#define port_live (live_ports[endpoint_index])
+static bool space_locked, port_locked, reading, retired_table, space_freed;
+static void select_endpoint(unsigned index)
+{
+    task_check(index < 2 && !space_locked && !port_locked && !reading);
+    endpoint_index = index;
+}
 static unsigned destroyed, no_senders;
 static ipc_entry_table_t new_table(unsigned n, unsigned flags)
 {

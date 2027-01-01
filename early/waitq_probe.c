@@ -24,10 +24,10 @@ void thread_go(thread_t t, wait_result_t result, bool handoff)
     if (kernel_workers()) {
         check(t->thread_magic == THREAD_MAGIC);
         if (t->started) {
-            check(blocking_ipc() && (t == &slots[1].thread || (dual_high && t == &slots[2].thread)));
+            check(blocking_ipc() && (t == &slots[1].thread || (two_senders() && t == &slots[2].thread)));
             if (result == THREAD_TIMED_OUT) {
                 check(!in_port_lock && !wait_preempt);
-                if (dual_high) check(dual_timeout && t == &slots[dual_timeout].thread);
+                if (two_senders()) check(pair_timeout && t == &slots[pair_timeout].thread);
                 else check(timed_ipc() && port_expires());
                 check(!t->wait_timer_armed && t->wait_timer_active == 1);
                 check(mach_absolute_time() >= t->wait_timer->tc_soft_deadline);

@@ -40,6 +40,7 @@ def unit(src):
         *functions(right,'kern_return_t ipc_right_destroy'),
         *messages(src),
         (EARLY/'ipc_probe.c').read_text(),
+        (EARLY/'chain_ipc.c').read_text(),
     ])
 
 
