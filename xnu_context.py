@@ -8,7 +8,8 @@ BLOCKING = ('ctxdirect','ctxrequeue')
 SENDERS = ('ctxsend','ctxsendshort')
 TIMED_IPC = ('ctxrcvearly','ctxrcvlate','ctxrcvtiewin','ctxrcvtielose',
              'ctxsndearly','ctxsndlate','ctxsndtiewin','ctxsndtielose')
-IPC = ('ctxipc','ctxrights',*MESSAGES,*BLOCKING,*SENDERS,*TIMED_IPC)
+IRQ_IPC = tuple(case+'irq' for case in TIMED_IPC)
+IPC = ('ctxipc','ctxrights',*MESSAGES,*BLOCKING,*SENDERS,*TIMED_IPC,*IRQ_IPC)
 KWORKERS = ('ctxkthread','ctxkthreadvm','ctxkreap',*INTERNAL,*IPC)
 BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault','ctxhash','ctxrefault','ctxktask','ctxktaskvm',*KWORKERS)
 PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack',*BOOT)
@@ -46,10 +47,16 @@ def expected(case,hz):
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
         if case in KWORKERS:
-            if case in TIMED_IPC:
-                expired = 8 if case.endswith(('late','tielose')) else 0
+            if case in TIMED_IPC + IRQ_IPC:
+                base = case.removesuffix('irq')
+                expired = 8 if base.endswith(('late','tielose')) else 0
                 fields.update(switches=40,checks_b=16,available=32,grabs=42,woken=8-expired,
-                              timeouts=expired,retries=expired,delivered=48 if case.startswith('ctxsnd') else 8,
+                              timeouts=expired)
+                if case in IRQ_IPC:
+                    fields.update(timer_irqs=16 if base.endswith('late') else 8)
+                else:
+                    fields.update(retries=expired)
+                fields.update(delivered=48 if case.startswith('ctxsnd') else 8,
                               free_bitmap=0xffffffff,root_fault=5,data_aborts=108)
                 return fields
             if case in SENDERS:

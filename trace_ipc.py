@@ -8,24 +8,28 @@ import tempfile
 
 from qemu_check import boot
 from xnu_cold import RAM
-from xnu_context import TIMED_IPC
+from xnu_context import IRQ_IPC, TIMED_IPC
 from xnu_platform import BASE
 from xnu_timer import RATES
 
 
 def round_events(case):
-    if case not in TIMED_IPC:
+    if case not in TIMED_IPC + IRQ_IPC:
         raise ValueError('Unknown timed IPC case')
-    events = ['ipc_deadline','timer_call_enter_with_leeway','timer_call_enter_with_leeway','rtclock_intr']
-    expired = case.endswith(('late','tielose'))
+    irq = case in IRQ_IPC
+    base = case.removesuffix('irq')
+    enter = ['ipc_wait_irq','port_timer_irq','rtclock_intr'] if irq else ['rtclock_intr']
+    leave = ['ctx_returned'] if irq else []
+    events = ['ipc_deadline','timer_call_enter_with_leeway','timer_call_enter_with_leeway'] + enter
+    expired = base.endswith(('late','tielose'))
     if expired:
         events += ['thread_timer_expire','waitq_pull_thread_locked']
-    if case.endswith('late'):
-        events.append('rtclock_intr')
+    if base.endswith('late'):
+        events += leave + enter
     events.append('peer_fire')
-    # Both timers are probed for stale entries at the end of each round.
-    # A normal wake also cancels the armed wait timer inside thread_unblock.
-    return events + ['timer_call_cancel']*(2 if expired else 3)
+    if not expired:
+        events.append('timer_call_cancel')  # thread_unblock cancels B before EOI
+    return events + leave + ['timer_call_cancel']*2  # stale entry probes
 
 
 def verify_events(case,events):
@@ -45,7 +49,7 @@ def entry_points(elf):
         fields = line.split()
         if len(fields) == 3 and fields[1] in ('t','T'):
             symbols[fields[2]] = int(fields[0],16)
-    names = set(round_events('ctxrcvlate')) | {'Switch_context','ipc_mqueue_post','ipc_port_release_send'}
+    names = set(round_events('ctxrcvlateirq')) | {'Switch_context','ipc_mqueue_post','ipc_port_release_send'}
     # The scheduler runs at the identity alias and IPC at the high kernel alias.
     return {symbols[name]+offset:name for name in names for offset in (0,BASE-RAM)}
 
@@ -72,6 +76,6 @@ def check_trace(case,hz):
 
 
 if __name__ == '__main__':
-    for case in TIMED_IPC:
+    for case in TIMED_IPC + IRQ_IPC:
         for hz in RATES:
             check_trace(case,hz)

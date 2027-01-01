@@ -27,6 +27,10 @@ def record(case,hz):
         'ctxsndearly':(51,8,0,48), 'ctxsndlate':(52,0,8,48),
         'ctxsndtiewin':(53,8,0,48), 'ctxsndtielose':(54,0,8,48),
     }
+    if case.endswith('irq') and case[:-3] in timed:
+        mode,woken,expired,delivered = timed[case[:-3]]
+        irqs = 16 if mode in (48,52) else 8
+        return header + [mode+8,40,0,9,16,32,42,woken,expired,irqs,delivered,0xffffffff,5,108]
     if case in timed:
         mode,woken,expired,delivered = timed[case]
         return header + [mode,40,0,9,16,32,42,woken,expired,expired,delivered,0xffffffff,5,108]
@@ -252,6 +256,27 @@ class ThreadContext(unittest.TestCase):
         events[pos],events[pos-2] = events[pos-2],events[pos]
         with self.assertRaises(ValueError):
             verify_events(case,events)
+
+    def test_ipc_irq_source_and_return(self):
+        from trace_ipc import round_events, verify_events
+        from xnu_context import IRQ_IPC
+        for case in IRQ_IPC:
+            events = round_events(case)*8
+            verify_events(case,events)
+            for event in ('ipc_wait_irq','port_timer_irq','ctx_returned'):
+                broken = events.copy()
+                broken.remove(event)
+                with self.assertRaises(ValueError):
+                    verify_events(case,broken)
+            with self.assertRaises(ValueError):
+                verify_events(case,round_events(case[:-3])*8)
+            for hz in RATES:
+                with self.assertRaisesRegex(ValueError,'mode'):
+                    verify(serial(record(case[:-3],hz)),case,hz)
+                words = record(case,hz)
+                words[20] = 0
+                with self.assertRaisesRegex(ValueError,'timer_irqs'):
+                    verify(serial(words),case,hz)
 
     def test_ipc_ties_cannot_swap_outcomes(self):
         for prefix in ('ctxrcv','ctxsnd'):

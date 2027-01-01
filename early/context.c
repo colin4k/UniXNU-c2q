@@ -25,6 +25,11 @@ enum scenario { CTX_PAIR, CTX_IRQ_PAIR, CTX_WAKING, CTX_FIFO, CTX_PRIORITY, CTX_
                 CTX_SND_EARLY, CTX_SND_LATE, CTX_SND_TIE_WIN, CTX_SND_TIE_LOSE };
 _Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
+enum { IPC_VARIANTS = CTX_SND_TIE_LOSE - CTX_RCV_EARLY + 1 };
+static bool ipc_irq;
+static unsigned ipc_irqs, ipc_eois;
+static void port_irq_complete(const uint64_t *);
+void port_timer_irq(uint64_t, const uint64_t *);
 static struct slot slots[3];
 static unsigned nthreads;
 static thread_t previous;
@@ -197,8 +202,9 @@ static void initialize_slot(unsigned i, unsigned generation)
 thread_t ctx_init(uint64_t hz, unsigned which)
 {
     rate = hz;
-    check(which <= CTX_SND_TIE_LOSE);
-    scenario = which;
+    check(which <= CTX_SND_TIE_LOSE + IPC_VARIANTS);
+    ipc_irq = which > CTX_SND_TIE_LOSE;
+    scenario = ipc_irq ? which - IPC_VARIANTS : which;
     native_pmap = scenario >= CTX_PMAP;
     if (scenario == CTX_RESSTACK || native_pmap) {
         resident_frames = true;
@@ -454,6 +460,10 @@ static void scratch(const uint64_t *frame)
 void ctx_interrupt(uint64_t id, const uint64_t *frame)
 {
     identity();
+    if (ipc_irq) {
+        port_timer_irq(id,frame);
+        return;
+    }
     scratch(frame);
     check((uintptr_t)frame+176 == (uintptr_t)&slots[active].area->context);
     check((frame[21] & 0x8f)==5); // EL1h, IRQ unmasked in interrupted code
@@ -539,6 +549,10 @@ thread_t ctx_irq_exit(void)
 unsigned ctx_returned(const uint64_t *frame)
 {
     identity();
+    if (ipc_irq) {
+        port_irq_complete(frame);
+        return 0;
+    }
     scratch(frame);
     check((uintptr_t)frame+176 == (uintptr_t)&slots[active].area->context);
     returns++;
@@ -663,7 +677,7 @@ void ctx_report(void)
         check(results[21]==EndOfAllTime && results[22]==0x7fffffff);
     }
     results[10] = rate;
-    results[11] = scenario;
+    results[11] = scenario + (ipc_irq ? IPC_VARIANTS : 0);
     results[12] = switches;
     results[13] = preemptions;
     results[14] = visits[0];
@@ -732,6 +746,7 @@ void ctx_report(void)
         probe_finish();
         if (kernel_workers()) {
             for (unsigned i=0;i<4;i++) results[18+i] = internal_case() ? native_report[i] : worker_report[i];
+            if (ipc_irq) results[20] = ipc_eois;
         }
         return;
     }

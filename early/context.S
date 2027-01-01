@@ -256,6 +256,9 @@ yield_loop:
 #endif
 ctx_done:
     bl ctx_report
+#ifdef TEST_IPC_IRQ
+    bl ipc_unmap_gic
+#endif
 #ifdef TEST_VM
     b timer_done
 #else
@@ -324,6 +327,20 @@ spin_\label\()_end:
 worker a,1
 worker b,2
 worker c,3
+
+// Enter with IRQs masked. Only the timed IPC cases enable the timer here.
+// The handler checks that the interrupt actually woke this WFI.
+.global ipc_wait_irq, ipc_irq_resume
+ipc_wait_irq:
+    mov x0,#1
+    msr cntv_ctl_el0,x0
+    isb
+    msr daifclr,#2
+    wfi
+ipc_irq_resume:
+    msr daifset,#2
+    isb
+    ret
 
 queue_irq:
     save_scratch

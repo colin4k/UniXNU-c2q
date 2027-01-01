@@ -1,5 +1,96 @@
-// The VM probes retain their bootstrap mappings, which omit GIC MMIO.
-// Poll the guest clock with IRQs masked and dispatch the XNU timer queue.
+// QEMU virt only. Borrow two identity-mapped pages just past the VM frame
+// arena. TTBR0[0] is empty at entry and must be empty again before exit.
+#define GIC_TABLE (PROBE_PA + PROBE_COUNT * PROBE_PAGE)
+#define GIC_PPI (1u << 27)
+static const uintptr_t gic_pages[] = { 0x08000000, 0x080a0000, 0x080b0000 };
+static volatile uint64_t *gic_root;
+static const uint64_t *irq_frame;
+extern void ipc_wait_irq(void), ipc_irq_resume(void);
+
+static void check_gic_window(bool mapped_now)
+{
+    for (unsigned i=0; i<3; i++) {
+        uintptr_t pa = gic_pages[i];
+        if (mapped_now) {
+            probe_translation(pa,pa,true);
+            // GICD starts on a 2 MiB boundary. Its left guard has no L2 entry.
+            probe_fault(pa-PROBE_PAGE,false,i == 0 ? 6 : 7);
+            uint64_t *l3 = (uint64_t *)(GIC_TABLE+PROBE_PAGE);
+            check(l3[(pa>>12)&511] == (pa | 0x006000000000060fULL));
+            probe_fault(pa+PROBE_PAGE,false,7);
+        } else {
+            probe_fault(pa,true,5);
+        }
+    }
+}
+
+void ipc_map_gic(void)
+{
+    uint64_t tcr = __builtin_arm_rsr64("tcr_el1");
+    check(!ml_get_interrupts_enabled() && (tcr & 63) == 26 && !(tcr & (3UL<<14)));
+    check(((__builtin_arm_rsr64("mair_el1") >> 24) & 255) == 0);
+    uintptr_t root = __builtin_arm_rsr64("ttbr0_el1") & PROBE_MASK;
+    check(root == 0x40010000);
+    gic_root = (volatile uint64_t *)root;
+    check(!*gic_root);
+    check_gic_window(false);
+    probe_translation(GIC_TABLE,GIC_TABLE,true);
+    probe_translation(GIC_TABLE+PROBE_PAGE,GIC_TABLE+PROBE_PAGE,true);
+    uint64_t *l2 = (uint64_t *)GIC_TABLE, *l3 = l2 + 512;
+    __builtin_memset(l2,0,2*PROBE_PAGE);
+    // Device-nGnRnE (AttrIdx 3), EL1 RW, outer shareable, AF, PXN+UXN.
+    for (unsigned i=0; i<3; i++) {
+        uintptr_t pa = gic_pages[i];
+        l3[(pa>>12)&511] = pa | (3ULL<<53) | (1<<10) | (2<<8) | (3<<2) | 3;
+    }
+    l2[gic_pages[0]>>21] = (GIC_TABLE+PROBE_PAGE) | 3;
+    __asm__ volatile("dsb ishst" ::: "memory");
+    *gic_root = GIC_TABLE | 3;
+    probe_sync();
+    check_gic_window(true);
+}
+
+static unsigned ppi_state(unsigned offset)
+{
+    return *(volatile uint32_t *)(gic_pages[2]+offset) & GIC_PPI;
+}
+
+void ipc_unmap_gic(void)
+{
+    check(ipc_irq && !ml_get_interrupts_enabled() && !irq_frame);
+    check(!(__builtin_arm_rsr64("cntv_ctl_el0") & 1));
+    *(volatile uint32_t *)(gic_pages[2]+0x180) = GIC_PPI;
+    __asm__ volatile("dsb sy" ::: "memory");
+    check(!ppi_state(0x100) && !ppi_state(0x200) && !ppi_state(0x300));
+    check(*gic_root == (GIC_TABLE | 3));
+    check_gic_window(true);
+    *gic_root = 0;
+    probe_sync();
+    check_gic_window(false);
+    __builtin_memset((void *)GIC_TABLE,0,2*PROBE_PAGE);
+}
+
+void port_timer_irq(uint64_t id, const uint64_t *frame)
+{
+    check(id == 27 && active == 2 && !irq_frame && ipc_irqs == ipc_eois);
+    check((uintptr_t)frame >= (uintptr_t)slots[2].area->stack);
+    check((uintptr_t)frame+176 <= (uintptr_t)&slots[2].area->context);
+    check(frame[20] == (uintptr_t)ipc_irq_resume && (frame[21] & 0x8f) == 5);
+    uint64_t compare = __builtin_arm_rsr64("cntv_cval_el0");
+    check(ppi_state(0x300) && compare >= local_cpu->rtcPop && mach_absolute_time() >= compare);
+    irq_frame = frame;
+    ++ipc_irqs;
+    rtclock_intr(0);
+}
+
+static void port_irq_complete(const uint64_t *frame)
+{
+    check(active == 2 && frame == irq_frame && ipc_irqs == ipc_eois+1);
+    check(!ppi_state(0x300) && !ppi_state(0x200));
+    irq_frame = NULL;
+    ++ipc_eois;
+}
+
 static unsigned peer_calls, timer_passes;
 static uint64_t peer_at, started_at;
 
@@ -77,8 +168,14 @@ static void service_ipc_timers(void)
     check(active == 2 && rt->queue.count == 2 && READY_QUEUE.count == 1);
     while (rt->queue.count) {
         check(++passes <= 2 && local_cpu->rtcPop != EndOfAllTime);
-        while (mach_absolute_time() < local_cpu->rtcPop) __asm__ volatile("yield");
-        rtclock_intr(0);
+        if (ipc_irq) {
+            check(!ml_get_interrupts_enabled() && mach_absolute_time() < local_cpu->rtcPop);
+            ipc_wait_irq();
+            check(!ml_get_interrupts_enabled() && ipc_eois == timer_passes+1);
+        } else {
+            while (mach_absolute_time() < local_cpu->rtcPop) __asm__ volatile("yield");
+            rtclock_intr(0);
+        }
         balanced();
         check(!call_lock && !queue_lock && !test_proc.timer_call_ttd);
         check(local_cpu->cpu_stat.timer_cnt == ++timer_passes);
@@ -92,6 +189,7 @@ static void service_ipc_timers(void)
 
 static void check_ipc_timers(void)
 {
+    check(ipc_irqs == ipc_eois && ipc_eois == (ipc_irq ? timer_passes : 0));
     check(peer_calls == 8 && cancellations + expirations == 8);
     check(expirations == (port_expires() ? 8 : 0));
     check(timer_passes == (peer_at > ipc_clock.deadline ? 16 : 8));

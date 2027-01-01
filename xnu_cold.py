@@ -209,6 +209,8 @@ SECTIONS {
                 flags.append('-DTEST_RESIDENT')
             if name in ctx.VM_CASES:
                 flags.append('-DTEST_VM')
+            if name in ctx.IRQ_IPC:
+                flags.append('-DTEST_IPC_IRQ')
             if name in ctx.DEADLINES:
                 flags.append('-DTEST_DEADLINES')
             if name=='ctxidle' or name in ctx.DEADLINES:

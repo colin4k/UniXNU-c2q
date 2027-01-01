@@ -63,8 +63,9 @@ timer_identity:
     msr tpidr_el1,x0
     isb
     mrs x21,cntfrq_el0
-#ifdef TEST_VM
-    // Keep the bootstrap aliases live. GIC and UART have no MMIO mappings.
+#ifdef TEST_IPC_IRQ
+    bl ipc_map_gic
+#elif defined(TEST_VM)
     b queue_main
 #endif
     str x21,[x19,#80]
