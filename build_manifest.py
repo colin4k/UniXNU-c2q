@@ -1,0 +1,1019 @@
+"""Record and verify which inputs produced each build stage output.
+
+Each build stage writes out/manifest/<stage>.json with the effective options,
+the SHA-256 of every repository input it read and the SHA-256 of every file it
+created.  Builders call begin() before reading inputs and finish() after all
+checks passed; run entry points call require() before starting any process.
+
+Only the standard library is used so the module works on Python 3.10 and 3.12.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import sys
+import tempfile
+
+SCHEMA_VERSION = 1
+ROOT = Path(__file__).resolve().parent
+STAGES = ('sources', 'cold', 'smp', 'early', 'efi')
+STAGE_ORDER = {name: index for index, name in enumerate(STAGES)}
+
+RUN_HEADER = 'Stale build products. QEMU was not started.'
+BUILD_HEADER = 'Stale build products. Build stopped.'
+REBUILD_HEADER = 'Rebuild in this order:'
+
+ADT = 'out/integration/mock.adt'
+OBJECTS = 'out/xnu-objects/'
+EARLY_UPSTREAM = 'out/virt/upstream.bin'
+EARLY_XNU = 'out/virt/xnu.bin'
+EFI = 'out/c2q.efi'
+MANIFEST_DIR = 'out/manifest'
+
+O1_NAMES = ('layout', 'bcopy', 'bzero', 'memcmp_zero', 'strnlen', 'strncmp', 'WKdmCompress_4k',
+            'WKdmDecompress_4k', 'WKdmData', 'lz4_encode_arm64', 'lz4_decode_arm64')
+O2_OBJECTS = ('start', 'machine', 'cswitch', 'registers', 'arm_init', 'arm_vm_init', 'cpu',
+              'routines', 'rtclock', 'strings', 'pe', 'dt_init')
+O2_ELF = ('resident', 'pmap', 'vmboot', 'proclayout', 'taskboot', 'kthread', 'migration',
+          'smpwait', 'interlock', 'rearm', 'hotplug', 'switchcalls', 'callouts', 'heap',
+          'dt_view', 'id_view')
+O1 = tuple(OBJECTS + name + '.o' for name in O1_NAMES)
+O2 = O1 + (OBJECTS + 'assym.s',) + tuple(OBJECTS + name + '.o' for name in O2_OBJECTS) + \
+    tuple(OBJECTS + name + '.elf.o' for name in O2_ELF)
+
+EARLY_NORMAL_BINS = tuple('out/virt/' + name + '.bin' for name in
+                          ('virt', 'trap', 'split', 'high', 'ro', 'gap', 'xn', 'badargs'))
+
+COLD_BASE = ('cold', 'coldfault')
+COLD_PLATFORM = ('platform', 'platformempty')
+COLD_SAMPLES = ('missinghz', 'clock32', 'clock64', 'zerobus', 'widebus', 'badwidth')
+COLD_TIMER = ('irq', 'irqhold')
+COLD_QUEUE = ('irqqueue', 'irqcancel', 'irqrun')
+COLD_CONTEXT = (
+    'ctxpair', 'ctxirq', 'ctxwaking', 'ctxfifo', 'ctxprio', 'ctxslice', 'ctxwake', 'ctxequal',
+    'ctxevent', 'ctxone', 'ctxidle', 'ctxcancel', 'ctxlate', 'ctxtieevent', 'ctxtietimeout',
+    'ctxpool', 'ctxpages', 'ctxheap', 'ctxvmstack', 'ctxresident', 'ctxreslow', 'ctxresstack',
+    'ctxpmap', 'ctxpvalias', 'ctxpmapstack', 'ctxvmboot', 'ctxzone', 'ctxmap', 'ctxfault',
+    'ctxhash', 'ctxrefault', 'ctxktask', 'ctxktaskvm', 'ctxkthread', 'ctxkthreadvm', 'ctxkreap',
+    'ctxnative', 'ctxretry', 'ctxipc', 'ctxrights', 'ctxmsg', 'ctxfull', 'ctxshort', 'ctxdirect',
+    'ctxrequeue', 'ctxsend', 'ctxsendshort', 'ctxrcvearly', 'ctxrcvlate', 'ctxrcvtiewin',
+    'ctxrcvtielose', 'ctxsndearly', 'ctxsndlate', 'ctxsndtiewin', 'ctxsndtielose', 'ctxrcvearlyirq',
+    'ctxrcvlateirq', 'ctxrcvtiewinirq', 'ctxrcvtieloseirq', 'ctxsndearlyirq', 'ctxsndlateirq',
+    'ctxsndtiewinirq', 'ctxsndtieloseirq', 'ctxdualb', 'ctxdualc', 'ctxdualexpireb',
+    'ctxdualexpirec', 'ctxdualnonheadb', 'ctxdualnonheadc', 'ctxchain', 'ctxchainrekey',
+    'ctxchainleaf', 'ctxchainmid', 'ctxinvert', 'ctxinherit', 'ctxdrop', 'ctxrestore', 'ctxurgent',
+    'ctxinvertirq', 'ctxinheritirq', 'ctxdropirq', 'ctxrestoreirq', 'ctxurgentirq')
+COLD_TARGETS = frozenset('out/virt/' + name + '.elf' for name in
+                         COLD_BASE + COLD_PLATFORM + COLD_SAMPLES + COLD_TIMER + COLD_QUEUE +
+                         COLD_CONTEXT)
+
+SMP_SIZES = (2, 4, 8)
+SMP_KINDS = ('smp', 'migrate', 'parallel', 'timeslice', 'stream', 'smpwait', 'interlock',
+             'rearm', 'hotplug')
+SMP_TARGETS = frozenset('out/virt/%s%d.elf' % (kind, count)
+                        for count in SMP_SIZES for kind in SMP_KINDS)
+
+SOURCE_ROOT_FILES = ('diagnostic-sources.json', 'xnu-source.json', 'board.toml',
+                     'rev07c-candidate.json', 'rev07c-core.json',
+                     'configs/c2q_diag_defconfig')
+SOURCE_OPTIONAL_FILES = ('feeds.toml', 'local.toml', 'unixnu.lock', '.gitmodules')
+SOURCE_DIRS = ('dts', 'patches')
+SOURCE_OPTIONAL_DIRS = ('drivers', 'kits', 'package', 'os-profiles')
+EARLY_SUFFIXES = ('.c', '.h', '.S', '.ld', '.py', '.sh')
+P_MODULES = ('adt_check', 'board_scan', 'inspect_c2q', 'xnu_bootstrap', 'xnu_cold', 'xnu_context',
+             'xnu_entry', 'xnu_identify', 'xnu_ipc', 'xnu_objects', 'xnu_platform', 'xnu_pmap',
+             'xnu_queue', 'xnu_smp', 'xnu_task', 'xnu_timer')
+Q_MODULES = P_MODULES + ('build_board', 'core_topology', 'diagnostic_sources', 'upstream_check',
+                         'verify_rev07c')
+HOST_ONLY_MODULES = ('xnu_hotplug', 'xnu_interlock', 'xnu_parallel', 'xnu_rearm', 'xnu_stream',
+                     'xnu_timeslice')
+EXCLUDED_MODULES = HOST_ONLY_MODULES + ('build_manifest',)
+EFI_INPUTS = ('build.sh', 'probe.zig', 'early/fdt.c', 'early/fdt.h')
+
+OPTION_KEYS = {
+    'sources': ('entry', 'source', 'xnu'),
+    'cold': ('context', 'identify', 'platform', 'queue', 'timer'),
+    'smp': (),
+    'early': ('mode',),
+    'efi': (),
+}
+TOP_KEYS = frozenset(('schema_version', 'stage', 'options', 'inputs', 'outputs'))
+PENDING_KEYS = frozenset(('schema_version', 'stage', 'options', 'inputs'))
+SMP_COMMAND = 'python3 -c "import xnu_smp; xnu_smp.build()"'
+BASE_COMMANDS = {
+    'sources': 'python3 diagnostic_sources.py',
+    'cold': 'python3 xnu_cold.py',
+    'smp': SMP_COMMAND,
+    'early': 'sh early/build.sh',
+    'efi': 'sh build.sh',
+}
+
+
+class StaleBuild(RuntimeError):
+    """Build products cannot be matched to the records describing them."""
+
+    def __init__(self, header, problems, commands):
+        self.header = header
+        self.problems = tuple(problems)
+        self.commands = tuple(commands)
+        lines = [header]
+        lines.extend('  %s: %s %s' % item for item in problems)
+        lines.append(REBUILD_HEADER)
+        lines.extend('  ' + command for command in commands)
+        super().__init__('\n'.join(lines))
+
+
+def _kind(stage, path):
+    if stage == 'sources':
+        return 'adt' if path == ADT else 'object'
+    if stage == 'cold':
+        return 'image-adt'
+    if stage == 'early':
+        return 'image-adt' if path in (EARLY_UPSTREAM, EARLY_XNU) else 'image'
+    return 'image'
+
+
+def _files_under(root, folder):
+    base = root / folder
+    if not base.is_dir():
+        return []
+    return sorted(path.relative_to(root).as_posix() for path in base.rglob('*') if path.is_file())
+
+
+def source_files(root):
+    """Repository inputs of the sources stage: specifications, board files and closure."""
+    names = set(SOURCE_ROOT_FILES)
+    names.update(name for name in SOURCE_OPTIONAL_FILES if (root / name).is_file())
+    for folder in SOURCE_DIRS + SOURCE_OPTIONAL_DIRS:
+        names.update(_files_under(root, folder))
+    return sorted(names)
+
+
+def early_files(root):
+    """early/ sources with a registered suffix; bytecode and caches are ignored."""
+    base = root / 'early'
+    if not base.is_dir():
+        return []
+    return sorted(path.relative_to(root).as_posix() for path in base.rglob('*')
+                  if path.is_file() and path.suffix in EARLY_SUFFIXES
+                  and '__pycache__' not in path.parts)
+
+
+def module_files(modules):
+    return sorted(name + '.py' for name in modules)
+
+
+def source_inputs(root):
+    return sorted(set(source_files(root)) | set(module_files(Q_MODULES)) |
+                  set(early_files(root)))
+
+
+def expected_inputs(stage, options, root=ROOT):
+    if stage == 'sources':
+        return source_inputs(root)
+    if stage == 'cold':
+        return sorted(set(module_files(P_MODULES)) | set(early_files(root)) | {ADT} | set(O2))
+    if stage == 'smp':
+        return sorted(set(module_files(P_MODULES)) | set(early_files(root)) | set(O2))
+    if stage == 'early':
+        names = set(early_files(root))
+        if options['mode'] in ('upstream', 'xnu'):
+            names.add(ADT)
+        if options['mode'] == 'xnu':
+            names.add(OBJECTS + 'bcopy.o')
+            names.add('xnu_objects.py')
+        return sorted(names)
+    return sorted(EFI_INPUTS)
+
+
+def expected_outputs(stage, options):
+    if stage == 'sources':
+        outputs = [ADT]
+        if options['entry']:
+            outputs += list(O2)
+        elif options['xnu']:
+            outputs += list(O1)
+        return sorted(outputs)
+    if stage == 'cold':
+        names = list(COLD_BASE)
+        if options['platform']:
+            names += COLD_PLATFORM
+        if options['identify']:
+            names += COLD_SAMPLES
+        if options['timer']:
+            names += COLD_TIMER
+        if options['queue']:
+            names += COLD_QUEUE
+        if options['context']:
+            names += COLD_CONTEXT
+        return sorted('out/virt/' + name + '.elf' for name in names)
+    if stage == 'smp':
+        return sorted(SMP_TARGETS)
+    if stage == 'early':
+        outputs = list(EARLY_NORMAL_BINS)
+        if options['mode'] in ('upstream', 'xnu'):
+            outputs.append(EARLY_UPSTREAM)
+        if options['mode'] == 'xnu':
+            outputs.append(EARLY_XNU)
+        return sorted(outputs)
+    return [EFI]
+
+
+def _target_stage_table():
+    table = {ADT: 'sources'}
+    table.update({path: 'sources' for path in O2})
+    table.update({path: 'cold' for path in COLD_TARGETS})
+    table.update({path: 'smp' for path in SMP_TARGETS})
+    table.update({path: 'early' for path in EARLY_NORMAL_BINS})
+    table[EARLY_UPSTREAM] = 'early'
+    table[EARLY_XNU] = 'early'
+    table[EFI] = 'efi'
+    return table
+
+
+TARGET_STAGE = _target_stage_table()
+
+
+def _early_inputs(root, mode):
+    names = set(early_files(root))
+    if mode in ('upstream', 'xnu'):
+        names.add(ADT)
+    if mode == 'xnu':
+        names.add(OBJECTS + 'bcopy.o')
+        names.add('xnu_objects.py')
+    return names
+
+
+def target_dependencies(target, root=ROOT):
+    """Inputs whose content affects one stage output."""
+    stage = TARGET_STAGE[target]
+    if stage == 'sources':
+        return set(source_inputs(root))
+    if stage == 'cold':
+        return set(module_files(P_MODULES)) | set(early_files(root)) | {ADT} | set(O2)
+    if stage == 'smp':
+        return set(module_files(P_MODULES)) | set(early_files(root)) | set(O2)
+    if stage == 'early':
+        if target == EARLY_XNU:
+            return _early_inputs(root, 'xnu')
+        if target == EARLY_UPSTREAM:
+            return _early_inputs(root, 'upstream')
+        return _early_inputs(root, 'none')
+    return set(EFI_INPUTS)
+
+
+def _token(value):
+    if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,32}', value):
+        return value
+    return '<invalid>'
+
+
+def _valid_path(name):
+    if not isinstance(name, str) or not name or '\\' in name or '\0' in name:
+        return False
+    if name.startswith('/') or re.match(r'^[A-Za-z]:', name):
+        return False
+    parts = name.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return False
+    return PurePosixPath(name).as_posix() == name
+
+
+def _valid_digest(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def _short(digest):
+    return digest[:12]
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate key')
+        result[key] = value
+    return result
+
+
+def _check_stage(stage):
+    if stage not in STAGE_ORDER:
+        raise ValueError('Unknown build stage: ' + _token(stage))
+
+
+def _option_bool(options, name):
+    value = options[name]
+    if type(value) is not bool:
+        raise ValueError('Invalid manifest option ' + name)
+    return value
+
+
+def normalize_options(stage, options, promote=False):
+    """Validate option keys and values and return canonical effective options."""
+    _check_stage(stage)
+    if not isinstance(options, dict):
+        raise ValueError('Invalid manifest options')
+    if promote:
+        defaults = {'sources': {'entry': False, 'source': 'vendored', 'xnu': False},
+                    'cold': {name: False for name in OPTION_KEYS['cold']},
+                    'smp': {}, 'early': {'mode': 'none'}, 'efi': {}}
+        options = dict(defaults[stage], **options)
+    if set(options) != set(OPTION_KEYS[stage]):
+        raise ValueError('Invalid manifest option keys')
+    if stage == 'sources':
+        source = options['source']
+        if not isinstance(source, str) or source not in ('archive', 'vendored'):
+            raise ValueError('Invalid manifest option source')
+        return {'entry': _option_bool(options, 'entry'), 'source': source,
+                'xnu': _option_bool(options, 'xnu')}
+    if stage == 'cold':
+        raw = {name: _option_bool(options, name) for name in OPTION_KEYS['cold']}
+        context = raw['context']
+        queue = raw['queue'] or context
+        timer = raw['timer'] or queue
+        identify = raw['identify'] or timer
+        platform = raw['platform'] or identify
+        if not promote and (queue != raw['queue'] or timer != raw['timer'] or
+                            identify != raw['identify'] or platform != raw['platform']):
+            raise ValueError('Non-canonical cold options')
+        return {'context': context, 'identify': identify, 'platform': platform,
+                'queue': queue, 'timer': timer}
+    if stage == 'early':
+        mode = options['mode']
+        if not isinstance(mode, str) or mode not in ('none', 'upstream', 'xnu'):
+            raise ValueError('Invalid manifest option mode')
+        return {'mode': mode}
+    return {}
+
+
+def _disk_hash(stage, rel, root, problems):
+    path = root / rel
+    try:
+        digest = _hash_path(path)
+    except FileNotFoundError:
+        problems.append((stage, rel, 'missing'))
+        return None
+    except OSError:
+        problems.append((stage, rel, 'unreadable'))
+        return None
+    return digest
+
+
+def _hash_path(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for block in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _record_rel(stage):
+    return MANIFEST_DIR + '/' + stage + '.json'
+
+
+def _pending_rel(stage):
+    return MANIFEST_DIR + '/' + stage + '.pending.json'
+
+
+def _load_json(path, problems, stage, rel):
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        problems.append((stage, rel, 'missing'))
+        return None
+    except OSError:
+        problems.append((stage, rel, 'unreadable'))
+        return None
+    try:
+        data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_pairs)
+    except (UnicodeDecodeError, ValueError):
+        problems.append((stage, rel, 'invalid manifest'))
+        return None
+    if not isinstance(data, dict):
+        problems.append((stage, rel, 'invalid manifest'))
+        return None
+    return data
+
+
+def _check_common_fields(stage, rel, data, expected_keys, problems):
+    """Validate top level keys, schema version and stage name."""
+    missing = sorted(expected_keys - set(data))
+    extra = sorted(set(data) - expected_keys)
+    bad = False
+    for key in missing:
+        problems.append((stage, rel, 'missing key ' + key))
+        bad = True
+    for key in extra:
+        problems.append((stage, rel, 'unexpected key ' + _token(key)))
+        bad = True
+    if bad:
+        return False
+    version = data['schema_version']
+    if type(version) is not int:
+        problems.append((stage, rel, 'invalid value schema_version'))
+        return False
+    if version != SCHEMA_VERSION:
+        problems.append((stage, rel, 'unsupported schema (expected %d, found %d)' %
+                         (SCHEMA_VERSION, version)))
+        return False
+    name = data['stage']
+    if not isinstance(name, str):
+        problems.append((stage, rel, 'invalid value stage'))
+        return False
+    if name != stage:
+        problems.append((stage, rel, 'stage mismatch (expected %s, found %s)' %
+                         (stage, _token(name))))
+        return False
+    return True
+
+
+def _check_mapping(stage, rel, field, mapping, problems):
+    if not isinstance(mapping, dict):
+        problems.append((stage, rel, 'invalid value ' + field))
+        return False
+    for key, value in mapping.items():
+        if not _valid_path(key) or not _valid_digest(value):
+            problems.append((stage, rel, 'invalid value ' + field))
+            return False
+    return True
+
+
+def _load_record(stage, root, problems):
+    rel = _record_rel(stage)
+    data = _load_json(root / rel, problems, stage, rel)
+    if data is None:
+        return None
+    if not _check_common_fields(stage, rel, data, TOP_KEYS, problems):
+        return None
+    options = data['options']
+    if not isinstance(options, dict):
+        problems.append((stage, rel, 'invalid value options'))
+        return None
+    keys = set(options)
+    expected_keys = set(OPTION_KEYS[stage])
+    if expected_keys - keys:
+        problems.append((stage, rel, 'missing key options'))
+        return None
+    if keys - expected_keys:
+        problems.append((stage, rel, 'unexpected key options'))
+        return None
+    try:
+        normalized = normalize_options(stage, options)
+    except ValueError:
+        problems.append((stage, rel, 'invalid value options'))
+        return None
+    if normalized != options:
+        problems.append((stage, rel, 'invalid value options'))
+        return None
+    inputs = data['inputs']
+    outputs = data['outputs']
+    if not _check_mapping(stage, rel, 'inputs', inputs, problems):
+        return None
+    if not _check_mapping(stage, rel, 'outputs', outputs, problems):
+        return None
+    want_in = set(expected_inputs(stage, options, root))
+    want_out = set(expected_outputs(stage, options))
+    got_in = set(inputs)
+    got_out = set(outputs)
+    bad = False
+    if want_in - got_in:
+        problems.append((stage, rel, 'missing key inputs'))
+        bad = True
+    if got_in - want_in:
+        problems.append((stage, rel, 'unexpected key inputs'))
+        bad = True
+    if want_out - got_out:
+        problems.append((stage, rel, 'missing key outputs'))
+        bad = True
+    if got_out - want_out:
+        problems.append((stage, rel, 'unexpected key outputs'))
+        bad = True
+    if bad:
+        return None
+    return {'options': dict(options), 'inputs': dict(inputs), 'outputs': dict(outputs)}
+
+
+def _found_flag(options):
+    if options['entry']:
+        return '--entry'
+    if options['xnu']:
+        return '--xnu'
+    return 'none'
+
+
+def _satisfies(options, flag):
+    if flag == '--entry':
+        return options['entry']
+    return options['entry'] or options['xnu']
+
+
+def _required_flag(target):
+    """Flag the sources record needs to cover one target, or None."""
+    stage = TARGET_STAGE[target]
+    if stage in ('cold', 'smp'):
+        return '--entry'
+    if stage == 'early':
+        if target == EARLY_XNU:
+            return '--xnu'
+        return None
+    if stage == 'sources':
+        if target in O1:
+            return '--xnu'
+        if target in O2:
+            return '--entry'
+    return None
+
+
+def _cold_level(options):
+    if options['context']:
+        return 5, '--context'
+    if options['queue']:
+        return 4, '--queue'
+    if options['timer']:
+        return 3, '--timer'
+    if options['identify']:
+        return 2, '--identify'
+    if options['platform']:
+        return 1, '--platform'
+    return 0, 'none'
+
+
+def _required_cold_level(target):
+    name = target[len('out/virt/'):-len('.elf')]
+    if name in COLD_CONTEXT:
+        return 5, '--context'
+    if name in COLD_QUEUE:
+        return 4, '--queue'
+    if name in COLD_TIMER:
+        return 3, '--timer'
+    if name in COLD_SAMPLES:
+        return 2, '--identify'
+    if name in COLD_PLATFORM:
+        return 1, '--platform'
+    return 0, 'none'
+
+
+def _early_level(mode):
+    return {'none': 0, 'upstream': 1, 'xnu': 2}[mode], \
+        {'none': 'none', 'upstream': '--upstream', 'xnu': '--xnu'}[mode]
+
+
+def _stage_capability(stage, options, targets, problems):
+    """Reject targets that a narrower record of the same stage cannot cover."""
+    if stage == 'cold':
+        have, found = _cold_level(options)
+        for target in targets:
+            need, flag = _required_cold_level(target)
+            if need > have:
+                problems.append((stage, target, 'requires %s (found %s)' % (flag, found)))
+    elif stage == 'early':
+        have, found = _early_level(options['mode'])
+        for target in targets:
+            if target == EARLY_XNU and have < 2:
+                problems.append((stage, target, 'requires --xnu (found %s)' % found))
+            elif target == EARLY_UPSTREAM and have < 1:
+                problems.append((stage, target, 'requires --upstream (found %s)' % found))
+
+
+def _selection(targets):
+    result = []
+    for item in targets:
+        if isinstance(item, Path):
+            name = item.as_posix()
+        else:
+            name = item
+        if not _valid_path(name):
+            raise ValueError('Invalid manifest target')
+        if name not in TARGET_STAGE:
+            raise ValueError('Unknown manifest target: ' + name)
+        if name not in result:
+            result.append(name)
+    return result
+
+
+def _sources_command(selection):
+    entry_only = set(O2) - set(O1)
+    if any(target in COLD_TARGETS or target in SMP_TARGETS or target in entry_only
+           for target in selection):
+        return 'python3 diagnostic_sources.py --entry'
+    if any(target == EARLY_XNU or target in O1 for target in selection):
+        return 'python3 diagnostic_sources.py --xnu'
+    return 'python3 diagnostic_sources.py'
+
+
+def _cold_command(selection):
+    names = {target[len('out/virt/'):-len('.elf')] for target in selection
+             if target in COLD_TARGETS}
+    if names & set(COLD_CONTEXT):
+        return 'python3 xnu_cold.py --context'
+    if names & set(COLD_QUEUE):
+        return 'python3 xnu_cold.py --queue'
+    if names & set(COLD_TIMER):
+        return 'python3 xnu_cold.py --timer'
+    if names & set(COLD_SAMPLES):
+        return 'python3 xnu_cold.py --identify'
+    if names & set(COLD_PLATFORM):
+        return 'python3 xnu_cold.py --platform'
+    return 'python3 xnu_cold.py'
+
+
+def _early_command(selection):
+    if EARLY_XNU in selection:
+        return 'sh early/build.sh --xnu'
+    if EARLY_UPSTREAM in selection:
+        return 'sh early/build.sh --upstream'
+    return 'sh early/build.sh'
+
+
+def _commands(flags, selection):
+    commands = []
+    cold_context = False
+    if 'sources' in flags:
+        commands.append(_sources_command(selection))
+    if 'cold' in flags:
+        command = _cold_command(selection)
+        cold_context = command.endswith('--context')
+        commands.append(command)
+    if 'smp' in flags and not cold_context:
+        commands.append(SMP_COMMAND)
+    if 'early' in flags:
+        commands.append(_early_command(selection))
+    if 'efi' in flags:
+        commands.append('sh build.sh')
+    return commands
+
+
+def _sorted_problems(problems):
+    return sorted(set(problems),
+                  key=lambda item: (STAGE_ORDER[item[0]], item[1], item[2]))
+
+
+def _check_sources(selection, root, problems, needed_outputs):
+    """Validate the sources record for the requested targets.
+
+    Returns a dict describing whether sources outputs are usable and which
+    needed output paths are stale.
+    """
+    state = {'usable': False, 'record': None, 'output_bad': set(), 'inputs_stale': False,
+             'capability': False}
+    record = _load_record('sources', root, problems)
+    if record is None:
+        return state
+    state['record'] = record
+    state['usable'] = True
+    options = record['options']
+    for target in selection:
+        flag = _required_flag(target)
+        if flag is None:
+            continue
+        if not _satisfies(options, flag):
+            problems.append((TARGET_STAGE[target], target,
+                             'requires %s (found %s)' % (flag, _found_flag(options))))
+            state['capability'] = True
+    for rel in sorted(record['inputs']):
+        digest = _disk_hash('sources', rel, root, problems)
+        if digest is None:
+            state['inputs_stale'] = True
+        elif digest != record['inputs'][rel]:
+            problems.append(('sources', rel, 'changed (recorded %s, found %s)' %
+                             (_short(record['inputs'][rel]), _short(digest))))
+            state['inputs_stale'] = True
+    for rel in sorted(needed_outputs):
+        if rel not in record['outputs']:
+            continue
+        digest = _disk_hash('sources', rel, root, problems)
+        if digest is None:
+            state['output_bad'].add(rel)
+        elif digest != record['outputs'][rel]:
+            problems.append(('sources', rel, 'changed (recorded %s, found %s)' %
+                             (_short(record['outputs'][rel]), _short(digest))))
+            state['output_bad'].add(rel)
+    return state
+
+
+def require(targets):
+    """Check every target and its recursive dependencies without writing."""
+    root = ROOT
+    selection = _selection(targets)
+    if not selection:
+        return {}
+    problems = []
+    flags = set()
+    by_stage = {stage: [t for t in selection if TARGET_STAGE[t] == stage]
+                for stage in STAGES}
+    deps = {target: target_dependencies(target, root) for target in selection}
+    source_needed = set()
+    for target in selection:
+        for path in deps[target]:
+            if TARGET_STAGE.get(path) == 'sources':
+                source_needed.add(path)
+    source_needed.update(by_stage['sources'])
+    sources_required = bool(by_stage['sources'] or source_needed)
+    state = {'usable': False, 'output_bad': set(), 'inputs_stale': False, 'capability': False}
+    if sources_required:
+        state = _check_sources(selection, root, problems, sorted(source_needed))
+    for stage in STAGES:
+        if stage == 'sources':
+            continue
+        targets = by_stage[stage]
+        if not targets:
+            continue
+        record = _load_record(stage, root, problems)
+        stage_deps = {path for target in targets for path in deps[target]}
+        source_deps = sorted(path for path in stage_deps
+                             if TARGET_STAGE.get(path) == 'sources')
+        if record is None:
+            if sources_required and (
+                    not state['usable'] or state['inputs_stale'] or
+                    any(path in state['output_bad'] for path in source_deps)):
+                for path in source_deps:
+                    problems.append((stage, path, 'depends on stale sources'))
+            continue
+        _stage_capability(stage, record['options'], targets, problems)
+        for target in targets:
+            if target not in record['outputs']:
+                continue
+            digest = _disk_hash(stage, target, root, problems)
+            if digest is not None and digest != record['outputs'][target]:
+                problems.append((stage, target, 'changed (recorded %s, found %s)' %
+                                 (_short(record['outputs'][target]), _short(digest))))
+        for path in sorted(stage_deps & set(record['inputs'])):
+            digest = _disk_hash(stage, path, root, problems)
+            if digest is not None and digest != record['inputs'][path]:
+                problems.append((stage, path, 'changed (recorded %s, found %s)' %
+                                 (_short(record['inputs'][path]), _short(digest))))
+        if sources_required:
+            for path in source_deps:
+                if state['usable'] and not state['inputs_stale'] and \
+                        path not in state['output_bad']:
+                    continue
+                if not any(item[0] == stage and item[1] == path for item in problems):
+                    problems.append((stage, path, 'depends on stale sources'))
+    if not problems:
+        return {target: root / target for target in selection}
+    for stage, _path, _reason in problems:
+        flags.add(stage)
+    if sources_required and state['capability']:
+        flags.add('sources')
+    if 'sources' in flags:
+        for target in selection:
+            stage = TARGET_STAGE[target]
+            if stage in ('cold', 'smp'):
+                flags.add(stage)
+            elif stage == 'early' and target in (EARLY_UPSTREAM, EARLY_XNU):
+                flags.add('early')
+    ordered = _sorted_problems(problems)
+    raise StaleBuild(RUN_HEADER, ordered, _commands(flags, selection))
+
+
+def _check_producer(selection, root, problems):
+    """Check only the upstream sources record for a stage that is about to build."""
+    needed = set()
+    for target in selection:
+        for path in target_dependencies(target, root):
+            if TARGET_STAGE.get(path) == 'sources':
+                needed.add(path)
+    if not needed:
+        return set()
+    state = _check_sources(selection, root, problems, sorted(needed))
+    fallback = not state['usable'] or state['inputs_stale']
+    flags = set()
+    if not state['usable'] or state['inputs_stale'] or state['output_bad'] or state['capability']:
+        flags.add('sources')
+    stage = TARGET_STAGE[selection[0]]
+    for path in sorted(needed):
+        if not fallback and path not in state['output_bad']:
+            continue
+        if not any(item[0] == stage and item[1] == path for item in problems):
+            problems.append((stage, path, 'depends on stale sources'))
+            flags.add(stage)
+    for item in problems:
+        flags.add(item[0])
+    return flags
+
+
+def begin(stage, options):
+    """Invalidate the stage record, verify upstream products and snapshot inputs."""
+    _check_stage(stage)
+    root = ROOT
+    normalized = normalize_options(stage, options, promote=True)
+    manifest_dir = root / MANIFEST_DIR
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    for name in (stage + '.json', stage + '.pending.json'):
+        try:
+            (manifest_dir / name).unlink()
+        except FileNotFoundError:
+            pass
+    selection = expected_outputs(stage, normalized)
+    problems = []
+    flags = _check_producer(selection, root, problems)
+    inputs = {}
+    for rel in expected_inputs(stage, normalized, root):
+        digest = _disk_hash(stage, rel, root, problems)
+        if digest is not None:
+            inputs[rel] = digest
+    if problems:
+        for item in problems:
+            flags.add(item[0])
+        if 'sources' in flags:
+            for target in selection:
+                kind = TARGET_STAGE[target]
+                if kind in ('cold', 'smp'):
+                    flags.add(kind)
+                elif kind == 'early' and target in (EARLY_UPSTREAM, EARLY_XNU):
+                    flags.add('early')
+        raise StaleBuild(BUILD_HEADER, _sorted_problems(problems), _commands(flags, selection))
+    pending = {'schema_version': SCHEMA_VERSION, 'stage': stage, 'options': normalized,
+               'inputs': dict(sorted(inputs.items()))}
+    _write_json(manifest_dir / (stage + '.pending.json'), pending)
+    return normalized
+
+
+def _write_json(path, data):
+    directory = path.parent
+    handle = tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=directory,
+                                         prefix='.' + path.name + '.', delete=False)
+    try:
+        with handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write('\n')
+        os.replace(handle.name, path)
+    except BaseException:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+        raise
+
+
+def finish(stage, outputs):
+    """Publish the stage record after verifying stable inputs and exact outputs."""
+    _check_stage(stage)
+    root = ROOT
+    manifest_dir = root / MANIFEST_DIR
+    record_rel = _record_rel(stage)
+    pending_path = manifest_dir / (stage + '.pending.json')
+    problems = []
+    flags = {stage}
+    data = _load_json(pending_path, problems, stage, record_rel)
+    options = None
+    if data is not None:
+        if not _check_common_fields(stage, record_rel, data, PENDING_KEYS, problems):
+            data = None
+    if data is not None:
+        raw_options = data['options']
+        if not isinstance(raw_options, dict):
+            problems.append((stage, record_rel, 'invalid value options'))
+            data = None
+        else:
+            if set(OPTION_KEYS[stage]) - set(raw_options):
+                problems.append((stage, record_rel, 'missing key options'))
+                data = None
+            elif set(raw_options) - set(OPTION_KEYS[stage]):
+                problems.append((stage, record_rel, 'unexpected key options'))
+                data = None
+            else:
+                try:
+                    options = normalize_options(stage, raw_options)
+                except ValueError:
+                    problems.append((stage, record_rel, 'invalid value options'))
+                    data = None
+                else:
+                    if options != raw_options:
+                        problems.append((stage, record_rel, 'invalid value options'))
+                        data = None
+    if data is not None:
+        pending_inputs = data['inputs']
+        if not _check_mapping(stage, record_rel, 'inputs', pending_inputs, problems):
+            data = None
+    if data is not None:
+        current = expected_inputs(stage, options, root)
+        current_set = set(current)
+        pending_set = set(pending_inputs)
+        for rel in sorted(current_set | pending_set):
+            if rel in current_set:
+                try:
+                    digest = _hash_path(root / rel)
+                except FileNotFoundError:
+                    problems.append((stage, rel, 'missing'))
+                    continue
+                except OSError:
+                    problems.append((stage, rel, 'unreadable'))
+                    continue
+                if rel in pending_set:
+                    if digest != pending_inputs[rel]:
+                        problems.append((stage, rel, 'changed during build (recorded %s, found %s)' %
+                                         (_short(pending_inputs[rel]), _short(digest))))
+                else:
+                    problems.append((stage, rel, 'changed during build (recorded missing, found %s)' %
+                                     _short(digest)))
+            elif rel in pending_set:
+                problems.append((stage, rel, 'changed during build (recorded %s, found missing)' %
+                                 _short(pending_inputs[rel])))
+        provided = []
+        invalid = False
+        for item in outputs:
+            name = item.as_posix() if isinstance(item, Path) else item
+            if not _valid_path(name):
+                invalid = True
+            else:
+                provided.append(name)
+        if invalid:
+            problems.append((stage, record_rel, 'invalid value outputs'))
+        want = set(expected_outputs(stage, options))
+        got = set(provided)
+        if want - got:
+            problems.append((stage, record_rel, 'missing key outputs'))
+        if got - want:
+            problems.append((stage, record_rel, 'unexpected key outputs'))
+        recorded = {}
+        for rel in sorted(want & got):
+            digest = _disk_hash(stage, rel, root, problems)
+            if digest is not None:
+                recorded[rel] = digest
+    selection = expected_outputs(stage, options) if options is not None else []
+    if problems:
+        try:
+            pending_path.unlink()
+        except FileNotFoundError:
+            pass
+        for item in problems:
+            flags.add(item[0])
+        if options is None:
+            commands = [BASE_COMMANDS[stage]]
+        else:
+            commands = _commands(flags, selection)
+        raise StaleBuild(BUILD_HEADER, _sorted_problems(problems), commands)
+    record = {'schema_version': SCHEMA_VERSION, 'stage': stage, 'options': options,
+              'inputs': dict(sorted(pending_inputs.items())),
+              'outputs': dict(sorted(recorded.items()))}
+    _write_json(manifest_dir / (stage + '.json'), record)
+    try:
+        pending_path.unlink()
+    except FileNotFoundError:
+        pass
+    for rel in sorted(recorded):
+        print('manifest %s %s %s %s' % (stage, _kind(stage, rel), rel, recorded[rel]))
+
+
+def _cli_options(stage, args):
+    _check_stage(stage)
+    if stage == 'sources':
+        options = {'entry': False, 'source': 'vendored', 'xnu': False}
+        for item in args:
+            if item == '--entry':
+                options['entry'] = True
+            elif item == '--xnu':
+                options['xnu'] = True
+            elif item == '--archive':
+                options['source'] = 'archive'
+            elif item == '--vendored':
+                options['source'] = 'vendored'
+            else:
+                raise ValueError('Unknown option ' + _token(item))
+        return options
+    if stage == 'cold':
+        options = {name: False for name in OPTION_KEYS['cold']}
+        for item in args:
+            name = item[2:] if item.startswith('--') else ''
+            if name not in options:
+                raise ValueError('Unknown option ' + _token(item))
+            options[name] = True
+        return options
+    if stage == 'early':
+        if not args:
+            return {'mode': 'none'}
+        if len(args) == 1 and args[0] in ('--upstream', '--xnu'):
+            return {'mode': args[0][2:]}
+        raise ValueError('Invalid early options')
+    if args:
+        raise ValueError('Unexpected option ' + _token(args[0]))
+    return {}
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if len(argv) < 2 or argv[0] not in ('begin', 'finish'):
+        print('usage: build_manifest.py begin <stage> [options] | finish <stage> <output>...',
+              file=sys.stderr)
+        return 2
+    command, stage, rest = argv[0], argv[1], argv[2:]
+    try:
+        _check_stage(stage)
+        if command == 'begin':
+            begin(stage, _cli_options(stage, rest))
+        else:
+            finish(stage, rest)
+    except StaleBuild as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
