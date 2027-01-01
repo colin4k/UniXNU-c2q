@@ -81,6 +81,7 @@ SOURCE_ROOT_FILES = ('diagnostic-sources.json', 'xnu-source.json', 'board.toml',
 SOURCE_OPTIONAL_FILES = ('feeds.toml', 'local.toml', 'unixnu.lock', '.gitmodules')
 SOURCE_DIRS = ('dts', 'patches')
 SOURCE_OPTIONAL_DIRS = ('drivers', 'kits', 'package', 'os-profiles')
+SOURCE_SCAN_DIRS = SOURCE_DIRS + SOURCE_OPTIONAL_DIRS
 EARLY_SUFFIXES = ('.c', '.h', '.S', '.ld', '.py', '.sh')
 P_MODULES = ('adt_check', 'board_scan', 'inspect_c2q', 'xnu_bootstrap', 'xnu_cold', 'xnu_context',
              'xnu_entry', 'xnu_identify', 'xnu_ipc', 'xnu_objects', 'xnu_platform', 'xnu_pmap',
@@ -155,16 +156,19 @@ class _Scan:
             return False
         return True
 
-    def _walk(self, rel_base, problems):
-        """Yield every non-directory leaf below rel_base using an explicit stack.
+    def _walk(self, rel_base, problems, prune=(), suffixes=None):
+        """Yield every scanned leaf below rel_base using an explicit stack.
 
-        Both input scans share this enumeration.  Directories are listed one at
-        a time so deep trees never recurse, cache directories are pruned before
-        descending and a directory that cannot be listed is reported once by
-        its relative path instead of silently dropping its contents.  Each item
-        is (relative path, file mode or None, kind) where kind tells whether the
-        leaf is a plain entry, a link to a file, a broken link or a link to a
-        directory.
+        Both input scans share this enumeration, and each passes its own rules:
+        prune names directories skipped before descending (early/ bytecode
+        caches) and suffixes, when given, drops non-directory leaves that can
+        never be inputs before their names are validated.  Directories are
+        listed one at a time so deep trees never recurse and a directory that
+        cannot be listed is reported once by its relative path instead of
+        silently dropping its contents.  Each item is (relative path, mode) for
+        a plain item or a link that resolves to a non-directory; invalid names,
+        directory links, broken links and non-regular input items are reported
+        without echoing unsafe text.
         """
         stack = [rel_base]
         while stack:
@@ -177,31 +181,42 @@ class _Scan:
                 continue
             for entry in entries:
                 child = rel + '/' + entry.name
-                if not _valid_path(child):
-                    problems.append((child, 'invalid value inputs'))
-                    continue
                 try:
                     mode = entry.stat(follow_symlinks=False).st_mode
                 except OSError:
                     problems.append((child, 'unreadable'))
                     continue
+                if stat.S_ISDIR(mode):
+                    if not _valid_path(child):
+                        problems.append((child, 'invalid value inputs'))
+                    elif entry.name not in prune:
+                        stack.append(child)
+                    continue
                 if stat.S_ISLNK(mode):
                     try:
                         target = entry.stat(follow_symlinks=True).st_mode
                     except OSError:
-                        yield child, None, 'link'
+                        if suffixes is not None and \
+                                PurePosixPath(entry.name).suffix not in suffixes:
+                            continue
+                        if not _valid_path(child):
+                            problems.append((child, 'invalid value inputs'))
+                        else:
+                            problems.append((child, 'unreadable'))
                         continue
                     if stat.S_ISDIR(target):
-                        yield child, None, 'dirlink'
-                    else:
-                        yield child, target, 'link'
-                    continue
-                if stat.S_ISDIR(mode):
-                    if entry.name == '__pycache__':
+                        problems.append((child, 'unreadable' if _valid_path(child)
+                                         else 'invalid value inputs'))
                         continue
-                    stack.append(child)
+                    mode = target
+                # A non-directory leaf: unrelated suffixes are skipped before
+                # the recorded name is checked.
+                if suffixes is not None and PurePosixPath(entry.name).suffix not in suffixes:
                     continue
-                yield child, mode, 'entry'
+                if not _valid_path(child):
+                    problems.append((child, 'invalid value inputs'))
+                    continue
+                yield child, mode
 
     def scan_problems(self, stage):
         """Relative filesystem failures met while enumerating a stage's inputs."""
@@ -227,17 +242,11 @@ class _Scan:
             problems = []
             names = []
             if self._directory('early', base, problems):
-                for rel, mode, kind in self._walk('early', problems):
-                    suffix = PurePosixPath(rel).suffix
-                    if kind == 'dirlink':
-                        problems.append((rel, 'unreadable'))
-                    elif mode is None:
-                        if suffix in EARLY_SUFFIXES:
-                            problems.append((rel, 'unreadable'))
-                    elif stat.S_ISREG(mode):
-                        if suffix in EARLY_SUFFIXES:
-                            names.append(rel)
-                    elif suffix in EARLY_SUFFIXES:
+                for rel, mode in self._walk('early', problems, prune=('__pycache__',),
+                                            suffixes=EARLY_SUFFIXES):
+                    if stat.S_ISREG(mode):
+                        names.append(rel)
+                    else:
                         problems.append((rel, 'unreadable'))
             self._early = tuple(sorted(set(names)))
             self._early_problems = tuple(sorted(set(problems)))
@@ -266,14 +275,12 @@ class _Scan:
                     problems.append((name, 'unreadable'))
                     continue
                 names.add(name)
-            for folder in SOURCE_DIRS + SOURCE_OPTIONAL_DIRS:
+            for folder in SOURCE_SCAN_DIRS:
                 base = self.root / folder
                 if not self._directory(folder, base, problems):
                     continue
-                for rel, mode, kind in self._walk(folder, problems):
-                    if kind == 'dirlink' or mode is None:
-                        problems.append((rel, 'unreadable'))
-                    elif stat.S_ISREG(mode):
+                for rel, mode in self._walk(folder, problems):
+                    if stat.S_ISREG(mode):
                         names.add(rel)
                     else:
                         problems.append((rel, 'unreadable'))
@@ -319,12 +326,7 @@ class _Scan:
 
     def digest(self, rel):
         if rel not in self._digests:
-            try:
-                self._digests[rel] = ('ok', _hash_path(self.root / rel))
-            except FileNotFoundError:
-                self._digests[rel] = ('missing', None)
-            except OSError:
-                self._digests[rel] = ('unreadable', None)
+            self._digests[rel] = _hash_path(self.root / rel)
         return self._digests[rel]
 
 
@@ -340,6 +342,17 @@ def early_files(root):
 
 def module_files(modules):
     return sorted(name + '.py' for name in modules)
+
+
+FIXED_INPUTS = {
+    'sources': frozenset(SOURCE_ROOT_FILES + SOURCE_OPTIONAL_FILES + tuple(module_files(Q_MODULES))),
+    'cold': frozenset(tuple(module_files(P_MODULES)) + (ADT,) + O2),
+    'smp': frozenset(tuple(module_files(P_MODULES)) + O2),
+    'early': frozenset((ADT, OBJECTS + 'bcopy.o', 'xnu_objects.py')),
+    'efi': frozenset(EFI_INPUTS),
+}
+OUTPUT_RE = re.compile(r'out/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
+RECORDED_PART_RE = re.compile(r'[A-Za-z0-9_.-]+')
 
 
 def expected_inputs(stage, options, root=ROOT, session=None):
@@ -438,6 +451,43 @@ def _valid_path(name):
     if any(part in ('', '.') for part in parts):
         return False
     return PurePosixPath(name).as_posix() == name
+
+
+def _legit_rel(name, folders, suffixes=None):
+    """True only for a relative path under folders made of allowed components."""
+    if not isinstance(name, str):
+        return False
+    parts = name.split('/')
+    if len(parts) < 2 or parts[0] not in folders:
+        return False
+    for part in parts[1:]:
+        if part in ('.', '..') or RECORDED_PART_RE.fullmatch(part) is None:
+            return False
+    if suffixes is not None and PurePosixPath(parts[-1]).suffix not in suffixes:
+        return False
+    return True
+
+
+def _legal_input_key(stage, name):
+    """True when a recorded input key can be a real input of this stage.
+
+    Only keys accepted here may be echoed as relative paths in diagnostics:
+    the fixed inputs of the stage, early/ sources with a registered suffix, or
+    (for sources) the specification directories and optional root files.  Any
+    other key is reported through the record path and a fixed reason.
+    """
+    if name in FIXED_INPUTS[stage]:
+        return True
+    if stage == 'efi':
+        return False
+    if _legit_rel(name, ('early',), EARLY_SUFFIXES):
+        return True
+    return stage == 'sources' and _legit_rel(name, SOURCE_SCAN_DIRS)
+
+
+def _legal_output_key(stage, name):
+    """Output keys are never echoed; only out/ paths are accepted at all."""
+    return isinstance(name, str) and OUTPUT_RE.fullmatch(name) is not None
 
 
 def _valid_digest(value):
@@ -542,11 +592,91 @@ def _disk_hash(stage, rel, session, problems):
 
 
 def _hash_path(path):
+    """Digest a repository file: ('ok', sha256) or a missing/unreadable status."""
+    status, handle = _open_regular(path)
+    if status != 'ok':
+        return status, None
     digest = hashlib.sha256()
-    with open(path, 'rb') as handle:
-        for block in iter(lambda: handle.read(1 << 20), b''):
+    try:
+        while True:
+            block = os.read(handle, 1 << 20)
+            if not block:
+                break
             digest.update(block)
-    return digest.hexdigest()
+    except OSError:
+        return 'unreadable', None
+    finally:
+        _close_quietly(handle)
+    return 'ok', digest.hexdigest()
+
+
+def _open_regular(path):
+    """Open path only when it resolves to a regular file, never blocking.
+
+    The resolved target is checked before opening and again with fstat after a
+    non-blocking open, so a FIFO, directory, socket or device at a recorded or
+    expected path is refused instead of waiting for a writer.  Links to regular
+    files stay usable and a missing target keeps its own status.
+    """
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return 'missing', None
+    except OSError:
+        return 'unreadable', None
+    if not stat.S_ISREG(info.st_mode):
+        return 'unreadable', None
+    try:
+        handle = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        return 'missing', None
+    except OSError:
+        return 'unreadable', None
+    try:
+        info = os.fstat(handle)
+    except OSError:
+        _close_quietly(handle)
+        return 'unreadable', None
+    if not stat.S_ISREG(info.st_mode):
+        _close_quietly(handle)
+        return 'unreadable', None
+    return 'ok', handle
+
+
+def _close_quietly(handle):
+    try:
+        os.close(handle)
+    except OSError:
+        pass
+
+
+def _read_regular(path):
+    """Read a regular file: ('ok', bytes) or a missing/unreadable status."""
+    status, handle = _open_regular(path)
+    if status != 'ok':
+        return status, None
+    blocks = []
+    try:
+        while True:
+            block = os.read(handle, 1 << 20)
+            if not block:
+                break
+            blocks.append(block)
+    except OSError:
+        return 'unreadable', None
+    finally:
+        _close_quietly(handle)
+    return 'ok', b''.join(blocks)
+
+
+def read_regular_bytes(path):
+    """Read one file only when it resolves to a regular file, never blocking."""
+    return _read_regular(path)
+
+
+def regular_file_digest(path):
+    """Digest one regular file without blocking: ('ok', sha256) or a status."""
+    return _hash_path(path)
 
 
 def _record_rel(stage):
@@ -554,12 +684,11 @@ def _record_rel(stage):
 
 
 def _load_json(path, problems, stage, rel):
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
+    status, raw = _read_regular(path)
+    if status == 'missing':
         problems.append((stage, rel, 'missing'))
         return None
-    except OSError:
+    if status == 'unreadable':
         problems.append((stage, rel, 'unreadable'))
         return None
     try:
@@ -609,8 +738,9 @@ def _check_mapping(stage, rel, field, mapping, problems):
     if not isinstance(mapping, dict):
         problems.append((stage, rel, 'invalid value ' + field))
         return False
+    legal = _legal_input_key if field == 'inputs' else _legal_output_key
     for key, value in mapping.items():
-        if not _valid_path(key) or not _valid_digest(value):
+        if not legal(stage, key) or not _valid_digest(value):
             problems.append((stage, rel, 'invalid value ' + field))
             return False
     return True

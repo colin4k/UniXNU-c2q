@@ -23,6 +23,14 @@ def _stream_digest(handle):
     return digest.hexdigest()
 
 
+def _regular_bytes(path, message):
+    """Read one file through build_manifest's regular-file entry."""
+    status, raw = build_manifest.read_regular_bytes(path)
+    if status != 'ok':
+        raise ValueError(message)
+    return raw
+
+
 class _Unverified(Exception):
     """The source tree is not provably the verified archive contents."""
 
@@ -51,8 +59,10 @@ def _tree_digests(root):
                 if entry.is_dir(follow_symlinks=False):
                     pending.append((rel + '/', Path(entry.path)))
                 elif entry.is_file(follow_symlinks=False):
-                    with open(entry.path, 'rb') as handle:
-                        records[rel] = _stream_digest(handle)
+                    status, digest = build_manifest.regular_file_digest(Path(entry.path))
+                    if status != 'ok':
+                        raise _Unverified()
+                    records[rel] = digest
                 else:
                     raise _Unverified()
             except OSError:
@@ -117,7 +127,10 @@ def source_kind(upstream, soc):
 def _source_kind(upstream, soc):
     cache = ROOT/'out/upstream'
     try:
-        specs = json.loads((ROOT/'diagnostic-sources.json').read_text())
+        status, raw = build_manifest.read_regular_bytes(ROOT/'diagnostic-sources.json')
+        if status != 'ok':
+            return 'vendored'
+        specs = json.loads(raw.decode('utf-8'))
     except (OSError, ValueError, RecursionError):
         return 'vendored'
     if not isinstance(specs, list) or not specs:
@@ -136,9 +149,9 @@ def _source_kind(upstream, soc):
             return 'vendored'
         archive = cache/(item['repo'].rsplit('/', 1)[-1] + '.tgz')
         try:
-            with open(archive, 'rb') as handle:
-                if _stream_digest(handle) != item['sha256']:
-                    return 'vendored'
+            status, digest = build_manifest.regular_file_digest(archive)
+            if status != 'ok' or digest != item['sha256']:
+                return 'vendored'
             top, records = _archive_digests(archive, item['folder'])
         except Exception:
             return 'vendored'
@@ -162,7 +175,8 @@ def integrate(upstream, soc, xnu=False, entry=False):
     sys.path.insert(0, str(upstream/'scripts'))
     from unixnu import cli, config, devicetree as dt
     from unixnu.util import Error
-    if hashlib.sha256((soc/'dts/sm8250.dtsi').read_bytes()).hexdigest() != SHA:
+    sm8250 = _regular_bytes(soc/'dts/sm8250.dtsi', 'Wrong SM8250 source')
+    if hashlib.sha256(sm8250).hexdigest() != SHA:
         raise ValueError('Wrong SM8250 source')
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT/"mock.adt").unlink(missing_ok=True)
@@ -180,7 +194,8 @@ def integrate(upstream, soc, xnu=False, entry=False):
                 components!=['ArmCpu','ArmDTPlatform','SoftwareAES','XnuPrelink']):
             raise ValueError('Profile selection mismatch')
         image = dt.compile_hardware(ctx)
-        verify(image.read_bytes(), json.loads((ROOT/'rev07c-candidate.json').read_text()))
+        verify(image.read_bytes(), json.loads(_regular_bytes(
+            ROOT/'rev07c-candidate.json', 'Unreadable candidate facts')))
         try:
             dt.generate(image, ctx.board)
         except Error as exc:
@@ -196,11 +211,12 @@ def integrate(upstream, soc, xnu=False, entry=False):
         subprocess.run(['dtc','-I','dts','-O','dtb','-i',ROOT/'dts','-i',soc/'dts',
                         '-o',hybrid,mock],check=True)
         adt = dt.generate(hybrid,ctx.board)
-        core = json.loads((ROOT/'rev07c-core.json').read_text())
+        core = json.loads(_regular_bytes(ROOT/'rev07c-core.json', 'Unreadable core facts'))
         count = verify_adt(adt,core)
         if entry:
             from xnu_timer import check_board
-            check_board(core,(upstream/'drivers/ArmCpu/ArmCpu.cpp').read_text())
+            check_board(core, _regular_bytes(upstream/'drivers/ArmCpu/ArmCpu.cpp',
+                                             'Unreadable ArmCpu source').decode('utf-8'))
         if count!=20 or not 4096 < len(adt) <= 16384:
             raise ValueError('Unexpected ADT size')
         print(f'ADT: {count} nodes, verified CPUs, PSCI, timer and GIC')
@@ -210,7 +226,8 @@ def integrate(upstream, soc, xnu=False, entry=False):
         if xnu or entry:
             import diagnostic_sources
             import xnu_objects
-            spec = json.loads((ROOT/'xnu-source.json').read_text())
+            spec = json.loads(_regular_bytes(ROOT/'xnu-source.json',
+                                             'Unreadable XNU source facts'))
             diagnostic_sources.prepare(spec,ROOT/'out/upstream',work)
             outputs += xnu_objects.build(work/'xnu',status,ctx,upstream if entry else None)
     build_manifest.finish('sources', outputs)
