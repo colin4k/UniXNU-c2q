@@ -11,16 +11,12 @@ def bounds(pair):
     return a, b
 
 
-def check(banks, placements):
-    root = Path(__file__).parent
-    dynamic = json.loads((root/'rev07c-dynamic.json').read_text())
-    static = json.loads((root/'rev07c-reservations.json').read_text())
-    requests = {r['node']: r for r in dynamic['requests']}
+def check_tables(banks, placements, requests, occupied, unresolved):
+    """Judge placements using already validated request and fixed-table snapshots."""
     spans = sorted(map(bounds, banks))
     if not spans or any(x[1] > y[0] for x, y in zip(spans, spans[1:])):
         raise ValueError('Missing or overlapping banks')
-    occupied = [(int(x['start'],16), int(x['end_exclusive'],16), x['node'])
-                for x in static['fixed']]
+    occupied = list(occupied)
     for name, pair in placements.items():
         a, b = bounds(pair)
         if name not in requests:
@@ -37,8 +33,18 @@ def check(banks, placements):
             if a < y and x < b:
                 raise ValueError(f'Overlap: {name} and {other}')
         occupied.append((a,b,name))
-    return dict(checked=len(placements), unresolved=sorted(set(static['unresolved'])-placements.keys()),
+    return dict(checked=len(placements), unresolved=sorted(set(unresolved)-placements.keys()),
                 boot_validated=False)
+
+
+def check(banks, placements):
+    root = Path(__file__).parent
+    dynamic = json.loads((root/'rev07c-dynamic.json').read_text())
+    static = json.loads((root/'rev07c-reservations.json').read_text())
+    requests = {r['node']: r for r in dynamic['requests']}
+    occupied = [(int(x['start'],16), int(x['end_exclusive'],16), x['node'])
+                for x in static['fixed']]
+    return check_tables(banks, placements, requests, occupied, static['unresolved'])
 
 
 if __name__ == '__main__':

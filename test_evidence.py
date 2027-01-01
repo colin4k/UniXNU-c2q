@@ -14,6 +14,11 @@ import check_placements
 import evidence
 from test_handoff import LOG as HANDOFF_LOG
 
+try:
+    import resource
+except ImportError:
+    resource = None
+
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT / 'evidence.py'
 DEVICE = 'c2q'
@@ -47,6 +52,23 @@ def spec_json(value):
 def run_script(script, *arguments, timeout=30):
     return subprocess.run([sys.executable, str(script), *arguments],
                           capture_output=True, timeout=timeout)
+
+
+def run_with_address_limit(script, *arguments, limit_mib=48, timeout=60):
+    """Run under RLIMIT_AS when the platform enforces it; otherwise return None."""
+    if resource is None or not hasattr(resource, 'RLIMIT_AS'):
+        return None
+    limit = limit_mib << 20
+
+    def apply_limit():
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    try:
+        return subprocess.run([sys.executable, str(script), *arguments],
+                              capture_output=True, timeout=timeout,
+                              preexec_fn=apply_limit)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def error_bytes(source, reason):
@@ -1247,13 +1269,19 @@ class RangesRules(unittest.TestCase):
         ws = self.ws
         path, _, _ = ws.z()
         calls = []
-        real = check_placements.check
+        real = check_placements.check_tables
 
-        def wrapped(banks, placements):
+        def wrapped(banks, placements, requests, occupied, unresolved):
             calls.append((copy.deepcopy(banks), copy.deepcopy(placements)))
-            return real(banks, placements)
+            self.assertEqual(len(requests), 13)
+            self.assertEqual(len(occupied), 29)
+            self.assertEqual(len(unresolved), 13)
+            return real(banks, placements, requests, occupied, unresolved)
 
-        with mock.patch.object(evidence.check_placements, 'check', side_effect=wrapped):
+        with mock.patch.object(evidence.check_placements, 'check_tables',
+                               side_effect=wrapped), \
+                mock.patch.object(evidence.check_placements, 'check',
+                                  side_effect=AssertionError('fixed tables reopened')):
             report = evidence.evaluate(str(path))
         self.assertEqual(len(calls), 13)
         for banks, placements in calls:
@@ -1751,10 +1779,13 @@ class FixedTableValidation(unittest.TestCase):
         else:
             path.write_bytes(data)
 
-    def mutate_json(self, name, mutate):
+    def mutated_text(self, name, mutate):
         table = json.loads(self.originals[name].decode('utf-8'))
         mutate(table)
-        self.write_table(name, json.dumps(table))
+        return json.dumps(table)
+
+    def mutate_json(self, name, mutate):
+        self.write_table(name, self.mutated_text(name, mutate))
 
     def run_repo(self, manifest_path, timeout=30):
         return run_script(self.script, str(manifest_path), timeout=timeout)
@@ -1763,6 +1794,16 @@ class FixedTableValidation(unittest.TestCase):
         result = self.run_repo(manifest_path, timeout=timeout)
         assert_error_raw(self, result, 'global', 'repository')
         return result
+
+    def assert_table_cases(self, cases, manifest_path=None, timeout=30):
+        """Reset tables, apply each (label, {name: data}) case, expect repository."""
+        manifest_path = self.empty if manifest_path is None else manifest_path
+        for label, changes in cases:
+            with self.subTest(case=label):
+                self.reset_tables()
+                for name, data in changes.items():
+                    self.write_table(name, data)
+                self.assert_repository(manifest_path, timeout=timeout)
 
     def test_request_marker_key_and_missing_alignment_rejected(self):
         ws = self.ws
@@ -1785,8 +1826,6 @@ class FixedTableValidation(unittest.TestCase):
         self.assertNotIn(marker.encode(), result.stdout + result.stderr)
 
     def test_request_field_and_type_mutations(self):
-        ws = self.ws
-        empty = ws.manifest([], name='empty.json')
         mutations = [
             ('extra', lambda t: t['requests'][0].update(marker=1)),
             ('missing_bytes', lambda t: t['requests'][0].pop('bytes')),
@@ -1833,15 +1872,12 @@ class FixedTableValidation(unittest.TestCase):
             ('unknown_type', lambda t: t.update(unknown='x')),
             ('addresses_confirmed', lambda t: t.update(addresses_confirmed=True)),
         ]
-        for label, mutate in mutations:
-            with self.subTest(label=label):
-                self.reset_tables()
-                self.mutate_json('rev07c-dynamic.json', mutate)
-                self.assert_repository(empty)
+        cases = [(label, {'rev07c-dynamic.json':
+                          self.mutated_text('rev07c-dynamic.json', mutate)})
+                 for label, mutate in mutations]
+        self.assert_table_cases(cases)
 
     def test_fixed_table_consistency_mutations(self):
-        ws = self.ws
-        empty = ws.manifest([], name='empty.json')
         cases = [
             ('reservations_fixed_extra_key', 'rev07c-reservations.json',
              lambda t: t['fixed'][0].update(marker=1)),
@@ -1878,11 +1914,9 @@ class FixedTableValidation(unittest.TestCase):
             ('reservations_missing_fixed', 'rev07c-reservations.json',
              lambda t: t.pop('fixed')),
         ]
-        for label, name, mutate in cases:
-            with self.subTest(label=label):
-                self.reset_tables()
-                self.mutate_json(name, mutate)
-                self.assert_repository(empty)
+        table_cases = [(label, {name: self.mutated_text(name, mutate)})
+                       for label, name, mutate in cases]
+        self.assert_table_cases(table_cases)
 
     def contract_cases(self):
         """Every top-level and inner contract field of the three fixed tables."""
@@ -2037,12 +2071,7 @@ class FixedTableValidation(unittest.TestCase):
         return cases
 
     def test_every_fixed_table_field_mutation_rejected(self):
-        for label, changes in self.contract_cases():
-            with self.subTest(case=label):
-                self.reset_tables()
-                for name, data in changes.items():
-                    self.write_table(name, data)
-                self.assert_repository(self.empty)
+        self.assert_table_cases(self.contract_cases())
         self.reset_tables()
 
     def test_fixed_table_type_and_count_regressions(self):
@@ -2056,15 +2085,20 @@ class FixedTableValidation(unittest.TestCase):
         self.assertEqual(result.stdout, (spec_json(report) + '\n').encode('ascii'))
         self.assertEqual([conflict['reason'] for conflict in report['conflicts']],
                          ['overlap'])
-        for label, mutate in (
-                ('fixed_dict', lambda t: t.update(fixed={})),
-                ('fixed_string', lambda t: t.update(fixed='')),
-                ('fixed_empty', lambda t: t.update(fixed=[])),
-                ('fixed_short', lambda t: t['fixed'].pop())):
-            with self.subTest(mutation=label):
-                self.reset_tables()
-                self.mutate_json('rev07c-reservations.json', mutate)
-                self.assert_repository(z_path)
+        self.assert_table_cases([
+            ('fixed_dict', {'rev07c-reservations.json':
+                            self.mutated_text('rev07c-reservations.json',
+                                              lambda t: t.update(fixed={}))}),
+            ('fixed_string', {'rev07c-reservations.json':
+                              self.mutated_text('rev07c-reservations.json',
+                                                lambda t: t.update(fixed=''))}),
+            ('fixed_empty', {'rev07c-reservations.json':
+                             self.mutated_text('rev07c-reservations.json',
+                                               lambda t: t.update(fixed=[]))}),
+            ('fixed_short', {'rev07c-reservations.json':
+                             self.mutated_text('rev07c-reservations.json',
+                                               lambda t: t['fixed'].pop())}),
+        ], manifest_path=z_path)
         self.reset_tables()
         result = self.run_repo(self.empty)
         self.assertEqual(result.returncode, 2)
@@ -2192,6 +2226,113 @@ class FixedTableValidation(unittest.TestCase):
                 self.assertEqual(err, spec_json(dict(source='global',
                                                      reason='repository')) + '\n')
                 self.assertNotIn('simulated', err)
+
+    def test_fixed_tables_are_not_reopened_after_load(self):
+        ws = self.ws
+        manifest_path, _, _ = ws.z()
+        control = run_script(self.script, str(manifest_path))
+        self.assertEqual(control.returncode, 0)
+        self.assertEqual(control.stderr, b'')
+        report = json.loads(control.stdout)
+        self.assertEqual(control.stdout, (spec_json(report) + '\n').encode('ascii'))
+        for key in ('gaps', 'conflicts', 'unchecked', 'differences'):
+            self.assertEqual(report[key], [])
+        self.assertIs(report['addresses_confirmed'], False)
+        self.assertIs(report['boot_validated'], False)
+        self.assertEqual(len(report['intervals']), 48)
+        scripts = {
+            'fifo_swap': (
+                "import os, sys\n"
+                "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+                "import evidence\n"
+                "real = evidence._load_fixed\n"
+                "names = ('rev07c-reservations.json', 'rev07c-dynamic.json', 'c2q.json')\n"
+                "def swapped():\n"
+                "    loaded = real()\n"
+                "    for name in names:\n"
+                "        path = os.path.join(evidence.BASE, name)\n"
+                "        os.unlink(path)\n"
+                "        os.mkfifo(path)\n"
+                "    return loaded\n"
+                "evidence._load_fixed = swapped\n"
+                "sys.exit(evidence.main(sys.argv[1:]))\n"
+            ),
+            'content_swap': (
+                "import os, sys\n"
+                "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+                "import evidence\n"
+                "real = evidence._load_fixed\n"
+                "names = ('rev07c-reservations.json', 'rev07c-dynamic.json', 'c2q.json')\n"
+                "def swapped():\n"
+                "    loaded = real()\n"
+                "    for name in names:\n"
+                "        with open(os.path.join(evidence.BASE, name), 'w') as handle:\n"
+                "            handle.write('{')\n"
+                "    return loaded\n"
+                "evidence._load_fixed = swapped\n"
+                "sys.exit(evidence.main(sys.argv[1:]))\n"
+            ),
+            'read_text_denied': (
+                "import os, pathlib, sys\n"
+                "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+                "import evidence\n"
+                "def denied(self, *args, **kwargs):\n"
+                "    raise PermissionError('simulated table reopen')\n"
+                "pathlib.Path.read_text = denied\n"
+                "sys.exit(evidence.main(sys.argv[1:]))\n"
+            ),
+        }
+        for label, body in scripts.items():
+            with self.subTest(script=label):
+                repo = copy_repo(ws.root / ('reopen_' + label))
+                driver = repo / 'driver.py'
+                driver.write_text(body)
+                timeout = 5 if label == 'fifo_swap' else 30
+                result = run_script(driver, str(manifest_path), timeout=timeout)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, b'')
+                self.assertEqual(result.stdout, control.stdout)
+
+    def test_snapshot_reused_and_each_file_read_once(self):
+        ws = self.ws
+        path, _, _ = ws.z()
+        repo = copy_repo(ws.root / 'single_repo')
+        real_open, real_stat = os.open, os.stat
+        real_path_open = Path.open
+        opens, stats, path_opens = {}, {}, []
+
+        def canonical(name):
+            return os.path.realpath(str(name))
+
+        def counting_open(name, flags, *args, **kwargs):
+            key = canonical(name)
+            opens[key] = opens.get(key, 0) + 1
+            return real_open(name, flags, *args, **kwargs)
+
+        def counting_stat(name, *args, **kwargs):
+            key = canonical(name)
+            stats[key] = stats.get(key, 0) + 1
+            return real_stat(name, *args, **kwargs)
+
+        def counting_path_open(self, *args, **kwargs):
+            path_opens.append(str(self))
+            return real_path_open(self, *args, **kwargs)
+
+        with mock.patch.object(evidence, 'BASE', repo), \
+                mock.patch('os.open', side_effect=counting_open), \
+                mock.patch('os.stat', side_effect=counting_stat), \
+                mock.patch.object(Path, 'open', counting_path_open):
+            report = evidence.evaluate(str(path))
+        files = [repo / name for name in self.TABLES] + [
+            ws.root / 'manifest.json', ws.root / 'a.log', ws.root / 'b.json']
+        for file_path in files:
+            key = canonical(file_path)
+            self.assertEqual(opens.get(key), 1, key)
+            self.assertEqual(stats.get(key), 1, key)
+        self.assertEqual(len(opens), len(files))
+        self.assertEqual(len(stats), len(files))
+        self.assertEqual(path_opens, [])
+        self.assertEqual(len(report['intervals']), 48)
 
     def test_constraint_uses_validated_request_shape(self):
         ws = self.ws
@@ -2717,6 +2858,59 @@ class PathsAndErrors(unittest.TestCase):
                                                   manifest_info.st_ino))):
             self.assertEqual(ws.error_of(path), ('global', 'file'))
 
+    def test_first_stat_identity_mismatch_is_file(self):
+        ws = self.ws
+        source = ws.source('s0001', 'ranges', 'a.json', self.payload)
+        path = ws.manifest([source])
+        target = str((ws.root / 'a.json').resolve())
+        real_stat = os.stat
+        stats = []
+
+        class FakeStat:
+            def __init__(self, base):
+                self.st_mode = base.st_mode
+                self.st_dev = base.st_dev
+                self.st_ino = base.st_ino + 1
+
+        def fake_stat(name, *args, **kwargs):
+            info = real_stat(name, *args, **kwargs)
+            if str(name) == target:
+                stats.append(info)
+                if len(stats) == 1:
+                    return FakeStat(info)
+            return info
+
+        with mock.patch('os.stat', side_effect=fake_stat):
+            self.assertEqual(ws.error_of(path), ('s0001', 'file'))
+        self.assertEqual(len(stats), 1)
+        driver = ws.root / 'stat_driver.py'
+        driver.write_text(
+            "import os, sys\n"
+            "sys.path.insert(0, %r)\n"
+            "import evidence\n"
+            "real_stat = os.stat\n"
+            "target = %r\n"
+            "class FakeStat:\n"
+            "    def __init__(self, base):\n"
+            "        self.st_mode = base.st_mode\n"
+            "        self.st_dev = base.st_dev\n"
+            "        self.st_ino = base.st_ino + 1\n"
+            "seen = []\n"
+            "def fake_stat(name, *args, **kwargs):\n"
+            "    info = real_stat(name, *args, **kwargs)\n"
+            "    if str(name) == target:\n"
+            "        seen.append(1)\n"
+            "        if len(seen) == 1:\n"
+            "            return FakeStat(info)\n"
+            "    return info\n"
+            "os.stat = fake_stat\n"
+            "sys.exit(evidence.main(sys.argv[1:]))\n" % (str(ROOT), target))
+        result = subprocess.run([sys.executable, str(driver), str(path)],
+                                capture_output=True, timeout=30)
+        assert_error_raw(self, result, 's0001', 'file')
+        self.assertNotIn(b'Traceback', result.stderr)
+        self.assertNotIn(target.encode(), result.stderr)
+
     def test_permission_failure(self):
         ws = self.ws
         source = ws.source('s0001', 'ranges', 'blocked.json', self.payload)
@@ -2789,7 +2983,7 @@ class PathsAndErrors(unittest.TestCase):
         self.assertNotIn('MARKER_EXC', err.getvalue())
         ranges_source = ws.source('s0002', 'ranges', 'b.json', ranges_text(z_entries()))
         path = ws.manifest([source, ranges_source])
-        with mock.patch.object(evidence.check_placements, 'check',
+        with mock.patch.object(evidence.check_placements, 'check_tables',
                                side_effect=RuntimeError('MARKER_SUMMARY')):
             out, err = io.StringIO(), io.StringIO()
             with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
@@ -2908,6 +3102,184 @@ class PathsAndErrors(unittest.TestCase):
                              ('broken.log', 'file')]:
             path = ws.manifest([dict(restored, file=name)])
             cli_error(self, ws.cli(path), 's0001', reason)
+
+
+class OutputGuard(unittest.TestCase):
+    INTERNAL = error_bytes('global', 'internal')
+
+    def setUp(self):
+        self.ws = Workspace(self)
+
+    def memory_driver(self):
+        driver = self.ws.root / 'memory_driver.py'
+        driver.write_text(
+            "import sys\n"
+            "sys.path.insert(0, %r)\n"
+            "import evidence\n"
+            "real = evidence.canon\n"
+            "mode = sys.argv[1]\n"
+            "def failing(value):\n"
+            "    if mode == 'report' and isinstance(value, dict) and 'items' in value:\n"
+            "        raise MemoryError('simulated report failure')\n"
+            "    if mode == 'error':\n"
+            "        raise MemoryError('simulated error failure')\n"
+            "    if mode == 'build' and isinstance(value, dict) and set(value) == {'source', 'reason'}:\n"
+            "        raise MemoryError('simulated error failure')\n"
+            "    return real(value)\n"
+            "evidence.canon = failing\n"
+            "if mode == 'build':\n"
+            "    def broken(*args, **kwargs):\n"
+            "        raise MemoryError('simulated aggregate failure')\n"
+            "    evidence._build = broken\n"
+            "sys.exit(evidence.main(sys.argv[2:]))\n" % str(ROOT))
+        return driver
+
+    def heavy_fixture(self, count=240):
+        ws = self.ws
+        entries = [entry('reserved', 'r%04d' % index, 0x5000, 0x1000)
+                   for index in range(count)]
+        source = ws.source('s0001', 'ranges', 'many.json', ranges_text(entries))
+        return ws.manifest([source]), count * (count - 1) // 2
+
+    def test_preencoded_error_lines_match_spec_encoding(self):
+        reasons = ('console', 'digest', 'duplicate', 'encoding', 'file', 'identity',
+                   'internal', 'json', 'negative', 'path', 'range', 'repository',
+                   'run', 'schema', 'usage')
+        for source in ('global', 's0001'):
+            for reason in reasons:
+                with self.subTest(source=source, reason=reason):
+                    self.assertEqual(evidence._error_line(source, reason),
+                                     error_bytes(source, reason))
+
+    def test_serialization_and_encoding_memory_failures(self):
+        path, _, _ = self.ws.z()
+        real_canon = evidence.canon
+
+        def refuse_report(value):
+            if isinstance(value, dict) and 'items' in value:
+                raise MemoryError('simulated serialization failure')
+            return real_canon(value)
+
+        class BadText:
+            def __add__(self, other):
+                return self
+
+            def encode(self, *args, **kwargs):
+                raise MemoryError('simulated encoding failure')
+
+        def refuse_encoding(value):
+            if isinstance(value, dict) and 'items' in value:
+                return BadText()
+            return real_canon(value)
+
+        for label, replacement in (('serialization', refuse_report),
+                                   ('encoding', refuse_encoding)):
+            with self.subTest(stage=label):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(evidence, 'canon', side_effect=replacement), \
+                        mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
+                    code = evidence.main([str(path)])
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue(), '')
+                self.assertEqual(err.getvalue(), self.INTERNAL.decode('ascii'))
+
+    def test_memory_fallback_raw_cli_bytes(self):
+        ws = self.ws
+        path, _, _ = ws.z()
+        record = ws.source('s0002', 'ranges', 'ok.json', ranges_text(z_entries()))
+        del record['unit']
+        error_path = ws.manifest([record], name='bad_source.json')
+        driver = self.memory_driver()
+        cases = [('report', path, 'global', 'internal'),
+                 ('error', error_path, 's0002', 'schema'),
+                 ('build', path, 'global', 'internal')]
+        for mode, manifest_path, source, reason in cases:
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, str(driver), mode, str(manifest_path)],
+                    capture_output=True, timeout=30)
+                assert_error_raw(self, result, source, reason)
+                self.assertNotIn(b'Traceback', result.stderr)
+                self.assertNotIn(str(ROOT).encode(), result.stderr)
+                self.assertNotIn(str(ws.root).encode(), result.stderr)
+
+    def test_low_memory_cli_reports_fixed_error(self):
+        ws = self.ws
+        path, pairs = self.heavy_fixture()
+        control = run_script(SCRIPT, str(path), timeout=60)
+        self.assertEqual(control.returncode, 2)
+        self.assertEqual(control.stderr, b'')
+        report = json.loads(control.stdout)
+        self.assertEqual(control.stdout, (spec_json(report) + '\n').encode('ascii'))
+        self.assertEqual(len(report['conflicts']), pairs)
+        self.assertTrue(all(c['reason'] == 'overlap' for c in report['conflicts']))
+        probe_manifest = ws.manifest([], name='probe.json')
+        probe = run_with_address_limit(SCRIPT, str(probe_manifest), limit_mib=48)
+        if probe is not None and probe.returncode == 2 and probe.stderr == b'':
+            limited = run_with_address_limit(SCRIPT, str(path), limit_mib=48)
+            self.assertIsNotNone(limited)
+            assert_error_raw(self, limited, 'global', 'internal')
+            self.assertNotIn(b'Traceback', limited.stderr)
+            self.assertNotIn(str(ws.root).encode(), limited.stderr)
+            self.assertNotIn(str(ROOT).encode(), limited.stderr)
+        else:
+            driver = self.memory_driver()
+            for mode in ('report', 'build'):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        [sys.executable, str(driver), mode, str(path)],
+                        capture_output=True, timeout=60)
+                    assert_error_raw(self, result, 'global', 'internal')
+                    self.assertNotIn(b'Traceback', result.stderr)
+                    self.assertNotIn(str(ws.root).encode(), result.stderr)
+                    self.assertNotIn(str(ROOT).encode(), result.stderr)
+
+    def test_deep_nesting_rejected_without_traceback(self):
+        ws = self.ws
+        path = ws.raw_manifest('[' * 20000 + ']' * 20000)
+        result = run_script(SCRIPT, str(path))
+        assert_error_raw(self, result, 'global', 'json')
+        self.assertNotIn(b'Traceback', result.stderr)
+        self.assertNotIn(str(ws.root).encode(), result.stderr)
+
+    def test_stdout_write_failure_keeps_fixed_error_line(self):
+        ws = self.ws
+        path, _, _ = ws.z()
+
+        class BrokenStream:
+            def __init__(self, binary):
+                self._binary = binary
+                if binary:
+                    self.buffer = self
+
+            def write(self, data):
+                raise OSError('simulated write failure')
+
+            def flush(self):
+                raise OSError('simulated flush failure')
+
+            def fileno(self):
+                raise io.UnsupportedOperation('no fileno')
+
+        for binary in (False, True):
+            with self.subTest(binary=binary):
+                out = BrokenStream(binary)
+                err = io.StringIO()
+                with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
+                    code = evidence.main([str(path)])
+                self.assertEqual(code, 1)
+                self.assertEqual(err.getvalue(), self.INTERNAL.decode('ascii'))
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'readonly.out'
+            target.write_bytes(b'')
+            with open(target, 'rb') as readonly:
+                result = subprocess.run([sys.executable, str(SCRIPT), str(path)],
+                                        stdout=readonly, stderr=subprocess.PIPE,
+                                        timeout=30)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, self.INTERNAL)
+            self.assertNotIn(b'Traceback', result.stderr)
+            self.assertEqual(target.read_bytes(), b'')
 
 
 if __name__ == '__main__':

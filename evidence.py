@@ -53,6 +53,19 @@ def canon(value):
                       separators=(',', ':'), allow_nan=False)
 
 
+REASONS = ('console', 'digest', 'duplicate', 'encoding', 'file', 'identity',
+           'internal', 'json', 'negative', 'path', 'range', 'repository', 'run',
+           'schema', 'usage')
+GLOBAL_ERROR_LINES = {
+    reason: (canon(dict(source='global', reason=reason)) + '\n').encode('ascii')
+    for reason in REASONS
+}
+REASON_TOKENS = {
+    reason: b'"reason":"' + reason.encode('ascii') + b'",' for reason in REASONS
+}
+INTERNAL_LINE = GLOBAL_ERROR_LINES['internal']
+
+
 def _pairs(pairs):
     result = {}
     for key, value in pairs:
@@ -99,14 +112,16 @@ def _decode_bytes(raw, source, reason):
     try:
         return raw.decode('utf-8')
     except UnicodeDecodeError:
-        raise Invalid(source, reason)
+        pass
+    raise Invalid(source, reason)
 
 
 def _parse_json_text(text, source, reason):
     try:
         return parse_json(text)
     except Exception:
-        raise Invalid(source, reason)
+        pass
+    raise Invalid(source, reason)
 
 
 def _read_fixed(name):
@@ -199,15 +214,17 @@ def _load_fixed():
                                     end_exclusive=hex(f['end'])) for f in fixed],
                         unresolved=list(unresolved)))
     except Exception:
-        raise Invalid('global', 'repository')
+        pass
+    raise Invalid('global', 'repository')
 
 
-def _read_regular(path):
-    """Read a regular file non-blockingly, re-checking identity after open."""
+def _read_regular(path, info=None):
+    """Read a regular file non-blockingly, comparing fstat with the one stat."""
     fd = -1
     result = None
     try:
-        info = os.stat(path)
+        if info is None:
+            info = os.stat(path)
         if not stat.S_ISREG(info.st_mode):
             return None
         flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
@@ -355,7 +372,7 @@ class DataFiles:
         if identity in self.identities:
             raw = self.identities[identity]
         else:
-            read = _read_regular(real)
+            read = _read_regular(real, info)
             if read is None:
                 return None
             opened, raw = read
@@ -848,6 +865,9 @@ def _compare_sets(map_sets, bank_sets):
 
 
 def _check_dynamic(candidates, trusted_banks, fixed, conflicts, unchecked):
+    requests = fixed['requests']
+    occupied = [(item['start'], item['end'], item['node']) for item in fixed['fixed']]
+    unresolved = fixed['unresolved']
     for candidate in candidates:
         item = candidate['item']
         observation = candidate['observation']
@@ -865,7 +885,9 @@ def _check_dynamic(candidates, trusted_banks, fixed, conflicts, unchecked):
         banks = [list(pair) for pair in sets[0]['ends']]
         value = candidate['value']
         try:
-            check_placements.check(banks, {item: [value['start'], value['end_exclusive']]})
+            check_placements.check_tables(
+                banks, {item: [value['start'], value['end_exclusive']]},
+                requests, occupied, unresolved)
         except ValueError as error:
             message = str(error)
             if message.startswith('Size or alignment mismatch'):
@@ -1029,25 +1051,89 @@ def evaluate(manifest_path):
     except Invalid:
         raise
     except Exception:
-        raise Invalid(state['current'], 'internal')
+        pass
+    raise Invalid(state['current'], 'internal')
+
+
+def _error_line(source, reason):
+    """Encode the R9 error line from pre-encoded parts without serialization."""
+    if source == 'global':
+        line = GLOBAL_ERROR_LINES.get(reason)
+        if line is not None:
+            return line
+    token = REASON_TOKENS.get(reason)
+    if token is not None and ID.fullmatch(source):
+        return b'{' + token + b'"source":"' + source.encode('ascii') + b'"}\n'
+    return INTERNAL_LINE
+
+
+def _write_stream(stream, data):
+    binary = getattr(stream, 'buffer', None)
+    if binary is not None:
+        binary.write(data)
+        binary.flush()
+    else:
+        stream.write(data.decode('ascii'))
+        stream.flush()
+
+
+def _emit_error(source, reason):
+    try:
+        line = _error_line(source, reason)
+    except Exception:
+        line = INTERNAL_LINE
+    try:
+        _write_stream(sys.stderr, line)
+    except Exception:
+        pass
+
+
+def _discard_stdout():
+    """Point a failed stdout at the null device so the exit flush stays quiet."""
+    try:
+        fd = sys.stdout.fileno()
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, fd)
+        finally:
+            os.close(null)
+    except Exception:
+        pass
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
+    report = line = arguments = None
+    writing = False
     try:
-        if len(argv) > 1:
+        arguments = sys.argv[1:] if argv is None else argv
+        if len(arguments) > 1:
             raise Invalid('global', 'usage')
-        report = evaluate(argv[0] if argv else str(MANIFEST))
+        report = evaluate(arguments[0] if arguments else str(MANIFEST))
+        status = 2 if (report['gaps'] or report['conflicts'] or report['unchecked']) else 0
+        line = (canon(report) + '\n').encode('ascii')
+        report = None
+        writing = True
+        _write_stream(sys.stdout, line)
+        return status
     except Invalid as error:
-        sys.stderr.write(canon(dict(source=error.source, reason=error.reason)) + '\n')
+        source, reason = error.source, error.reason
+        error.__traceback__ = None
+        error.__cause__ = None
+        error.__context__ = None
+        report = line = arguments = None
+        _emit_error(source, reason)
         return 1
     except Exception:
-        sys.stderr.write(canon(dict(source='global', reason='internal')) + '\n')
+        error = sys.exc_info()[1]
+        if error is not None:
+            error.__traceback__ = None
+            error.__cause__ = None
+            error.__context__ = None
+        report = line = arguments = None
+        if writing:
+            _discard_stdout()
+        _emit_error('global', 'internal')
         return 1
-    sys.stdout.write(canon(report) + '\n')
-    if report['gaps'] or report['conflicts'] or report['unchecked']:
-        return 2
-    return 0
 
 
 if __name__ == '__main__':
