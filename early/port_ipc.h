@@ -2,9 +2,16 @@
 // callback so it always sees its own run queue and threads by identity.
 static port_callback_t bridge;
 static thread_t sleeper;
+static struct port_clock *ipc_time;
+static bool dual;
+static thread_t senders[3];
+static unsigned first_sender, wake_ids[2], wake_count, completed_sends, completed_waits;
+static bool has_deadline(void)
+{
+    return ipc_time && (!dual || (ipc_time->expire && current_thread() == senders[ipc_time->expire]));
+}
 static unsigned sleeps, woken, direct, retries, space_misses;
 static bool sending, detached;
-static struct port_clock *ipc_time;
 static unsigned timeouts, timed_waits;
 
 static void ipc_deadline(unsigned ms, unsigned scale, uint64_t *deadline)
@@ -46,13 +53,20 @@ static wait_result_t block_waiter(thread_continue_t continuation)
 {
     task_check(!continuation && !port_locked && bridge && current_thread() == sleeper);
     ++sleeps;
+    thread_t blocked_thread = sleeper;
+    if (dual) sleeper = NULL; // each suspended call retains its own identity on its stack
     thread_t t = bridge(PORT_BLOCK,&endpoint.ip_waitq,NULL);
+    if (dual) {
+        task_check(!sleeper && t == blocked_thread);
+        sleeper = t;
+    }
     task_check(t == sleeper && current_thread() == t && !port_locked);
     if (t->wait_result == THREAD_TIMED_OUT) {
         task_check(ipc_time && !t->wait_timer_active && !t->wait_timer_armed);
         ++timeouts;
     }
-    task_check(woken+timeouts == sleeps);
+    if (dual) task_check(++completed_waits <= 2 && woken+timeouts <= sleeps);
+    else task_check(woken+timeouts == sleeps);
     return t->wait_result;
 }
 
@@ -101,7 +115,7 @@ static wait_result_t begin_send(struct waitq *q, event64_t event, int intr,
 {
     task_check(sending && bridge && port_locked && endpoint.ip_fullwaiters);
     task_check(*wait_slot() && q == &(*wait_slot())->ts_waitq && current_thread() == sleeper);
-    task_check(event == IPC_MQUEUE_FULL && intr == THREAD_ABORTSAFE && deadline == (ipc_time ? ipc_time->deadline : 0));
+    task_check(event == IPC_MQUEUE_FULL && intr == THREAD_ABORTSAFE && deadline == (has_deadline() ? ipc_time->deadline : 0));
     task_check(urgency == TIMEOUT_URGENCY_USER_NORMAL && leeway == TIMEOUT_NO_LEEWAY);
     bridge(PORT_WAIT,&endpoint.ip_waitq,sleeper);
     return sleeper->wait_result;
@@ -109,10 +123,22 @@ static wait_result_t begin_send(struct waitq *q, event64_t event, int intr,
 
 static kern_return_t wake_sender(struct waitq *q, event64_t event, wait_result_t result, unsigned flags)
 {
-    task_check(sending && bridge && port_locked && sleeper && sleeper != current_thread());
+    task_check(sending && bridge && port_locked && (dual ? !sleeper : sleeper && sleeper != current_thread()));
     task_check(*wait_slot() && q == &(*wait_slot())->ts_waitq && event == IPC_MQUEUE_FULL);
     task_check(result == THREAD_AWAKENED && flags == WAITQ_PROMOTE_PRIORITY);
     thread_t t = bridge(PORT_SPACE,&endpoint.ip_waitq,NULL);
+    if (dual) {
+        task_check(t && wake_count < 2 && t->wait_result == THREAD_AWAKENED);
+        unsigned id = t == senders[1] ? 1 : 2;
+        task_check(t == senders[id] && id != ipc_time->expire);
+        if (!wake_count) {
+            if (!first_sender) first_sender = id;
+            task_check(first_sender == id);
+        } else task_check(wake_ids[0] != id);
+        wake_ids[wake_count++] = id;
+        ++woken;
+        return KERN_SUCCESS;
+    }
     if (t) {
         task_check(t == sleeper && woken+1 == sleeps);
         ++woken;
@@ -128,9 +154,9 @@ static void finish_send(uintptr_t owner, struct turnstile **slot, struct turnsti
 {
     task_check(sending && bridge && port_locked && !detached && sleeper == current_thread());
     task_check(owner == (uintptr_t)&endpoint && slot == wait_slot() && *slot);
-    task_check(!out && type == TURNSTILE_SYNC_IPC && woken+timeouts == sleeps);
+    task_check(!out && type == TURNSTILE_SYNC_IPC && (dual || woken+timeouts == sleeps));
     bridge(PORT_FINISH,&endpoint.ip_waitq,NULL);
-    task_check(!*slot);
+    task_check(!!*slot == (dual && completed_waits == 1));
     detached = true;
 }
 
@@ -145,7 +171,7 @@ static void clear_handoff(struct waitq *q, thread_t t)
 {
     task_check(q == &endpoint.ip_waitq && port_locked && t == current_thread());
     if (sending) {
-        task_check(bridge && !detached && !sleeper && !*wait_slot());
+        task_check(bridge && !detached && !sleeper && (!!*wait_slot() == (dual && completed_waits == 1)));
         bridge(PORT_CLEAR,q,t);
     }
     task_check(!(t->sched_flags & TH_SFLAG_WAITQ_PROMOTED));

@@ -1,11 +1,11 @@
-// No port sets or concurrent waiters in these queue probes.
+// One port with room for two pending packets beyond the message limit.
 #undef ip_release
 #define ip_release(p) io_release(ip_to_object(p))
 #define os_ref_panic_retain(...) resident_failed()
 #define os_ref_release_raw(rc,g) _os_ref_release_inline(rc,1,g,memory_order_release,memory_order_acquire)
 #define get_preemption_level() 0
-static struct ipc_kmsg packets[MACH_PORT_QLIMIT_DEFAULT+1] __attribute__((aligned(256)));
-#define ikm_require_aligned(k) task_check((k)>=packets && (k)<packets+MACH_PORT_QLIMIT_DEFAULT+1 && !((uintptr_t)(k)&255))
+static struct ipc_kmsg packets[DUAL_SEND_COUNT] __attribute__((aligned(256)));
+#define ikm_require_aligned(k) task_check((k)>=packets && (k)<packets+DUAL_SEND_COUNT && !((uintptr_t)(k)&255))
 #define ipc_kmsg_descriptors_copyout_size(...) (resident_failed(),0)
 #define ipc_kmsg_trace_send(...) ((void)0)
 #define ipc_kmsg_destroy(...) resident_failed()

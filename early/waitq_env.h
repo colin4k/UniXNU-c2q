@@ -86,13 +86,11 @@ static bool waitq_is_global(waitq_t q) { check(local_queue(q.wq_q)); return fals
 #define waitq_empty(...) (queue_failed(),false)
 #define do_waitq_select_n_locked_sets(q,args) check(in_port_lock && (q).wq_q==wait_port && circle_queue_empty(&wait_port->waitq_links))
 #define __waitq_invalid_panic(...) queue_failed()
-// Only a fixed-priority kernel worker can take a waitq handoff here.
-// Its base priority is already above the waitq floor.
+// No running-queue migration. A current or waking fixed-priority thread
+// may change its effective priority before it is placed on a run queue.
 #undef KDBG
 #define KDBG(...)
 #define kdebug_enable 0
 #define compute_timeshare_priority(t) (queue_failed(),0)
-#define set_sched_pri(t,p,o) do { \
-    check((t)==locked_waiter && (t)->sched_mode==TH_MODE_FIXED && (o)==SETPRI_DEFAULT); \
-    check((p)==(t)->sched_pri && (p)==MAXPRI_KERNEL); \
-} while (0)
+static void apply_fixed_priority(thread_t, int);
+#define set_sched_pri(t,p,o) do { check((o)==SETPRI_DEFAULT); apply_fixed_priority(t,p); } while (0)

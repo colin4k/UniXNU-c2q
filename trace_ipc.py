@@ -1,4 +1,4 @@
-"""Check timed IPC callback order in QEMU instruction traces from a --context build."""
+"""Check timed and contended IPC callback order in QEMU instruction traces from a --context build."""
 from collections import Counter
 from pathlib import Path
 import re
@@ -8,12 +8,39 @@ import tempfile
 
 from qemu_check import boot
 from xnu_cold import RAM
-from xnu_context import IRQ_IPC, TIMED_IPC
+from xnu_context import DUAL, IRQ_IPC, TIMED_IPC
 from xnu_platform import BASE
 from xnu_timer import RATES
 
 
+def dual_events(case):
+    expired = case in DUAL[2:]
+    # B and C suspend separately. The thread that times out is the only
+    # sender with a deadline. Both rekeys precede either wake or timeout.
+    events = []
+    for sender in 'bc':
+        events.append('dual_send')
+        if expired and case.endswith(sender):
+            events += ['ipc_deadline','timer_call_enter_with_leeway']
+    events += ['dual_attach','thread_add_turnstile_promotion']
+    events += ['turnstile_update_thread_promotion_locked','thread_update_turnstile_promotion_locked']*2
+    if expired:
+        events += ['ipc_wait_irq','port_timer_irq','rtclock_intr','thread_timer_expire',
+                   'waitq_pull_thread_locked','ctx_returned','dual_removed']
+        if 'nonhead' not in case:
+            events.append('thread_update_turnstile_promotion_locked')
+    events.append('dual_read')
+    wake = ['waitq_wakeup64_one','sched_thread_promote_reason','dual_removed']
+    if not expired:
+        events += wake + ['thread_update_turnstile_promotion_locked']
+    events += wake + ['thread_remove_turnstile_promotion']
+    events += ['sched_thread_unpromote_reason']*(1 if expired else 2)
+    return events + ['dual_read']
+
+
 def round_events(case):
+    if case in DUAL:
+        return dual_events(case)
     if case not in TIMED_IPC + IRQ_IPC:
         raise ValueError('Unknown timed IPC case')
     irq = case in IRQ_IPC
@@ -50,6 +77,8 @@ def entry_points(elf):
         if len(fields) == 3 and fields[1] in ('t','T'):
             symbols[fields[2]] = int(fields[0],16)
     names = set(round_events('ctxrcvlateirq')) | {'Switch_context','ipc_mqueue_post','ipc_port_release_send'}
+    if elf.stem in DUAL:
+        names.update(dual_events('ctxdualexpireb'))
     # The scheduler runs at the identity alias and IPC at the high kernel alias.
     return {symbols[name]+offset:name for name in names for offset in (0,BASE-RAM)}
 
@@ -67,8 +96,12 @@ def check_trace(case,hz):
                 calls.append(points[int(match[1],16)])
     totals = Counter(calls)
     sender = case.startswith('ctxsnd')
-    for name,count in [('Switch_context',40),('ipc_mqueue_post',48 if sender else 8),
-                       ('ipc_port_release_send',56 if sender else 8)]:
+    if case in DUAL:
+        posted = 48 if case in DUAL[2:] else 56
+        counts = (72,posted,posted+16)
+    else:
+        counts = (40,48,56) if sender else (40,8,8)
+    for name,count in zip(('Switch_context','ipc_mqueue_post','ipc_port_release_send'),counts):
         if totals.pop(name,0) != count:
             raise ValueError(f'{case} unexpected call count for {name}')
     verify_events(case,[name for name in calls if name in totals])
@@ -76,6 +109,6 @@ def check_trace(case,hz):
 
 
 if __name__ == '__main__':
-    for case in TIMED_IPC + IRQ_IPC:
+    for case in TIMED_IPC + IRQ_IPC + DUAL:
         for hz in RATES:
             check_trace(case,hz)

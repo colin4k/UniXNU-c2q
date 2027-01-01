@@ -50,7 +50,9 @@ static void reap_workers(void)
 
 static thread_t pool_dispatch(thread_t old)
 {
-    if (!active) {
+    if (dual_high && switches%9 && switches%9 < 7) {
+        dual_dispatch(old);
+    } else if (!active) {
         if (!switches) {
             if (kernel_workers()) {
                 uint64_t evidence[4] = {DEMAND_VA};
@@ -71,7 +73,9 @@ static thread_t pool_dispatch(thread_t old)
         check(spawn_worker() && spawn_worker() && !spawn_worker());
         make_ready(old);
     } else {
-        if (blocking_ipc()) {
+        if (dual_high) {
+            check(switches%9 == active+6);
+        } else if (blocking_ipc()) {
             if (switches%5 != 4) {
                 if (timed_ipc()) {
                     if (active == 1) start_ipc_wait();

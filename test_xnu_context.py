@@ -21,6 +21,14 @@ def record(case,hz):
         return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
     if case=='ctxrefault':
         return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    dual = {
+        'ctxdualb':(63,1,0,16,56), 'ctxdualc':(64,2,0,16,56),
+        'ctxdualexpireb':(65,2,8,8,48), 'ctxdualexpirec':(66,1,8,8,48),
+        'ctxdualnonheadb':(67,2,8,8,48), 'ctxdualnonheadc':(68,1,8,8,48),
+    }
+    if case in dual:
+        mode,first,expired,boosts,delivered = dual[case]
+        return header + [mode,72,0,25,16,32,42,first,expired,boosts,delivered,0xffffffff,5,108]
     timed = {
         'ctxrcvearly':(47,8,0,8), 'ctxrcvlate':(48,0,8,8),
         'ctxrcvtiewin':(49,8,0,8), 'ctxrcvtielose':(50,0,8,8),
@@ -256,6 +264,32 @@ class ThreadContext(unittest.TestCase):
         events[pos],events[pos-2] = events[pos-2],events[pos]
         with self.assertRaises(ValueError):
             verify_events(case,events)
+
+    def test_dual_sender_selection_and_priority_restore(self):
+        from trace_ipc import round_events, verify_events
+        from xnu_context import DUAL
+        for case in DUAL:
+            events = round_events(case)*8
+            verify_events(case,events)
+            for event in ('turnstile_update_thread_promotion_locked','thread_remove_turnstile_promotion',
+                          'sched_thread_unpromote_reason','dual_removed'):
+                altered = events.copy()
+                altered.remove(event)
+                with self.assertRaises(ValueError):
+                    verify_events(case,altered)
+            for hz in RATES:
+                words = record(case,hz)
+                words[18] = 3-words[18]
+                with self.assertRaisesRegex(ValueError,'first_sender'):
+                    verify(serial(words),case,hz)
+        # Equal final counts can hide an incorrect priority drop on non-head expiry.
+        for sender in 'bc':
+            head = 'ctxdualexpire'+sender
+            tail = 'ctxdualnonhead'+sender
+            with self.assertRaises(ValueError):
+                verify_events(tail,round_events(head)*8)
+            with self.assertRaises(ValueError):
+                verify_events(head,round_events(tail)*8)
 
     def test_ipc_irq_source_and_return(self):
         from trace_ipc import round_events, verify_events

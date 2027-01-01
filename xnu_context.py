@@ -9,7 +9,9 @@ SENDERS = ('ctxsend','ctxsendshort')
 TIMED_IPC = ('ctxrcvearly','ctxrcvlate','ctxrcvtiewin','ctxrcvtielose',
              'ctxsndearly','ctxsndlate','ctxsndtiewin','ctxsndtielose')
 IRQ_IPC = tuple(case+'irq' for case in TIMED_IPC)
-IPC = ('ctxipc','ctxrights',*MESSAGES,*BLOCKING,*SENDERS,*TIMED_IPC,*IRQ_IPC)
+DUAL = ('ctxdualb','ctxdualc','ctxdualexpireb','ctxdualexpirec',
+        'ctxdualnonheadb','ctxdualnonheadc')
+IPC = ('ctxipc','ctxrights',*MESSAGES,*BLOCKING,*SENDERS,*TIMED_IPC,*IRQ_IPC,*DUAL)
 KWORKERS = ('ctxkthread','ctxkthreadvm','ctxkreap',*INTERNAL,*IPC)
 BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault','ctxhash','ctxrefault','ctxktask','ctxktaskvm',*KWORKERS)
 PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack',*BOOT)
@@ -47,6 +49,16 @@ def expected(case,hz):
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
         if case in KWORKERS:
+            if case in DUAL:
+                expired = 8 if case in DUAL[2:] else 0
+                # Suffix identifies the first sender in untimed cases and the
+                # removed sender in each timeout case.
+                first = 1 if case.endswith('b') else 2
+                fields.update(switches=72,checks_a=25,checks_b=16,available=32,grabs=42,
+                              first_sender=3-first if expired else first,timeouts=expired,
+                              promotions=16-expired,delivered=56-expired,
+                              free_bitmap=0xffffffff,root_fault=5,data_aborts=108)
+                return fields
             if case in TIMED_IPC + IRQ_IPC:
                 base = case.removesuffix('irq')
                 expired = 8 if base.endswith(('late','tielose')) else 0

@@ -74,4 +74,5 @@ def messages(src):
         part(queue,'static void\nipc_mqueue_receive_results(', 'void\nipc_mqueue_receive_continue('),
         *functions(queue,'void ipc_mqueue_receive'),
         (EARLY/'message_probe.c').read_text(),
+        (EARLY/'dual_ipc.c').read_text(),
     ]

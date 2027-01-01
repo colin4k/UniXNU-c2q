@@ -75,8 +75,13 @@ static void check_stale(ipc_space_t s, mach_port_name_t name)
 void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, port_callback_t callback, struct port_clock *clock)
 {
     thread_t t = current_thread();
-    task_check((index == 1 || index == 2) && t->t_tro->tro_task == kernel_task);
-    task_check(t->thread_id == 100 + 2*destroyed + index && t->active);
+    bool pair = count == DUAL_SEND_COUNT;
+    if (pair && (index == 0 || index == 3)) {
+        task_check(callback && dual && with_send && clock && !small && t->thread_id == 0xa1);
+    } else {
+        task_check((index == 1 || index == 2) && t->t_tro->tro_task == kernel_task);
+        task_check(t->thread_id == 100 + 2*destroyed + index && t->active);
+    }
     ipc_space_t s = kernel_task->itk_space;
     if (index == 1) {
         task_check(!ipc_time && (!clock || (callback && !small && !clock->deadline)));
@@ -84,7 +89,7 @@ void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, po
     } else {
         task_check(ipc_time == clock);
     }
-    if (callback) task_check(with_send && (!count || count == MACH_PORT_QLIMIT_DEFAULT));
+    if (callback) task_check(with_send && (!count || count == MACH_PORT_QLIMIT_DEFAULT || pair));
     task_check(s->is_task == kernel_task && is_active(s));
     ipc_port_t p = IP_NULL;
     ipc_entry_t entry;
@@ -102,14 +107,18 @@ void ipc_dispatch(unsigned index, bool with_send, unsigned count, bool small, po
             task_check(MACH_PORT_GEN(live_name) != MACH_PORT_GEN(previous_name));
             check_stale(s,previous_name);
         }
-        if (callback && count) blocking_send(s,live_name,callback,small);
+        if (pair) dual_send(s,live_name,callback,index);
+        else if (callback && count) blocking_send(s,live_name,callback,small);
         else if (callback) blocking_receive(s,live_name,callback,small);
         else if (count) send_batch(s,live_name,count);
+    } else if (pair) {
+        if (index == 2) dual_send(s,live_name,callback,index);
+        else dual_read(s,live_name,callback,index == 3);
     } else if (callback) {
         if (count) release_space(s,live_name,callback,small);
         else send_to_waiter(s,live_name,callback,small);
     }
-    if (index == (callback ? 1 : 2)) {
+    if (index == (pair ? 3 : callback ? 1 : 2)) {
         task_check(port_live && MACH_PORT_VALID(live_name));
         task_check(ipc_port_translate_receive(s,live_name,&p) == KERN_SUCCESS);
         task_check(port_locked && !reading && p == &endpoint && p->ip_receiver_name == live_name);
@@ -156,6 +165,17 @@ static void close_space(task_t t, volatile uint64_t *report)
     task_check(space_freed && !os_atomic_load(&namespace.is_bits,relaxed));
     if (report) {
         task_check(destroyed == 8 && receives == 8 && sends + denied == 8 && stale == 15);
+        if (first_sender) {
+            task_check(!dual && !sending && !bridge && !ipc_time && !detached && !sleeper);
+            task_check(!senders[1] && !senders[2] && sleeps == 16 && woken+timeouts == sleeps);
+            task_check(timed_waits == timeouts && posted == delivered && delivered == removed);
+            task_check(delivered == MACH_PORT_QLIMIT_DEFAULT*destroyed+woken && full_timeouts == woken && !space_misses);
+            report[0] = first_sender;
+            report[1] = timeouts;
+            report[2] = woken;
+            report[3] = delivered;
+            return;
+        }
         if (timed_waits) {
             task_check(timed_waits == sleeps && sleeps == 8 && woken+timeouts == sleeps);
             task_check(!bridge && !sleeper && !sending && !detached && !ipc_time);

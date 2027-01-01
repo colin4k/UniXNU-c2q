@@ -1,7 +1,8 @@
-enum { PORT_TIMEOUT_MS = 4 };
+enum { PORT_TIMEOUT_MS = 4, DUAL_SEND_COUNT = MACH_PORT_QLIMIT_DEFAULT+2 };
 struct port_clock {
     uint64_t (*now)(void);
     uint64_t ticks_per_ms, deadline;
+    unsigned expire;
 };
 
 // IPC runs at the kernel alias. The callback keeps scheduling and the

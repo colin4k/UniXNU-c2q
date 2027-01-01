@@ -60,6 +60,8 @@ def deadline_unit(arm,calls,sched,timer):
 def waitq_unit(wait,sched,arm,calls,timer,ts,priority):
     """Compile FIFO and IPC priority waits with the same kernel headers as the run queue."""
     from xnu_ipc import functions
+    # Skip forward declarations when extracting the static heap operations.
+    definitions = ts[ts.index('* Name: turnstile_priority_queue_update_entry_key'):]
     return [
         (ROOT/'early/waitq_env.h').read_text(),
         part(priority,'void\nthread_recompute_sched_pri(', 'void\nsched_default_quantum_expire('),
@@ -69,6 +71,14 @@ def waitq_unit(wait,sched,arm,calls,timer,ts,priority):
         part(ts,'static const turnstile_promote_policy_t turnstile_promote_policy[', '/* Global table for turnstile hash'),
         part(ts,'union turnstile_type_gencount {', '/* Only safe to be called from stackshot'),
         part(ts,'static int\nturnstile_compute_thread_push(', '/*\n * Name: turnstile_recompute_priority\n'),
+        *functions(ts,'int thread_get_inheritor_turnstile_base_priority'),
+        '#define thread_recompute_kernel_promotion_locked(t) (queue_failed(),FALSE)',
+        'static boolean_t dual_user_policy(thread_t);',
+        '#define thread_recompute_user_promotion_locked dual_user_policy',
+        *(part(definitions,'static boolean_t\n'+name+'(', '\n}')+'\n}' for name in (
+            'turnstile_priority_queue_update_entry_key','turnstile_update_thread_promotion_locked',
+            'thread_add_turnstile_promotion','thread_update_turnstile_promotion_locked',
+            'thread_remove_turnstile_promotion')),
         part(wait,'#define _CAST_TO_EVENT_MASK(', 'static inline uint32_t\nwaitq_hash('),
         part(wait,'static inline void\nwaitq_thread_insert(', 'bool\nwaitq_wait_possible('),
         part(wait,'struct waitq_select_args {', '/**\n * @function do_waitq_select_n_locked_queue'),
@@ -179,6 +189,7 @@ def compile_queue(src,work,compile_arm,kernel):
         (ROOT/'early/deadline.c').read_text(),
         (ROOT/'early/port_wait.c').read_text(),
         (ROOT/'early/port_timer.c').read_text(),
+        (ROOT/'early/dual_wait.c').read_text(),
         (ROOT/'early/worker_pool.c').read_text(),
     ]
     (work/'switchcalls.c').write_text('\n'.join(switch))

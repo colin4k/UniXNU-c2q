@@ -9,10 +9,10 @@ _Static_assert(sizeof(mach_msg_header_t)+sizeof(struct payload)+sizeof(mach_msg_
                <= IKM_BIG_MSG_SIZE,"inline packet must include space for the trailer");
 static unsigned delivered, full_timeouts, short_reads, empty_timeouts;
 
-// During a blocked send there is one extra destination reference.
+// Each blocked send holds one extra destination reference.
 // After wakeup the reserved slot counts toward imq_msgcount, but the
 // packet is not on the linked list until the original sender resumes.
-static void audit_queue(unsigned first, unsigned count, bool pending, bool reserved, bool fullwaiters)
+static void audit_queue(unsigned first, unsigned count, unsigned pending, unsigned reserved, bool fullwaiters)
 {
     ipc_mqueue_t mq = &endpoint.ip_messages;
     task_check(port_live && !port_locked && !reading && !space_locked && endpoint.ip_fullwaiters == fullwaiters);
@@ -42,7 +42,7 @@ static mach_msg_return_t post_one(ipc_space_t s, mach_port_name_t name, unsigned
     ipc_kmsg_t k = &packets[i];
     __builtin_memset(k,0,sizeof(*k));
     k->ikm_type = IKM_TYPE_ALL_INLINED;
-    k->ikm_qos_override = i+1;
+    k->ikm_qos_override = dual && wait ? MACH_PORT_QLIMIT_DEFAULT : i+1;
     mach_msg_header_t *hdr = ikm_header(k);
     hdr->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND,0);
     hdr->msgh_size = sizeof(*hdr)+sizeof(struct payload);
@@ -51,7 +51,7 @@ static mach_msg_return_t post_one(ipc_space_t s, mach_port_name_t name, unsigned
     struct payload body = { destroyed, i };
     __builtin_memcpy(hdr+1,&body,sizeof(body));
     ipc_kmsg_init_trailer_and_sign(k,TASK_NULL);
-    unsigned timeout = wait && ipc_time ? PORT_TIMEOUT_MS : 0;
+    unsigned timeout = wait && has_deadline() ? PORT_TIMEOUT_MS : 0;
     mach_msg_return_t mr = ipc_mqueue_send_locked(&dest->ip_messages,k,
         wait && !timeout ? 0 : MACH_SEND_TIMEOUT,timeout);
     task_check(!port_locked);
@@ -91,7 +91,13 @@ static void receive_one(ipc_space_t s, mach_port_name_t name, thread_t t, unsign
 static void consume_packet(thread_t t, unsigned i, unsigned count)
 {
     ipc_kmsg_t k = t->ith_kmsg;
-    task_check(k == &packets[i] && t->ith_seqno == i && k->ikm_qos_override == count);
+    task_check(t->ith_seqno == i && k->ikm_qos_override == count);
+    if (dual && i >= MACH_PORT_QLIMIT_DEFAULT) {
+        unsigned position = i-MACH_PORT_QLIMIT_DEFAULT;
+        task_check(position < wake_count);
+        i = MACH_PORT_QLIMIT_DEFAULT + wake_ids[position]-1;
+    }
+    task_check(k == &packets[i]);
     task_check(!ipc_kmsg_validate_signature(k));
     mach_msg_header_t *hdr = ikm_header(k);
     task_check(hdr->msgh_remote_port == &endpoint && hdr->msgh_id == 1000+10*destroyed+i);
