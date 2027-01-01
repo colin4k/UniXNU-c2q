@@ -1,5 +1,6 @@
 import os
 import struct
+import tempfile
 import unittest
 from verify_rev07c import Path, merge, select, summarize, json
 
@@ -35,3 +36,12 @@ class TestRev(unittest.TestCase):
         self.assertEqual(constraints(merged), json.loads(Path("rev07c-dynamic.json").read_text()))
         self.assertEqual(actual, json.loads(Path('rev07c-candidate.json').read_text()))
         self.assertEqual(inventory(merged),json.loads(Path('rev07c-reservations.json').read_text()))
+
+
+class SyntheticSelection(unittest.TestCase):
+    def test_wrong_boot_digest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / 'boot.img').write_bytes(b'synthetic boot image')
+            with self.assertRaisesRegex(ValueError, '^Unexpected image: boot$'):
+                select(path)
