@@ -26,6 +26,15 @@ def record(case,hz):
         'ctxdrop':(75,88,8,1620,1), 'ctxrestore':(76,80,0,2920,0),
         'ctxurgent':(77,88,8,2547,5),
     }
+    interrupt_competition = {
+        'ctxinvertirq':(78,88,8,1020,1), 'ctxinheritirq':(79,80,0,2520,0),
+        'ctxdropirq':(80,88,8,1620,1), 'ctxrestoreirq':(81,80,0,2920,0),
+        'ctxurgentirq':(82,88,8,2547,5),
+    }
+    if case in interrupt_competition:
+        mode,switches,early,priorities,request = interrupt_competition[case]
+        path = 0x0808080808 if case == 'ctxurgentirq' else 0x0808080800
+        return header + [mode,switches,early,25,16,32,42,priorities,request,path,96,0xffffffff,5,108]
     if case in competition:
         mode,switches,early,priorities,request = competition[case]
         return header + [mode,switches,early,25,16,32,42,priorities,request,early,96,0xffffffff,5,108]
@@ -305,6 +314,54 @@ class ThreadContext(unittest.TestCase):
                 verify_events(tail,round_events(head)*8)
             with self.assertRaises(ValueError):
                 verify_events(head,round_events(tail)*8)
+
+    def test_irq_arrival_evidence(self):
+        from xnu_context import IRQ_CONTENTION
+        for case in IRQ_CONTENTION:
+            for hz in RATES:
+                fields = record(case,hz)
+                direct = record(case.removesuffix('irq'),hz)
+                self.assertEqual(fields[12:20],direct[12:20])
+                self.assertEqual(fields[21:],direct[21:])
+                for byte in range(5):
+                    wrong = fields.copy()
+                    wrong[20] ^= 8 << (8*byte)
+                    with self.assertRaisesRegex(ValueError,'irq_path'):
+                        verify(serial(wrong),case,hz)
+
+    def test_interrupt_during_receiver_work(self):
+        from trace_ipc import round_events, verify_events
+        from xnu_context import IRQ_CONTENTION
+        for case in IRQ_CONTENTION:
+            seq = round_events(case)
+            self.assertNotIn('ipc_wait_irq',seq)
+            self.assertEqual(seq.count('check_work_frame'),2)
+            self.assertLess(seq.index('receiver_work'),seq.index('port_timer_irq'))
+            self.assertLess(seq.index('arrival_fire'),seq.index('enqueue_competitor'))
+            self.assertLess(seq.index('arrival_return'),seq.index('chain_receive'))
+            d = seq.index('competitor_entry')
+            if case == 'ctxurgentirq':
+                self.assertLess(seq.index('thread_preempted_in_kernel'),d)
+                self.assertLess(d,seq.index('ctx_returned'))
+            elif case in ('ctxinvertirq','ctxdropirq'):
+                self.assertLess(seq.index('arrival_return'),d)
+                self.assertLess(d,seq.index('chain_receive'))
+            else:
+                self.assertGreater(d,max(i for i,v in enumerate(seq) if v == 'ipc_mqueue_post'))
+            verify_events(case,seq*8)
+            with self.assertRaises(ValueError):
+                verify_events(case,round_events(case.removesuffix('irq'))*8)
+            # A valid total cannot conceal a switch on the wrong side of ERET.
+            broken = seq*8
+            k = seq.index('arrival_return')
+            broken[d],broken[k] = broken[k],broken[d]
+            with self.assertRaises(ValueError):
+                verify_events(case,broken)
+            for name in ('arrival_fire','check_work_frame','arrival_exit','port_irq_complete','arrival_return'):
+                broken = seq*8
+                broken.remove(name)
+                with self.assertRaises(ValueError):
+                    verify_events(case,broken)
 
     def test_receiver_preemption_order(self):
         from trace_ipc import round_events, verify_events

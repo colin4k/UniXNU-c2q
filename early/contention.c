@@ -43,6 +43,81 @@ __attribute__((noreturn)) static void competitor_entry(thread_t last)
     queue_failed();
 }
 
+static unsigned arrivals, work_returns, irq_picks;
+static uint64_t arrival_at, short_left;
+
+static ast_t enqueue_competitor(void)
+{
+    thread_t d = &slots[3].thread;
+    check(!active && !READY_QUEUE.count && d->state == TH_WAIT);
+    d->state = TH_RUN;
+    make_ready(d);
+    audit_ready();
+    unsigned pri = current_thread()->sched_pri;
+    unsigned pair = 100*pri + d->sched_pri;
+    ast_t request = sched_traditional_processor_csw_check(&test_proc);
+    if (!competitor_runs) {
+        decision_pris = pair;
+        decision_ast = request;
+    }
+    check(decision_pris == pair && request == decision_ast);
+    if (request) {
+        check(d->sched_pri > pri && (request & AST_PREEMPT));
+        ast_on(request);
+    }
+    return request;
+}
+
+// The signal comes from the XNU timer queue. Do not switch with a timer
+// lock held or before the assembly IRQ epilogue has acknowledged PPI 27.
+static void arrival_fire(void *arg, void *cookie)
+{
+    check(arg == &signal_call && !cookie && !queue_lock && !call_lock);
+    check(!signal_call.tc_queue && local_cpu->rtclock_timer.has_expired);
+    check(irq_frame && ppi_state(0x300) && mach_absolute_time() >= arrival_at);
+    check(++arrivals == ipc_irqs && arrivals == work_returns+1);
+    enqueue_competitor();
+}
+
+static void arrival_exit(void)
+{
+    check(irq_frame && !ppi_state(0x300) && !ppi_state(0x200));
+    check(arrivals == ipc_irqs && ast_peek(AST_PREEMPTION) == decision_ast);
+    unsigned before = switches;
+    ast_taken_kernel();
+    identity();
+    if (decision_ast & AST_URGENT) {
+        check(suspended_receiver && switches == before+2 && !ast_peek(AST_PREEMPTION));
+        ++irq_picks;
+    } else {
+        check(before == switches && !suspended_receiver && ast_peek(AST_PREEMPTION) == decision_ast);
+    }
+}
+
+static void arrival_return(uint64_t sum)
+{
+    check(!ml_get_interrupts_enabled() && sum == 0x60000);
+    check(!irq_frame && ipc_eois == work_returns+1 && ipc_eois == arrivals);
+    check(local_cpu->cpu_stat.timer_cnt == arrivals && !local_cpu->rtclock_timer.queue.count);
+    check(!signal_call.tc_queue && local_cpu->rtclock_timer.deadline == EndOfAllTime);
+    check(!(__builtin_arm_rsr64("cntv_ctl_el0") & 1));
+    // A later interrupt must allow the same receiver loop to do more work.
+    if (!(work_returns & 1)) short_left = interrupted_left;
+    else check(interrupted_left < short_left);
+    ++work_returns;
+}
+
+static void interrupt_arrival(void)
+{
+    if (!work_returns) init_timer_queue();
+    check(!signal_call.tc_queue && !local_cpu->rtclock_timer.queue.count);
+    timer_call_setup(&signal_call,arrival_fire,&signal_call);
+    arrival_at = mach_absolute_time() + (1+(work_returns & 1))*(rate/1000);
+    check(!timer_call_enter_with_leeway(&signal_call,NULL,arrival_at,0,0,false));
+    check(local_cpu->rtcPop == arrival_at && mach_absolute_time() < arrival_at);
+    arrival_return(receiver_work());
+}
+
 static void contend(void)
 {
     identity();
@@ -66,25 +141,19 @@ static void contend(void)
     d->last_processor = &test_proc;
     d->thread_id = 0xd1+competitor_runs;
     d->thread_magic = THREAD_MAGIC;
-    d->state = TH_RUN;
+    d->state = TH_WAIT;
     d->sched_mode = TH_MODE_FIXED;
     d->base_pri = d->sched_pri = chain_mode == CHAIN_URGENT ? BASEPRI_FOREGROUND : 20;
     ++nthreads;
-    make_ready(d);
-    audit_ready();
-    unsigned pri = current_thread()->sched_pri;
-    unsigned pair = 100*pri + d->sched_pri;
-    ast_t request = sched_traditional_processor_csw_check(&test_proc);
-    if (!competitor_runs) {
-        decision_pris = pair;
-        decision_ast = request;
-    }
-    check(decision_pris == pair && request == decision_ast);
     unsigned before = switches;
-    if (request != AST_NONE) {
-        check(d->sched_pri > pri && (request & AST_PREEMPT));
-        ast_on(request);
+    if (arrival_irq()) {
+        audit_ready();
+        interrupt_arrival();
+    } else if (enqueue_competitor()) {
         ast_taken_kernel();
+    }
+    ast_t request = decision_ast;
+    if (request != AST_NONE) {
         if (!(request & AST_URGENT)) {
             // Kernel AST processing leaves normal preemption pending. Our
             // explicit scheduling boundary consumes it and invokes the switch.
@@ -95,6 +164,7 @@ static void contend(void)
         check(suspended_receiver && switches == before+2 && previous == d);
         suspended_receiver = false;
     } else {
+        unsigned pri = current_thread()->sched_pri;
         check(d->sched_pri < pri);
         check(!sched_traditional_choose_thread(&test_proc,pri,AST_NONE));
         check(run_queue_peek(&READY_QUEUE) == d && before == switches);
@@ -120,4 +190,10 @@ static void contention_report(void)
     results[18] = decision_pris;
     results[19] = decision_ast;
     results[20] = early_runs;
+    if (arrival_irq()) {
+        check(arrivals == 8 && work_returns == 8 && ipc_eois == 8 && ipc_irqs == 8);
+        check(irq_picks == (chain_mode == CHAIN_URGENT ? 8 : 0));
+        results[20] = ((uint64_t)ipc_irqs<<32) | (arrivals<<24) | (ipc_eois<<16) |
+                      (work_returns<<8) | irq_picks;
+    }
 }

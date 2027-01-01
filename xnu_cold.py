@@ -209,7 +209,7 @@ SECTIONS {
                 flags.append('-DTEST_RESIDENT')
             if name in ctx.VM_CASES:
                 flags.append('-DTEST_VM')
-            if name in ctx.IRQ_IPC or name in ctx.DUAL[2:] + ctx.CHAIN[2:]:
+            if name in ctx.IRQ_IPC + ctx.DUAL[2:] + ctx.CHAIN[2:] + ctx.IRQ_CONTENTION:
                 flags.append('-DTEST_IPC_IRQ')
             if name in ctx.DEADLINES:
                 flags.append('-DTEST_DEADLINES')

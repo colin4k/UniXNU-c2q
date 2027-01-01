@@ -70,12 +70,35 @@ void ipc_unmap_gic(void)
     __builtin_memset((void *)GIC_TABLE,0,2*PROBE_PAGE);
 }
 
+extern uint64_t receiver_work(void);
+extern char work_begin[], work_end[];
+static uint64_t interrupted_pc, interrupted_left;
+
+static void check_work_frame(const uint64_t *frame)
+{
+    uint64_t pc = frame[20], left = frame[1];
+    check(pc >= (uintptr_t)work_begin && pc < (uintptr_t)work_end);
+    check(left && left < 0x20000 && frame[0] == 1);
+    // ELR points to the next instruction. At SUB, ADD has already retired.
+    check(frame[2]+3*left == 0x60000 + (pc == (uintptr_t)work_begin+4 ? 3 : 0));
+    check(frame[3] == 0x5a5a && frame[4] == 0xa0000000 && frame[5] == frame[19]);
+    check((frame[21] & 0xf000008f) == 0xa0000005);
+}
+
+static unsigned ipc_target(void) { return (pair_timeout || arrival_irq()) ? 0 : 2; }
+
 void port_timer_irq(uint64_t id, const uint64_t *frame)
 {
-    check(id == 27 && active == (pair_timeout ? 0 : 2) && !irq_frame && ipc_irqs == ipc_eois);
+    check(id == 27 && active == ipc_target() && !irq_frame && ipc_irqs == ipc_eois);
     check((uintptr_t)frame >= (uintptr_t)slots[active].area->stack);
     check((uintptr_t)frame+176 <= (uintptr_t)&slots[active].area->context);
-    check(frame[20] == (uintptr_t)ipc_irq_resume && (frame[21] & 0x8f) == 5);
+    if (arrival_irq()) {
+        check_work_frame(frame);
+        interrupted_pc = frame[20];
+        interrupted_left = frame[1];
+    } else {
+        check(frame[20] == (uintptr_t)ipc_irq_resume && (frame[21] & 0x8f) == 5);
+    }
     uint64_t compare = __builtin_arm_rsr64("cntv_cval_el0");
     check(ppi_state(0x300) && compare >= local_cpu->rtcPop && mach_absolute_time() >= compare);
     irq_frame = frame;
@@ -85,8 +108,12 @@ void port_timer_irq(uint64_t id, const uint64_t *frame)
 
 static void port_irq_complete(const uint64_t *frame)
 {
-    check(active == (pair_timeout ? 0 : 2) && frame == irq_frame && ipc_irqs == ipc_eois+1);
+    check(active == ipc_target() && frame == irq_frame && ipc_irqs == ipc_eois+1);
     check(!ppi_state(0x300) && !ppi_state(0x200));
+    if (arrival_irq()) {
+        check_work_frame(frame);
+        check(frame[20] == interrupted_pc && frame[1] == interrupted_left);
+    }
     irq_frame = NULL;
     ++ipc_eois;
 }

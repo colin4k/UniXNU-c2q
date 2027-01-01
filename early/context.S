@@ -328,6 +328,39 @@ worker a,1
 worker b,2
 worker c,3
 
+// Finite computation, no WFI, shared completion flag or timer polling.
+// PPI 27 must interrupt the loop. Check restored flags and the return address
+// before comparing the final accumulator in C. Only caller-saved GPRs are live.
+.global receiver_work, work_begin, work_end
+receiver_work:
+    mov x1,#0x20000
+    mov x2,#0
+    mov x3,#0x5a5a
+    mov x4,#0xa0000000
+    mov x5,x30
+    msr nzcv,x4
+    mov x0,#1
+    msr cntv_ctl_el0,x0
+    isb
+    msr daifclr,#2
+work_begin:
+    add x2,x2,#3
+    sub x1,x1,#1
+    cbnz x1,work_begin
+work_end:
+    msr daifset,#2
+    isb
+    mrs x0,nzcv
+    cmp x0,x4
+    b.ne timer_failed
+    cmp x5,x30
+    b.ne timer_failed
+    mov x0,#0x5a5a
+    cmp x3,x0
+    b.ne timer_failed
+    mov x0,x2
+    ret
+
 // Enter with IRQs masked. Only the timed IPC cases enable the timer here.
 // The handler checks that the interrupt actually woke this WFI.
 .global ipc_wait_irq, ipc_irq_resume

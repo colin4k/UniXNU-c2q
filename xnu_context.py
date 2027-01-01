@@ -13,7 +13,8 @@ DUAL = ('ctxdualb','ctxdualc','ctxdualexpireb','ctxdualexpirec',
         'ctxdualnonheadb','ctxdualnonheadc')
 CHAIN = ('ctxchain','ctxchainrekey','ctxchainleaf','ctxchainmid')
 CONTENTION = ('ctxinvert','ctxinherit','ctxdrop','ctxrestore','ctxurgent')
-IPC = ('ctxipc','ctxrights',*MESSAGES,*BLOCKING,*SENDERS,*TIMED_IPC,*IRQ_IPC,*DUAL,*CHAIN,*CONTENTION)
+IRQ_CONTENTION = tuple(case+'irq' for case in CONTENTION)
+IPC = ('ctxipc','ctxrights',*MESSAGES,*BLOCKING,*SENDERS,*TIMED_IPC,*IRQ_IPC,*DUAL,*CHAIN,*CONTENTION,*IRQ_CONTENTION)
 KWORKERS = ('ctxkthread','ctxkthreadvm','ctxkreap',*INTERNAL,*IPC)
 BOOT = ('ctxvmboot','ctxzone','ctxmap','ctxfault','ctxhash','ctxrefault','ctxktask','ctxktaskvm',*KWORKERS)
 PMAP = ('ctxpmap','ctxpvalias','ctxpmapstack',*BOOT)
@@ -51,17 +52,22 @@ def expected(case,hz):
         fields.update(cntfrq=hz,mode=mode,switches=24 if workers else 0,preemptions=0,
                       checks_a=9 if workers else 1,checks_b=8 if workers else 0)
         if case in KWORKERS:
-            if case in CONTENTION:
+            if case in CONTENTION + IRQ_CONTENTION:
                 # A, D and the observed preemption request at the scheduling point.
                 receiver,peer,request = {
                     'ctxinvert':(10,20,1), 'ctxinherit':(25,20,0),
                     'ctxdrop':(16,20,1), 'ctxrestore':(29,20,0), 'ctxurgent':(25,47,5),
-                }[case]
+                }[case.removesuffix('irq')]
                 early = 8 if request else 0
                 fields.update(switches=80+early,preemptions=early,checks_a=25,checks_b=16,
                               available=32,grabs=42,priorities=100*receiver+peer,
-                              request=request,early_runs=early,delivered=96,
-                              free_bitmap=0xffffffff,root_fault=5,data_aborts=108)
+                              request=request)
+                if case in IRQ_CONTENTION:
+                    # IRQ entries, callbacks, EOIs, verified returns, in-IRQ switches.
+                    fields['irq_path'] = 0x0808080800 | (8 if request == 5 else 0)
+                else:
+                    fields['early_runs'] = early
+                fields.update(delivered=96,free_bitmap=0xffffffff,root_fault=5,data_aborts=108)
                 return fields
             if case in CHAIN:
                 peak = 29 if case == 'ctxchainrekey' else 25

@@ -8,7 +8,7 @@ import tempfile
 
 from qemu_check import boot
 from xnu_cold import RAM
-from xnu_context import CHAIN, CONTENTION, DUAL, IRQ_IPC, TIMED_IPC
+from xnu_context import CHAIN, CONTENTION, DUAL, IRQ_CONTENTION, IRQ_IPC, TIMED_IPC
 from xnu_platform import BASE
 from xnu_timer import RATES
 
@@ -53,13 +53,29 @@ def contention_events(case):
     # cannot show whether the competitor actually delayed the receiver.
     switch,post,release = 'Switch_context','ipc_mqueue_post','ipc_port_release_send'
     events = [switch,'chain_open'] + [post]*10 + ['pair_block',switch]*2
-    events += inheritance_events(case) + ['contend','sched_traditional_processor_csw_check']
-    early = case in ('ctxinvert','ctxdrop','ctxurgent')
+    irq = case in IRQ_CONTENTION
+    base = case.removesuffix('irq')
+    events += inheritance_events(base) + ['contend']
+    if irq:
+        events += ['interrupt_arrival','timer_call_enter_with_leeway','receiver_work',
+                   'port_timer_irq','check_work_frame','rtclock_intr','arrival_fire']
+    events += ['enqueue_competitor','sched_traditional_processor_csw_check']
+    early = base in ('ctxinvert','ctxdrop','ctxurgent')
     if early:
-        events.extend(['ast_on','ast_taken_kernel'])
-        if case == 'ctxurgent':
-            events.append('thread_preempted_in_kernel')
-        events.extend(['thread_block_reason','contention_pick',switch,'competitor_entry',switch])
+        events.append('ast_on')
+    if irq:
+        events += ['ctx_irq_exit','arrival_exit']
+    if irq or early:
+        events.append('ast_taken_kernel')
+    # Urgent requests can suspend the IRQ return path. Ordinary requests
+    # remain pending until after the interrupted computation has finished.
+    dispatch = ['thread_block_reason','contention_pick',switch,'competitor_entry',switch]
+    if base == 'ctxurgent':
+        events += ['thread_preempted_in_kernel'] + dispatch
+    if irq:
+        events += ['ctx_returned','port_irq_complete','check_work_frame','arrival_return']
+    if early and base != 'ctxurgent':
+        events += dispatch
     events += ['chain_receive','waitq_wakeup64_one','sched_thread_promote_reason',
                'chain_detach','thread_remove_turnstile_promotion','chain_policy',
                release,switch,post,'sched_thread_unpromote_reason']*2
@@ -91,7 +107,7 @@ def chain_events(case):
 
 
 def round_events(case):
-    if case in CONTENTION:
+    if case in CONTENTION + IRQ_CONTENTION:
         return contention_events(case)
     if case in CHAIN:
         return chain_events(case)
@@ -135,8 +151,8 @@ def entry_points(elf):
     names = set(round_events('ctxrcvlateirq')) | {'Switch_context','ipc_mqueue_post','ipc_port_release_send'}
     if elf.stem in DUAL:
         names.update(dual_events('ctxdualexpireb'))
-    if elf.stem in CONTENTION:
-        names.update(contention_events('ctxurgent'))
+    if elf.stem in CONTENTION + IRQ_CONTENTION:
+        names.update(contention_events('ctxurgentirq'))
         names.update(chain_events('ctxchainleaf'))
     elif elf.stem in CHAIN:
         names.update(chain_events('ctxchainleaf'))
@@ -155,7 +171,7 @@ def check_trace(case,hz):
             match = re.match(r'^Trace .*?\[[0-9a-fA-F]+/([0-9a-fA-F]+)/',line)
             if match:
                 calls.append(points[int(match[1],16)])
-    if case in CONTENTION:
+    if case in CONTENTION + IRQ_CONTENTION:
         verify_events(case,calls)
         print(case,hz,'scheduling and IPC trace OK')
         return
@@ -176,6 +192,6 @@ def check_trace(case,hz):
 
 
 if __name__ == '__main__':
-    for case in TIMED_IPC + IRQ_IPC + DUAL + CHAIN + CONTENTION:
+    for case in TIMED_IPC + IRQ_IPC + DUAL + CHAIN + CONTENTION + IRQ_CONTENTION:
         for hz in RATES:
             check_trace(case,hz)

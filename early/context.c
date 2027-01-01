@@ -31,6 +31,8 @@ enum chain_case { NO_CHAIN, CHAIN_NORMAL, CHAIN_REKEY, CHAIN_LEAF, CHAIN_MIDDLE,
                   CHAIN_MASKED, CHAIN_INHERIT, CHAIN_DROP, CHAIN_RESTORE, CHAIN_URGENT };
 static enum chain_case chain_mode;
 static bool contention(void) { return chain_mode >= CHAIN_MASKED; }
+static bool arrival_irq(void) { return ipc_irq && contention(); }
+static void arrival_exit(void);
 static thread_t contention_pick(thread_t, ast_t);
 static unsigned extra_switches;
 static bool suspended_receiver;
@@ -223,11 +225,14 @@ thread_t ctx_init(uint64_t hz, unsigned which)
     rate = hz;
     unsigned base = CTX_SND_TIE_LOSE + IPC_VARIANTS + 1;
     unsigned chain_base = base + DUAL_VARIANTS;
-    check(which < chain_base+CHAIN_URGENT);
+    const unsigned competitors = CHAIN_URGENT-CHAIN_MASKED+1;
+    bool interrupt_arrival = which >= chain_base+CHAIN_URGENT;
+    check(which < chain_base+CHAIN_URGENT+competitors);
+    if (interrupt_arrival) which -= competitors;
     if (which >= chain_base) {
         chain_mode = which-chain_base+1;
         pair_timeout = chain_mode == CHAIN_LEAF ? 1 : chain_mode == CHAIN_MIDDLE ? 2 : 0;
-        ipc_irq = pair_timeout != 0;
+        ipc_irq = interrupt_arrival || pair_timeout != 0;
         scenario = CTX_SEND;
     } else if (which >= base) {
         unsigned sender = 1 + (which-base)%2;
@@ -586,6 +591,12 @@ wait_result_t thread_block_reason(thread_continue_t cont, void *param, ast_t rea
 
 thread_t ctx_irq_exit(void)
 {
+    if (arrival_irq()) {
+        // A is inside a nested C call, not the assembly register sampler.
+        // Validate its live IRQ frame separately before restoring it.
+        arrival_exit();
+        return NULL;
+    }
     unsigned before = switches;
     unsigned first = scenario != CTX_SLICE && results[15] == 1;
     ast_taken_kernel();
@@ -733,6 +744,7 @@ void ctx_report(void)
     results[10] = rate;
     if (chain_mode) {
         results[11] = CTX_SND_TIE_LOSE + IPC_VARIANTS + DUAL_VARIANTS + chain_mode;
+        if (arrival_irq()) results[11] += CHAIN_URGENT-CHAIN_MASKED+1;
     } else if (dual_high) {
         unsigned variant = !pair_timeout ? dual_high :
             pair_timeout + (pair_timeout == dual_high ? 2 : 4);

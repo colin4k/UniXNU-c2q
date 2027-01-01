@@ -271,7 +271,8 @@ static void dual_report(void)
 {
     check(pair_resumes == 16 && blocked == 16 && awakened == 32 && probe_samples == 48);
     check(!attached && !reserved && !owner && !dual_safe && !wait_port && !serviced);
-    check(expirations == (pair_timeout ? 8 : 0) && ipc_irqs == expirations && ipc_eois == ipc_irqs);
+    check(expirations == (pair_timeout ? 8 : 0));
+    check(ipc_irqs == (arrival_irq() ? 8 : expirations) && ipc_eois == ipc_irqs);
     check(pair_boosts == 16-expirations && pair_restores == pair_boosts);
     if (!chain_mode) check(owner_updates == (pair_timeout && pair_timeout != dual_high ? 24 : 32));
     balanced();
