@@ -3935,7 +3935,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
         odd = ['early/back\\slash.txt', 'early/line\nbreak.txt']
         for rel in odd:
             self.touch(rel, b'not an input')
-        raw_name = b'early/raw\xff.txt'
+        raw_name = os.fsencode(str(self.root)) + b'/early/raw\xff.txt'
         try:
             handle = os.open(raw_name, os.O_CREAT | os.O_WRONLY)
         except OSError:
@@ -3943,7 +3943,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
         else:
             os.write(handle, b'non UTF-8 name')
             os.close(handle)
-            odd.append(raw_name.decode('utf-8', 'surrogateescape'))
+            odd.append('early/raw\udcff.txt')
         # Leaves outside E are skipped before their names are checked, so the
         # E scan and every stage record stay exactly as before.
         self.assertEqual(self.bm.early_files(self.root), spec_early_scan(self.root))
@@ -3984,7 +3984,13 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
                 self.assertNotIn(fragment, result.stderr)
                 self.assertNotIn(str(root), result.stderr)
         # Raw non UTF-8 names with an E suffix are rejected the same way.
-        raw_suffix = b'early/raw\xff.c'
+        # The name rules are also checked directly so hosts that cannot create
+        # such files still cover the decision.
+        self.assertIsNone(self.bm._safe_text('early/raw\udcff.c'))
+        self.assertFalse(self.bm._valid_path('early/raw\udcff.c'))
+        self.assertFalse(self.bm._legal_input_key('sources', 'early/raw\udcff.c'))
+        root, bm = self.fresh_records()
+        raw_suffix = os.fsencode(str(root)) + b'/early/raw\xff.c'
         try:
             handle = os.open(raw_suffix, os.O_CREAT | os.O_WRONLY)
         except OSError:
@@ -3992,12 +3998,20 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
         if handle is not None:
             os.write(handle, b'x')
             os.close(handle)
-            root, bm = self.fresh_records()
             exc = catch_stale(bm, ['out/virt/virt.bin'])
             self.assertEqual(str(exc), refusal_text(
                 bm.RUN_HEADER, ['early: out/manifest/early.json invalid value inputs'],
                 ['sh early/build.sh']))
-            self.assertNotIn('raw', str(exc).replace('Stale build', ''))
+            self.assertNotIn('raw', str(exc).replace('Stale build', '').replace(
+                'Rebuild', ''))
+            result = self.run_cli(root, 'begin', 'early')
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(result.stderr, refusal_text(
+                bm.BUILD_HEADER, ['early: out/manifest/early.json invalid value inputs'],
+                ['sh early/build.sh']) + '\n')
+            self.assertNotIn('Traceback', result.stderr)
+            self.assertNotIn(str(root), result.stderr)
         # Directory links stay rejected, including one with an invalid name.
         for name, fragment in (('early/dir\nlink', 'dir\nlink'), ('early/dirlink.txt', None)):
             with self.subTest(dirlink=name[:12]):
