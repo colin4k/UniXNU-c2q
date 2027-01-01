@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "device": "c2q",
+  "firmware": "N9860ZCSDHYD1",
+  "sources": [],
+  "failures": [
+    {
+      "item": "ram_banks",
+      "stage": "linux",
+      "run": null,
+      "reason": "denied"
+    }
+  ]
+}
