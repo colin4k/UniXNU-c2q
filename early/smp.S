@@ -81,7 +81,9 @@ irq:
     stp x0,x1,[sp,#160]
     mrs x0,icc_iar1_el1
     mov x1,sp  // Saved exception frame for the interrupted thread
-#ifdef TIMESLICE
+#ifdef STREAM
+    bl stream_irq
+#elif defined(TIMESLICE)
     bl receive_timer
 #else
     bl receive_sgi

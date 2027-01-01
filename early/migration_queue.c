@@ -196,3 +196,58 @@ unsigned slice_take(unsigned cpu, unsigned n)
     p->active_thread = next;
     return id;
 }
+
+// Continuous probe. These operations are called under its scheduler lock.
+// The caller records the queue actually used, including its pre-pop depth.
+void stream_init(unsigned cpu,unsigned n)
+{
+    for (unsigned id=cpu;id<2*n;id+=n) {
+        workers[id].thread_magic = THREAD_MAGIC;
+        workers[id].sched_pri = 24;
+    }
+    run_queue_init(&owner[cpu].runq);
+}
+
+void stream_enqueue(unsigned target,unsigned id)
+{
+    push_worker(target,&workers[id]);
+}
+
+unsigned stream_pick(unsigned cpu,unsigned n)
+{
+    processor_t p = &owner[cpu];
+    REQUIRE(!p->active_thread);
+    unsigned src=cpu;
+    if (!p->runq.count) {
+        for (unsigned i=0;i<n;i++)
+            if (owner[i].runq.count>owner[src].runq.count) src=i;
+    }
+    run_queue_t q = &owner[src].runq;
+    if (!q->count) return 0;
+    unsigned depth = q->count;
+    thread_t t = run_queue_dequeue(q,SCHED_HEADQ);
+    unsigned id=0;
+    while (id<2*n && t!=&workers[id]) ++id;
+    REQUIRE(id<2*n && !t->__runq.runq && q->count+1==depth);
+    p->active_thread=t;
+    p->current_pri=t->sched_pri;
+    p->first_timeslice=TRUE;
+    REQUIRE(sched_traditional_processor_csw_check(p)==AST_NONE);
+    return (depth<<8)|(src<<4)|id;
+}
+
+int stream_expire(unsigned cpu,unsigned id)
+{
+    processor_t p = &owner[cpu];
+    REQUIRE(p->active_thread==&workers[id] && p->first_timeslice);
+    p->first_timeslice=FALSE;
+    int preempt = !!(sched_traditional_processor_csw_check(p)&AST_PREEMPT);
+    REQUIRE(preempt==!!p->runq.count);
+    return preempt;
+}
+
+void stream_detach(unsigned cpu,unsigned id)
+{
+    REQUIRE(owner[cpu].active_thread==&workers[id] && !workers[id].__runq.runq);
+    owner[cpu].active_thread=THREAD_NULL;
+}

@@ -8,6 +8,7 @@ import tempfile
 
 import xnu_context
 import xnu_parallel
+import xnu_stream
 import xnu_timeslice
 import xnu_timer
 from board_scan import nodes
@@ -53,19 +54,20 @@ SECTIONS {
         flags = ['-target','aarch64-freestanding-none','-DQEMU_VIRT_ONLY',f'-DCPU_COUNT={count}','-g0']
         obj = OUT/f'smp{count}.o'
         subprocess.run([*zig,'cc',*flags,'-c',asm,'-o',obj],check=True)
-        for kind in ('smp','migrate','parallel','timeslice'):
+        for kind in ('smp','migrate','parallel','timeslice','stream'):
             code = OUT/f'{kind}{count}.c.o'
             image = OUT/f'{kind}{count}.elf'
             defines = ['-DMIGRATE'] if kind!='smp' else []
             extra = [OBJS/'migration.elf.o'] if kind!='smp' else []
             entry = obj
-            if kind in ('parallel','timeslice'):
+            if kind in ('parallel','timeslice','stream'):
                 defines.append('-D'+kind.upper())
-                if kind=='timeslice':
-                    entry = OUT/f'tick{count}.o'
+                if kind in ('timeslice','stream'):
+                    entry = OUT/f'{kind}_entry{count}.o'
                     subprocess.run([*zig,'cc',*flags,*defines,'-c',asm,'-o',entry],check=True)
                 extra.append(OUT/f'{kind}_loop{count}.o')
-                subprocess.run([*zig,'cc',*flags,*defines,'-c',ROOT/'early/parallel.S','-o',extra[-1]],check=True)
+                loop_flags = ['-DTIMESLICE'] if kind=='stream' else defines
+                subprocess.run([*zig,'cc',*flags,*loop_flags,'-c',ROOT/'early/parallel.S','-o',extra[-1]],check=True)
             subprocess.run([*zig,'cc',*flags,*defines,'-ffreestanding','-mgeneral-regs-only','-mstrict-align',
                             '-fno-stack-protector','-fno-builtin','-O2','-Wall','-Werror','-I',OUT,
                             '-c',ROOT/'early/smp.c','-o',code],check=True)
@@ -193,7 +195,7 @@ def verify(text,count,method,hz,migrate=False):
             raise ValueError('Wakeup accounting mismatch')
 
 
-def trace_points(elf,migrate=False,parallel=False,timeslice=False):
+def trace_points(elf,migrate=False,parallel=False,timeslice=False,stream=False):
     import shutil
     nm = shutil.which('llvm-nm') or shutil.which('nm')
     if not nm:
@@ -207,6 +209,9 @@ def trace_points(elf,migrate=False,parallel=False,timeslice=False):
     if timeslice:
         names.remove('receive_sgi')
         names.update(xnu_timeslice.SYMBOLS)
+    if stream:
+        names.remove('receive_sgi')
+        names.update(xnu_stream.SYMBOLS)
     points = {}
     for line in subprocess.check_output([nm,elf],text=True).splitlines():
         parts = line.split()
@@ -291,13 +296,15 @@ def verify_trace(text,points,count,migrate=False):
         raise ValueError(f'Extra SMP event {index}: {events[index]}')
 
 
-def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,timeslice=False):
-    if sum((parallel,migrate,timeslice))>1:
+def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,timeslice=False,stream=False):
+    if sum((parallel,migrate,timeslice,stream))>1:
         raise ValueError('Choose only one SMP image')
     (migration_expected if migrate else expected)(count,method,hz)
     kind = 'parallel' if parallel else 'migrate' if migrate else 'smp'
     if timeslice:
         kind = 'timeslice'
+    if stream:
+        kind = 'stream'
     name = f'{kind}{count}-{method}-{hz}'
     elf = OUT/f'{kind}{count}.elf'
     virt = 'on' if method=='smc' else 'off'
@@ -311,7 +318,7 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
         subprocess.run(dump,check=True,timeout=15,capture_output=True)
         check_virt(nodes(dtb.read_bytes()),count,method)
         if trace:
-            points = trace_points(elf,migrate,parallel,timeslice)
+            points = trace_points(elf,migrate,parallel,timeslice,stream)
             filters = ','.join(f'{pc:#x}..{pc+3:#x}' for pc in points)
             log = Path(tmp)/'trace.log'
             command.extend(['-d','int,exec,nochain','-dfilter',filters,'-D',str(log)])
@@ -322,7 +329,13 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
         (OUT/(name+'.log')).write_text(result.stdout)
         if result.returncode:
             raise RuntimeError(name+' QEMU failed: '+result.stderr[-300:])
-        if parallel or timeslice:
+        if stream:
+            events = xnu_stream.decode(result.stdout,count,method,hz)
+            stats = xnu_stream.replay(events,count,hz)
+            if trace:
+                xnu_stream.verify_trace(events,trace_events(log.read_text(),points),count)
+            label = f"continuous scheduling, {stats['WAKE']} wakes, {stats['steals']} steals"
+        elif parallel or timeslice:
             model = xnu_timeslice if timeslice else xnu_parallel
             data = read_record(result.stdout,model.fields(count,method,hz))
             rows = model.verify(data,count)
@@ -345,6 +358,7 @@ def run(trace=False,rates=xnu_timer.RATES):
                 boot(count,method,hz,trace,migrate=True)
                 boot(count,method,hz,trace,parallel=True)
                 boot(count,method,hz,trace,timeslice=True)
+                boot(count,method,hz,trace,stream=True)
 
 
 if __name__=='__main__':
