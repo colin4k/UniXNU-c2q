@@ -254,12 +254,145 @@ void hp_live_report(void)
     for (unsigned i=1;i<=batch_n;i++) hp_word(sets[i].tickets);
 }
 
+// Exercise one timer across callback, re-registration and CPU shutdown.
+// Epoch 1 cancels the migrated entry. Epoch 2 replaces it on the boot CPU.
+struct handoff {
+    struct guarded_call slot;
+    unsigned token[4];
+    unsigned ready, active, updated, resumed, moving, waiting, finished;
+    uint64_t entered, miss, armed, replaced, exited, held, blocked, published;
+    uint64_t acquired, edited, fired, done, sequence;
+};
+static struct handoff cases[2];
+
+static struct handoff *handoff_for(struct guarded_call *g)
+{
+    REQUIRE_LOCK(g==&cases[0].slot || g==&cases[1].slot);
+    return g==&cases[0].slot ? &cases[0] : &cases[1];
+}
+static void handoff_callback(void *arg,void *token)
+{
+    struct handoff *r=arg;
+    struct guarded_call *g=&r->slot;
+    REQUIRE_LOCK(!cpu_id() && !held_queues[0] && !g->owner && !g->call.tc_queue);
+    REQUIRE_LOCK(ticks()>=g->call.tc_soft_deadline);
+    if (token==&r->token[0]) {
+        REQUIRE_LOCK(!r->sequence);
+        r->sequence=1;
+        r->entered=ticks();
+        RELEASE(&r->active,1);
+        await_epoch(&r->updated,1);
+        // XNU captured the old parameters before dropping the locks.
+        REQUIRE_LOCK(g->call.tc_param1==&r->token[2] && g->call.tc_queue==&clock_queue(1)->head);
+        r->exited=ticks();
+    } else {
+        REQUIRE_LOCK(r==&cases[1] && token==&r->token[3] && r->sequence==1);
+        REQUIRE_LOCK(r->edited && !r->fired);
+        r->fired=ticks();
+        r->sequence=14;
+    }
+}
+static void handoff_edit(struct handoff *r)
+{
+    timer_call_t call=&r->slot.call;
+    RELEASE(&r->ready,1);
+    await_epoch(&r->active,1);
+    REQUIRE_LOCK(!timer_call_cancel(call));
+    r->miss=ticks();
+    uint64_t step=__builtin_arm_rsr64("cntfrq_el0");
+    REQUIRE_LOCK(!timer_call_enter_with_leeway(call,&r->token[1],r->miss+2*step,0,0,false));
+    r->armed=ticks();
+    REQUIRE_LOCK(timer_call_enter_with_leeway(call,&r->token[2],r->miss+step,0,0,false));
+    REQUIRE_LOCK(call->tc_pqlink.deadline==r->miss+step && clock_queue(1)->count==1);
+    REQUIRE_LOCK(!r->exited && !r->slot.owner);
+    r->replaced=ticks();
+    RELEASE(&r->updated,1);
+    await_epoch(&r->resumed,1);
+}
+// Called between the source dequeue and the destination queue lock.
+static void hp_moving(struct guarded_call *g)
+{
+    struct handoff *r=handoff_for(g);
+    REQUIRE_LOCK(!held_queues[1] && !getCpuDatap()->cpu_running && g->owner==2);
+    REQUIRE_LOCK(!r->held && !g->call.tc_queue && g->call.tc_param1==&r->token[2]);
+    r->held=ticks();
+    RELEASE(&r->moving,1);
+    await_epoch(&r->waiting,1);
+}
+// A real failed try precedes the wait. Re-read the queue only after taking
+// the call lock, so the caller sees the destination rather than a stale link.
+static void hp_contended(struct guarded_call *g)
+{
+    struct handoff *r=handoff_for(g);
+    REQUIRE_LOCK(!cpu_id() && !held_queues[0] && ACQUIRE(&r->moving)==1);
+    REQUIRE_LOCK(ACQUIRE(&g->owner)==2 && !r->blocked);
+    r->blocked=ticks();
+    RELEASE(&r->waiting,1);
+    while (!call_try(g)) __asm__ volatile("yield");
+    r->acquired=ticks();
+    REQUIRE_LOCK(r->published && g->call.tc_queue==&clock_queue(0)->head);
+    REQUIRE_LOCK(g->call.tc_param1==&r->token[2] && !g->call.tc_async_dequeue);
+}
+static void hp_publish(struct guarded_call *g)
+{
+    struct handoff *r=handoff_for(g);
+    REQUIRE_LOCK(!held_queues[1] && r->blocked && !r->published);
+    REQUIRE_LOCK(g->call.tc_queue==&clock_queue(0)->head && clock_queue(0)->count==1);
+    r->published=ticks();
+    moving_call=NULL;
+    RELEASE(&g->owner,0);
+    // Isolate this result before transferring the ordinary pair.
+    await_epoch(&r->finished,1);
+}
+void hp_handoff(unsigned epoch)
+{
+    struct handoff *r=&cases[epoch-1];
+    timer_call_t call=&r->slot.call;
+    await_epoch(&r->ready,1);
+    empty_clock(0);
+    timer_call_setup(call,handoff_callback,r);
+    REQUIRE_LOCK(!timer_call_enter_with_leeway(call,&r->token[0],ticks(),0,0,false));
+    timer_queue_expire_local(NULL);
+    empty_clock(0);
+    REQUIRE_LOCK(r->exited && r->sequence==1);
+    RELEASE(&r->resumed,1);
+    await_epoch(&r->moving,1);
+    if (epoch==1) {
+        REQUIRE_LOCK(timer_call_cancel(call));
+        r->edited=ticks();
+        REQUIRE_LOCK(!timer_call_cancel(call));
+    } else {
+        REQUIRE_LOCK(timer_call_enter_with_leeway(call,&r->token[3],ticks(),0,0,false));
+        r->edited=ticks();
+        REQUIRE_LOCK(clock_queue(0)->count==1 && call->tc_param1==&r->token[3]);
+    }
+    timer_queue_expire_local(NULL);
+    empty_clock(0);
+    REQUIRE_LOCK(!call->tc_queue && !call->tc_async_dequeue && !r->slot.owner);
+    REQUIRE_LOCK(r->acquired && r->sequence==(epoch==1 ? 1 : 14));
+    REQUIRE_LOCK(getCpuDatap()->rtclock_timer.deadline==UINT64_MAX && !expire_skips[0]);
+    r->done=ticks();
+    RELEASE(&r->finished,1);
+}
+void hp_handoff_report(void)
+{
+    for (unsigned k=0;k<2;k++) {
+        struct handoff *r=&cases[k];
+        hp_word(r->entered); hp_word(r->miss); hp_word(r->armed); hp_word(r->replaced);
+        hp_word(r->exited); hp_word(r->held); hp_word(r->blocked); hp_word(r->published);
+        hp_word(r->acquired); hp_word(r->edited); hp_word(r->fired); hp_word(r->done);
+        hp_word(r->sequence);
+    }
+}
+
 void hp_depart(unsigned epoch,uint64_t due)
 {
     unsigned i=cpu_id();
     struct hp_set *p=&sets[i];
     empty_clock(i);
     REQUIRE_LOCK(i && getCpuDatap()->cpu_running && p->local_fires+1==epoch);
+    bool race=i==1 && epoch<=2;
+    if (race) handoff_edit(&cases[epoch-1]);
     p->epoch=epoch;
     p->order=0;
     p->issued=0;
@@ -269,7 +402,8 @@ void hp_depart(unsigned epoch,uint64_t due)
     add_timer(&p->first,due,0);
     add_timer(&p->second,due,0);
     REQUIRE_LOCK(timer_call_cancel(&p->local.call) && !p->local.call.tc_queue);
-    REQUIRE_LOCK(clock_queue(i)->count==2);
+    REQUIRE_LOCK(clock_queue(i)->count==(race ? 3 : 2));
+    if (race) moving_call=&cases[epoch-1].slot;
     ml_cpu_down();
     REQUIRE_LOCK(!getCpuDatap()->cpu_running && !timer_queue_shutdown_lock_skips);
     REQUIRE_LOCK(!timer_queue_shutdown_discarded);

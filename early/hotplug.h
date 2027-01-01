@@ -8,6 +8,8 @@ extern void hp_batch_check(unsigned,uint64_t);
 extern unsigned hp_tickets(unsigned);
 extern uint64_t hp_deliveries(void);
 extern void hp_init(void);
+extern void hp_handoff(unsigned);
+extern void hp_handoff_report(void);
 extern void hp_depart(unsigned,uint64_t);
 extern uint64_t hp_dispatch(unsigned);
 extern unsigned hp_rejoin(unsigned,uint64_t);
@@ -159,6 +161,7 @@ static __attribute__((noinline)) void restart_cpu(unsigned i,unsigned g)
     struct hp_record *r=&history[i][g-1];
     CHECK(LOAD(&cores[i].online) && affinity_info(i)==0);
     STORE(&state[i].request,g);
+    if (i==1) hp_handoff(g);
     uint64_t next=service_irq(i,r,0);
     if (next!=UINT64_MAX) {
         CHECK(next==r->due && g==2);
@@ -220,7 +223,7 @@ static void resume_cpu(unsigned i,unsigned g)
 static void report(void) __attribute__((noreturn));
 static void report(void)
 {
-    word(0x43325148504c0003ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
+    word(0x43325148504c0004ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
     word(HP_CYCLES);
     for (unsigned i=0;i<CPU_COUNT;i++) {
         CHECK(LOAD(&cores[i].done));
@@ -238,6 +241,7 @@ static void report(void)
     for (unsigned k=0;k<HP_CYCLES-HP_SERIAL;k++) word(deliveries[k]);
     hp_live_report();
     word(overlap.sgi); word(overlap.ppi); word(overlap.drained);
+    hp_handoff_report();
     word(0x48504c20454e4400ULL);
     stop();
 }

@@ -8,6 +8,11 @@ static unsigned held_queues[8];
 static bool live_mode;
 static unsigned live_scan;
 static void hp_live_locked(void);
+// Only CPU 1 sets and reads moving_call, during the first two shutdowns.
+static struct guarded_call *moving_call;
+static void hp_moving(struct guarded_call *);
+static void hp_publish(struct guarded_call *);
+static void hp_contended(struct guarded_call *);
 #endif
 struct guarded_call {
     struct timer_call call;
@@ -87,6 +92,7 @@ static void clock_take(mpqueue_head_t *q)
     struct collision *c=&collisions[worker_id()];
     REQUIRE_LOCK(!held_queues[cpu] || (i&1 && held_queues[cpu]==(1u<<(i-1))));
 #ifdef C2Q_HOTPLUG
+    if (cpu==1 && !i && moving_call) hp_moving(moving_call);
     // Reserve the first boot-queue ticket for the in-progress expiry scan.
     if (live_mode && cpu && !i) await_epoch(&live_scan,1);
 #endif
@@ -131,6 +137,12 @@ static bool call_try(struct guarded_call *g)
 static void call_drop(struct guarded_call *g)
 {
     REQUIRE_LOCK(ACQUIRE(&g->owner)==cpu_id()+1);
+#ifdef C2Q_HOTPLUG
+    if (cpu_id()==1 && g==moving_call) {
+        hp_publish(g);
+        return;
+    }
+#endif
     RELEASE(&g->owner,0);
 }
 #undef current_processor
@@ -162,7 +174,17 @@ static cpu_data_t *boot_clock(int number)
 #define GUARDED(p) __container_of(__container_of(p,struct timer_call,tc_lock),struct guarded_call,call)
 #define simple_lock_init(p,...) REQUIRE_LOCK(!GUARDED(p)->owner)
 #define simple_lock_try(p,...) call_try(GUARDED(p))
+#ifdef C2Q_HOTPLUG
+// Keep simple_lock_try nonblocking. Only the selected blocking acquisition
+// can wait, and the probe checks both the expected owner and transfer phase.
+static void hp_call_lock(struct guarded_call *g)
+{
+    if (!call_try(g)) hp_contended(g);
+}
+#define simple_lock(p,...) hp_call_lock(GUARDED(p))
+#else
 #define simple_lock(p,...) REQUIRE_LOCK(call_try(GUARDED(p)))
+#endif
 #define simple_unlock(p) call_drop(GUARDED(p))
 int serverperfmode;
 static uint64_t ticks(void) { return __builtin_arm_rsr64("cntvct_el0"); }

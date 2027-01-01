@@ -5,6 +5,7 @@ from itertools import islice
 SERIAL = 2
 CYCLES = 4
 SYMBOLS = set("""
+    handoff_edit handoff_callback hp_moving hp_contended hp_publish
     hp_live_begin hp_live_depart hp_live_scan hp_live_locked hp_live_signal
     seed_callback live_callback canceled_callback scan_locked edit_queued check_detached
     restart_batch hp_ticket hp_batch_check hp_arrive
@@ -18,10 +19,14 @@ SYMBOLS = set("""
 TIMES = 'start due notified sgi ppi drained off on cookie joined local_due local_irq'.split()
 
 
+HANDOFF = ('entered miss armed replaced exited held blocked published '
+           'acquired edited fired done').split()
+
+
 def fields(count,method,hz):
     if count not in (2,4,8) or method not in ('hvc','smc') or hz not in (19200000,62500000):
         raise ValueError('Invalid hotplug profile')
-    data = dict(magic=0x43325148504c0003,cpus=count,psci=range(2,0x80000000),
+    data = dict(magic=0x43325148504c0004,cpus=count,psci=range(2,0x80000000),
                 cntfrq=hz,cycles=CYCLES)
     # One SGI per serial transfer or batch, then at most one PPI per future deadline.
     n = (count-1)*SERIAL + (CYCLES-SERIAL)
@@ -49,6 +54,10 @@ def fields(count,method,hz):
         data[f'live.cpu{i}.tickets']=range(1<<16)
     for name in ('sgi','ppi','drained'):
         data['live.'+name]=range(1<<64)
+    for g in (1,2):
+        for name in HANDOFF:
+            data[f'handoff{g}.{name}']=0 if g==1 and name=='fired' else range(1,1<<64)
+        data[f'handoff{g}.sequence']=1 if g==1 else 14
     data['end']=0x48504c20454e4400
     return data
 
@@ -108,6 +117,18 @@ def verify_live(record,count,hz,previous):
     return Counter({stage:1,'remote_cancel':1,'in_scan_writers':n,'moved':2*n})
 
 
+def verify_handoffs(record):
+    for g in (1,2):
+        stamps=[record[f'cpu1.{g}.start']]
+        stamps.extend(record[f'handoff{g}.{field}'] for field in HANDOFF
+                      if field!='fired' or g==2)
+        stamps.append(record[f'cpu1.{g}.notified'])
+        if stamps!=sorted(stamps):
+            raise ValueError(f'Handoff {g} callback, lock or shutdown order')
+    # These two queue transfers are counted separately from ordinary timers.
+    return Counter(inflight_misses=2,contended=2,canceled_after_move=1,replacement_fires=1)
+
+
 def verify(record,count,hz):
     last = 0
     stats = Counter()
@@ -148,6 +169,7 @@ def verify(record,count,hz):
             check_deliveries(record,count,g)
             stats.update(batches=1,batch_restarts=count-1,waiters=count-2)
             last=max_irq
+    stats.update(verify_handoffs(record))
     stats.update(verify_live(record,count,hz,last))
     expected=stats['immediate']+2*stats['deferred']+1+stats['at_ppi']
     if record['cpu0.irq']!=expected:
@@ -173,6 +195,29 @@ BATCH_DEPART=LEAVE+BATCH_DRAIN*2+NOTIFY
 BATCH_JOIN=BOOT+['hp_arrive']+JOIN[len(BOOT):]
 
 
+def handoff_trace(g):
+    # CPU 0 runs the original callback while CPU 1 cancels and re-registers.
+    for name in LEAVE[:2]+['handoff_edit']:
+        yield 1,name
+    for name in ENTER+SERVICE[3:]+['timer_call_entry_dequeue','handoff_callback']:
+        yield 0,name
+    for name in ['timer_call_cancel']+ENTER*2+LEAVE[2:]+DRAIN[:2]+['hp_moving']:
+        yield 1,name
+    # Both paths block on the same call lock after the source dequeue.
+    for name in (['timer_call_cancel'] if g==1 else ENTER[:2])+['hp_contended']:
+        yield 0,name
+    yield 1,'timer_call_entry_enqueue_deadline'
+    yield 1,'hp_publish'
+    if g==1:
+        tail=['timer_call_entry_dequeue','timer_queue_cancel','timer_call_cancel']+SERVICE[3:]
+    else:
+        tail=ENTER[2:]+SERVICE[3:]+['timer_call_entry_dequeue','handoff_callback']
+    for name in tail:
+        yield 0,name
+    for name in DRAIN*2+NOTIFY:
+        yield 1,name
+
+
 def serial_trace(record,count):
     # CPU 0 starts each secondary in order. Other cores wait for a request.
     for i in range(count):
@@ -181,8 +226,11 @@ def serial_trace(record,count):
     for g in range(1,SERIAL+1):
         for i in range(1,count):
             yield 0,'restart_cpu'
-            for event in DEPART:
-                yield i,event
+            if i==1:
+                yield from handoff_trace(g)
+            else:
+                for event in DEPART:
+                    yield i,event
             scans = 2 if record[f'cpu{i}.{g}.ppi'] else 1
             for event in SERVICE*scans+['timer_call_entry_dequeue','migrated_callback']*2:
                 yield 0,event

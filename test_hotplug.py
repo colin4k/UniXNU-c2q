@@ -6,9 +6,9 @@ import xnu_smp as smp
 
 
 HZ = 19200000
-# SMC captures with a deterministic final shutdown appended. Second deadline needs a separate timer interrupt.
+# SMC captures with deterministic handoff and final shutdown samples. Second deadline needs a separate timer interrupt.
 WORDS = [
-    0x43325148504c0003,2,65537,HZ,4,0,2,0,8,1,2,1,4,
+    0x43325148504c0004,2,65537,HZ,4,0,2,0,8,1,2,1,4,
     125986,125986,153079,157578,0,168206,170159,170438,115201,179199,198399,201591,21,1,1,0,
     207154,399154,209746,210638,404277,405725,405778,405783,180737,409795,428995,430422,21,2,1,0,
     432494,432494,436449,486600,0,488293,437586,488619,246273,493308,512508,521783,21,3,1,0,256,
@@ -16,13 +16,15 @@ WORDS = [
     0x21,0x21,
     2000000,2480000,2000010,2000020,2000030,2000040,2000050,2000060,2480010,
     1,1,1,1,2,0x21,0x100,2000070,2480000,2480020,
+    126000,126010,126020,126030,126040,126050,126060,126070,126080,126090,0,126100,1,
+    207200,207210,207220,207230,207240,207250,207260,207270,207280,207290,207300,207310,14,
     0x48504c20454e4400,
 ]
 
 
 # Four-vCPU capture with concurrent shutdown and interleaved queue transfers.
 QUAD = [
-    0x43325148504c0003,4,65537,HZ,4,0,2,0,14,1,2,1,4,2,2,1,4,3,2,1,4,
+    0x43325148504c0004,4,65537,HZ,4,0,2,0,14,1,2,1,4,2,2,1,4,3,2,1,4,
     124562,124562,163538,167916,0,178006,178728,179027,115201,188010,207210,210858,21,1,1,0,
     274974,466974,276064,314487,495946,497507,497573,497578,180737,511173,530373,547717,21,2,1,0,
     1042054,1042054,1057873,1083758,0,1085808,1070858,1086116,246273,1101880,1121080,1122604,21,3,1,0,768,
@@ -37,7 +39,10 @@ QUAD = [
     1128382,1512382,1129966,1133304,1518087,1519691,1133090,1520283,311811,1535186,1554386,1556993,21,4,1,0,768,
     0x462351,0x426315,
     2000000,2480000,2000010,2000020,2000030,2000040,2000050,2000060,2480010,
-    5,5,1,1,14,0x246531,0x502,0x401,0x300,2000070,2480000,2480020,0x48504c20454e4400,
+    5,5,1,1,14,0x246531,0x502,0x401,0x300,2000070,2480000,2480020,
+    126000,126010,126020,126030,126040,126050,126060,126070,126080,126090,0,126100,1,
+    275200,275210,275220,275230,275240,275250,275260,275270,275280,275290,275300,275310,14,
+    0x48504c20454e4400,
 ]
 
 
@@ -100,7 +105,9 @@ def trace(record,count):
 class Hotplug(unittest.TestCase):
     def test_capture(self):
         self.assertEqual(hp.verify(sample(),2,HZ),Counter(
-            restarts=4,moved=10,local=4,at_ppi=1,in_scan_writers=1,remote_cancel=1,deferred=2,immediate=2,batches=2,batch_restarts=2,waiters=0))
+            restarts=4,moved=10,local=4,at_ppi=1,in_scan_writers=1,remote_cancel=1,
+            deferred=2,immediate=2,batches=2,batch_restarts=2,waiters=0,
+            inflight_misses=2,contended=2,canceled_after_move=1,replacement_fires=1))
 
     def test_preempted_before_second_sgi(self):
         # The host can delay a vCPU until the forwarded deadline has elapsed.
@@ -218,6 +225,28 @@ class Hotplug(unittest.TestCase):
             bad[k:k]=group
             with self.subTest(event=event),self.assertRaisesRegex(ValueError,reason):
                 hp.verify_trace(record,4,bad)
+
+    def test_handoff_reports(self):
+        for g,field,value in [
+            (1,'entered',125000),(1,'exited',126015),(1,'blocked',126075),
+            (1,'acquired',126065),(1,'fired',126099),(1,'sequence',14),
+            (2,'published',207245),(2,'fired',207285),(2,'fired',0),
+            (2,'done',209747),(2,'sequence',13),
+        ]:
+            with self.subTest(g=g,field=field),self.assertRaises(ValueError):
+                hp.verify(sample(**{f'handoff{g}.{field}':value}),2,HZ)
+
+    def test_handoff_edges(self):
+        data=sample()
+        events=list(trace(data,2))
+        # Preserve each CPU's own calls, including their total number.
+        for k,(cpu,fn) in enumerate(events):
+            if fn in ('hp_moving','hp_contended','hp_publish','handoff_callback'):
+                self.assertNotEqual(cpu,events[k+1][0])
+                bad=events.copy()
+                bad[k:k+2]=bad[k:k+2][::-1]
+                with self.subTest(k=k,fn=fn),self.assertRaises(ValueError):
+                    hp.verify_trace(data,2,bad)
 
     def test_wrong_profile(self):
         with self.assertRaises(ValueError):

@@ -387,7 +387,8 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
             label = (f"PSCI {stats['restarts']} restarts, {stats['moved']} XNU timers drained, "
                      f"{stats['local']} local callbacks, {stats['batches']} batches, "
                      f"{stats['waiters']} batch waiters, {stats['in_scan_writers']} writers during expiry, "
-                     f"{stats['remote_cancel']} remote cancel")
+                     f"{stats['remote_cancel']} remote cancel, {stats['contended']} contested handoffs, "
+                     f"{stats['replacement_fires']} replacement fire")
         elif rearm:
             record = read_record(result.stdout,xnu_rearm.fields(count,method,hz))
             stats = xnu_rearm.verify(record,count,hz)
