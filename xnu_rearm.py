@@ -5,19 +5,24 @@ from itertools import zip_longest
 CYCLES = 8
 BEFORE_SWITCH,BLOCKED,AFTER_EXPIRY,OVERLAP = range(4)
 SYMBOLS = set("""
-    rearm_register rearm_block rearm_resume rearm_take rearm_deliver
+    rearm_transfer timer_queue_migrate timer_call_enter_with_leeway timer_queue_assign
+    timer_call_entry_enqueue_deadline timer_call_entry_dequeue timer_call_cancel
+    timer_queue_cancel rearm_next rearm_expire timer_queue_expire timer_queue_expire_with_options
+    migrated_fire rearm_register rearm_block rearm_resume rearm_take rearm_deliver
     rearm_claim rearm_event waitq_assert_wait64 waitq_thread_insert
     schedule_call cancel_call thread_timer_expire clear_wait_internal
     waitq_pull_thread_locked waitq_lock_wait waitq_thread_remove waitq_wakeup64_one
     thread_go thread_unblock thread_setrun run_queue_enqueue run_queue_dequeue
 """.split())
+METRICS = dict(local_rejects=CYCLES, migrated=2*CYCLES, remote_cancels=CYCLES,
+               migrated_fires=CYCLES, dispatches=2*CYCLES)
 TIMES = ('start_a','due_a','irq_a','start_b','due_b','irq_b','event','old','expired','back')
 
 
 def fields(n,method,hz):
     if n not in (2,4,8) or method not in ('hvc','smc') or hz not in (19200000,62500000):
         raise ValueError('Invalid rearm profile')
-    data = dict(magic=0x4332515241520001,cpus=n,psci=range(2,0x80000000),cntfrq=hz,
+    data = dict(magic=0x4332515241520002,cpus=n,psci=range(2,0x80000000),cntfrq=hz,
                 cycles=CYCLES,tickets=6*CYCLES*(n//2))
     for i in range(n):
         visits = CYCLES+int(i%2==0)
@@ -25,6 +30,7 @@ def fields(n,method,hz):
                       runs=visits,restored=visits,irq=2*CYCLES)
         data.update({f'cpu{i}.{k}':v for k,v in values.items()})
     for i in range(0,n,2):
+        data.update({f'cpu{i}.{name}':value for name,value in METRICS.items()})
         for k in range(CYCLES):
             row = dict(old_token=2*k+1,new_token=2*k+2)
             row.update(dict.fromkeys(TIMES,range(1,1<<64)))
@@ -37,6 +43,8 @@ def fields(n,method,hz):
 def verify(record,n,hz):
     stats = Counter()
     for i in range(0,n,2):
+        for name in METRICS:
+            stats[name]+=record[f'cpu{i}.{name}']
         last = 0
         for k in range(CYCLES):
             label = f'cpu{i}.cycle{k}.'
@@ -72,17 +80,25 @@ WAKE = ['thread_go','thread_unblock']
 PUBLISH = ['thread_setrun','run_queue_enqueue']
 RESUME = ['rearm_take','run_queue_dequeue','waitq_wakeup64_one','Switch_context','rearm_resume']
 COMMIT = ['Switch_context','rearm_block']
+ENTER = ['timer_call_enter_with_leeway','timer_queue_assign','timer_call_entry_enqueue_deadline']
+REMOVE = ['timer_call_entry_dequeue']
+TRANSFER = (['timer_queue_migrate']+ENTER*2+['timer_queue_migrate']+ENTER+['timer_queue_migrate']+
+            (REMOVE+['timer_call_entry_enqueue_deadline'])*2+
+            ['timer_call_cancel',*REMOVE,'timer_queue_cancel','timer_call_cancel'])
+EXPIRE = ['rearm_next']+IRQ+['rearm_expire','timer_queue_expire','timer_queue_expire_with_options']
 OLD = IRQ+['rearm_deliver','rearm_deliver']
 CURRENT = ['rearm_deliver','thread_timer_expire','clear_wait_internal','waitq_pull_thread_locked',
            'waitq_thread_remove',*WAKE,*PUBLISH,'rearm_deliver']
 
 
 def paths(k):
-    arm = ['rearm_register','waitq_assert_wait64','waitq_thread_insert','schedule_call']
+    arm = ['rearm_register','waitq_assert_wait64','waitq_thread_insert','schedule_call',*ENTER]
     if k:
         arm.append('rearm_deliver')  # replay a token after slot reuse
-    a = arm+COMMIT+IRQ+['rearm_claim']+OLD+RESUME
-    b = IRQ+['rearm_event','waitq_wakeup64_one',*WAKE,'cancel_call']+PUBLISH+RESUME+arm+COMMIT+IRQ+['rearm_claim']+CURRENT
+    a = arm+COMMIT+EXPIRE+REMOVE+['migrated_fire']+REMOVE+['rearm_claim']+OLD+RESUME
+    b = (['rearm_transfer']+TRANSFER+IRQ+['rearm_event','waitq_wakeup64_one',*WAKE,
+         'cancel_call','timer_call_cancel']+PUBLISH+RESUME+arm+COMMIT+EXPIRE+REMOVE+
+         ['rearm_claim']+CURRENT)
     return a,b
 
 
@@ -126,7 +142,11 @@ def verify_trace(record,n,trace):
             claim = owner.index('rearm_claim')
             old = claim+1
             # The SGI must come from the CPU that claimed the old timer.
-            valid = x[claim]<y[0] and y[-1]<x[owner.index('rearm_take')]
+            # B may enter rearm_transfer early, but its queue operations
+            # must follow A's block and finish before A programs its PPI.
+            valid = (x[owner.index('rearm_block')]<y[1] and
+                     y[len(TRANSFER)]<x[owner.index('rearm_next')] and
+                     x[claim]<y[peer.index('IRQ')] and y[-1]<x[owner.index('rearm_take')])
             if mode==BEFORE_SWITCH:
                 switch = peer.index('rearm_block')-1
                 valid &= y[switch-1]<x[old] and x[old+len(OLD)-1]<y[switch]

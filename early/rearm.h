@@ -5,7 +5,10 @@ extern void rearm_init(unsigned);
 extern void rearm_register(unsigned,uint64_t);
 extern void rearm_block(void);
 extern void rearm_event(unsigned);
-extern void rearm_claim(unsigned,uint64_t);
+extern unsigned rearm_metric(unsigned,unsigned);
+extern void rearm_transfer(unsigned);
+extern uint64_t rearm_next(void);
+extern void rearm_expire(unsigned,uint64_t);
 extern unsigned rearm_deliver(unsigned);
 extern void rearm_take(unsigned);
 extern unsigned rearm_finish(unsigned,unsigned);
@@ -45,7 +48,9 @@ static void wait_irq(unsigned i,unsigned k,unsigned vector)
     irq_state[i].vector=vector;
     STORE(&irq_state[i].arrived,0);
     if (vector==27) {
-        WRITE(cntv_cval_el0,r->deadline[i&1]);
+        uint64_t next=rearm_next();
+        CHECK(next==r->deadline[i&1]);
+        WRITE(cntv_cval_el0,next);
         WRITE(cntv_ctl_el0,1);
         SYNC();
     }
@@ -80,7 +85,7 @@ void receive_sgi(uint64_t iar)
     ++cores[i].arrivals;
     if (iar==27) {
         unsigned g=2*k+1+side;
-        rearm_claim(g,r->deadline[side]);
+        rearm_expire(g,r->deadline[side]);
         if (!side) {
             r->old_token=g;
         } else {
@@ -155,7 +160,7 @@ static void run_worker(unsigned i,unsigned generation)
 static void report(void) __attribute__((noreturn));
 static void report(void)
 {
-    word(0x4332515241520001ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
+    word(0x4332515241520002ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
     word(CYCLES); word(rearm_finish(CPU_COUNT,CYCLES));
     for (unsigned i=0;i<CPU_COUNT;i++) {
         struct core *c=&cores[i];
@@ -164,6 +169,7 @@ static void report(void)
         word(c->runs); word(c->restored); word(c->arrivals);
     }
     for (unsigned j=0;j<CPU_COUNT/2;j++) {
+        for (unsigned m=0;m<5;m++) word(rearm_metric(2*j,m));
         for (unsigned k=0;k<CYCLES;k++) {
             struct trial *r=&rounds[j][k];
             word(r->old_token); word(r->new_token);
@@ -209,6 +215,7 @@ static void idle(void *last)
             wait_until(&r->complete,1);
             run_worker(i,2*k+2);
         } else {
+            rearm_transfer(k+1);
             wait_irq(i,k,0);
             run_worker(i,2*k+1);
             rearm_block();
@@ -226,4 +233,12 @@ static void idle(void *last)
     SYNC();
     CHECK(!((MMIO(SGI(i)+0x100)|MMIO(SGI(i)+0x200)|MMIO(SGI(i)+0x300))&PPI));
     finish(i);
+}
+
+// Standalone image runtime for XNU timer_call_setup.
+void *memset(void *dst,int value,__SIZE_TYPE__ size)
+{
+    unsigned char *p=dst;
+    while (size--) *p++=(unsigned char)value;
+    return dst;
 }

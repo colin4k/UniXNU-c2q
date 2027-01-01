@@ -1,4 +1,4 @@
-"""Build a single-CPU timer callout experiment from pinned XNU sources."""
+"""Build timer queue and scheduler experiments from pinned XNU sources."""
 from pathlib import Path
 import subprocess
 import sys
@@ -39,15 +39,21 @@ def worker_unit(src,thread):
     ]
 
 
-def deadline_unit(arm,calls,sched,timer):
-    """XNU arm timer calls and the scheduler side of a timed wait."""
+def deadline_calls(arm,calls):
     return [
-        (ROOT/'early/deadline_env.h').read_text(),
         part(arm,'mpqueue_head_t *\ntimer_queue_assign(', 'mpqueue_head_t *\ntimer_queue_cpu('),
         part(calls,'void\ntimer_call_setup(', 'timer_call_t\ntimer_call_alloc('),
         part(calls,'mpqueue_head_t  *timer_call_enqueue_deadline_unlocked(', 'timer_coalescing_priority_params_t tcoal_prio_params;'),
         part(calls,'__inline__ mpqueue_head_t *\ntimer_call_enqueue_deadline_unlocked(', 'uint64_t\ntimer_call_past_deadline_timer_handle('),
         part(calls,'static boolean_t\ntimer_call_enter_internal(', 'static uint32_t timer_queue_shutdown_lock_skips;'),
+    ]
+
+
+def deadline_unit(arm,calls,sched,timer):
+    """XNU arm timer calls and the scheduler side of a timed wait."""
+    return [
+        (ROOT/'early/deadline_env.h').read_text(),
+        *deadline_calls(arm,calls),
         part(timer,'void\ntimer_start(', 'void\ntimer_stop('),
         part(sched,'void\ncheck_monotonic_time(', 'boolean_t\nthread_allowed_for_handoff('),
         '#define thread_go xnu_thread_go',
@@ -98,7 +104,17 @@ def fifo_unit(wait):
     ]
 
 
-def smp_wait_unit(headers,wait,sched,timer,*,adapter='smp_wait.c'):
+def rearm_queue(arm,calls):
+    """Extract the pinned queue operations for the paired WaitQ experiment."""
+    return [
+        (ROOT/'early/rearm_timer.h').read_text(),
+        part(calls,'static mpqueue_head_t*\nmpqueue_for_timer_call','static __inline__ void\ntimer_call_entry_enqueue_tail'),
+        part(calls,'static uint32_t timer_queue_expire_lock_skips;', 'void\ntimer_queue_trace_cpu('),
+        *deadline_calls(arm,calls),
+    ]
+
+
+def smp_wait_unit(headers,wait,sched,timer,*,adapter='smp_wait.c',queue=()):
     """Shared FIFO, with either a scheduler ticket or separate locks."""
     return [
         *headers,
@@ -109,6 +125,7 @@ def smp_wait_unit(headers,wait,sched,timer,*,adapter='smp_wait.c'):
         '#define thread_lock_assert(t,...) check(locked_waiter==(t))',
         (ROOT/'early/waitq_env.h').read_text(),
         (ROOT/'early/deadline_env.h').read_text(),
+        *queue,
         (ROOT/'early'/adapter).read_text(),
         part(wait,'bool\nwaitq_wait_possible(', '__startup_func\nstatic void\nwaitq_bootstrap('),
         part(timer,'void\ntimer_start(', 'void\ntimer_stop('),
@@ -222,7 +239,9 @@ def compile_queue(src,work,compile_arm,kernel):
     timed = (src/'osfmk/kern/timer.c').read_text()
     (work/'smpwait.c').write_text('\n'.join(smp_wait_unit(headers,wait,sched,timed)))
     for adapter in ('interlock.c','rearm.c'):
-        (work/adapter).write_text('\n'.join(smp_wait_unit(headers,wait,sched,timed,adapter=adapter)))
+        queue = rearm_queue(arm,calls) if adapter=='rearm.c' else ()
+        source = smp_wait_unit(headers,wait,sched,timed,adapter=adapter,queue=queue)
+        (work/adapter).write_text('\n'.join(source))
     switch = [
         '#define C2Q_CONTEXT_PROBE 1',
         *unit,

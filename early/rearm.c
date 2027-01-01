@@ -5,8 +5,6 @@ extern unsigned stream_pick(unsigned,unsigned);
 extern void stream_detach(unsigned,unsigned);
 void queue_failed(void) { smp_fail(0x7103); }
 static bool local_queue(struct waitq *q) { return q==&channel; }
-static uint64_t ticks(void) { return __builtin_arm_rsr64("cntvct_el0"); }
-#define mach_absolute_time() ticks()
 #define turnstile_waitq_add_thread_priority_queue(...) queue_failed()
 #define turnstile_recompute_priority_locked(...) queue_failed()
 #define sched_thread_promote_reason(...) queue_failed()
@@ -19,7 +17,9 @@ struct delivery {
     unsigned generation, state;
 };
 struct worker {
-    struct timer_call timer;
+    struct guarded_call wait, migrant, remote;
+    unsigned ready, transferred, fired, moved, removed, blocked, dispatches;
+    uint64_t cutoff;
     struct delivery slot[2];
     unsigned generation, published, taken, canceled;
 };
@@ -31,32 +31,125 @@ static event64_t key(unsigned g)
 }
 static struct delivery *slot(unsigned g) { return &self()->slot[(g-1)&1]; }
 
-static bool schedule_call(timer_call_t call,uint64_t deadline)
+static bool schedule_call(timer_call_t call,void *param,uint64_t deadline,
+                          uint64_t leeway,uint32_t flags,boolean_t limited)
 {
     struct worker *w=self();
-    REQUIRE_LOCK(locked_waiter==job_thread(worker_id()) && call==&w->timer);
+    REQUIRE_LOCK(locked_waiter==job_thread(worker_id()) && call==&w->wait.call);
     unsigned g=++w->generation;
     struct delivery *d=slot(g);
     REQUIRE_LOCK((d->state==EMPTY || d->state==RETIRED) && d->generation==(g>2 ? g-2 : 0));
     REQUIRE_LOCK(locked_waiter->wait_timer_active==((g-1)&1));
-    d->deadline=call->tc_soft_deadline=deadline;
+    d->deadline=deadline;
     d->generation=g;
     d->state=ARMED;
-    return false;
+    bool active=timer_call_enter_with_leeway(call,param,deadline,leeway,flags,limited);
+    REQUIRE_LOCK(!active && call->tc_queue==&clock_queue(cpu_id())->head);
+    REQUIRE_LOCK(call->tc_soft_deadline==deadline && call->tc_pqlink.deadline==deadline);
+    return active;
 }
 static bool cancel_call(timer_call_t call)
 {
     struct worker *w=self();
-    REQUIRE_LOCK(locked_waiter==job_thread(worker_id()) && call==&w->timer);
+    REQUIRE_LOCK(locked_waiter==job_thread(worker_id()) && call==&w->wait.call);
     REQUIRE_LOCK((w->generation&1) && slot(w->generation)->state==PENDING);
     REQUIRE_LOCK(++w->canceled==(w->generation+1)/2);
-    return false; // already dispatched by PPI 27
+    bool removed=timer_call_cancel(call);
+    REQUIRE_LOCK(!removed && !call->tc_queue);
+    return removed;
 }
-#define timer_call_enter_with_leeway(c,p,d,...) schedule_call(c,d)
-#define timer_call_cancel(c) cancel_call(c)
+static void rearm_claim(void *,void *);
+static void migrated_fire(void *arg,void *token)
+{
+    struct worker *w=self();
+    REQUIRE_LOCK(arg==w && cpu_id()==worker_id() && !held_queues[cpu_id()]);
+    REQUIRE_LOCK(token==&w->migrant && !w->migrant.call.tc_queue && !w->migrant.owner);
+    REQUIRE_LOCK(ticks()>=w->cutoff && w->migrant.call.tc_soft_deadline==w->cutoff);
+    REQUIRE_LOCK(++w->fired==ACQUIRE(&w->transferred));
+}
+
+// B moves two calls onto A's existing deadline. One must fire on A,
+// while B cancels the other remotely before A enables its timer.
+void rearm_transfer(unsigned epoch)
+{
+    struct worker *w=self();
+    unsigned i=cpu_id();
+    REQUIRE_LOCK(i&1);
+    await_epoch(&w->ready,epoch);
+    REQUIRE_LOCK(ACQUIRE(&w->ready)==epoch && w->fired==epoch-1);
+    mpqueue_head_t *from=clock_queue(i), *to=clock_queue(i-1);
+    timer_call_t first=&w->migrant.call, last=&w->remote.call;
+    uint64_t due=w->cutoff, later=due+__builtin_arm_rsr64("cntfrq_el0");
+    REQUIRE_LOCK(!from->count && to->count==1 && to->earliest_soft_deadline==due);
+    REQUIRE_LOCK(timer_queue_migrate(from,to)==-2);
+    REQUIRE_LOCK(!timer_call_enter_with_leeway(first,&w->migrant,due,0,0,false));
+    REQUIRE_LOCK(!timer_call_enter_with_leeway(last,&w->remote,later,0,TIMER_CALL_LOCAL,false));
+    int rc=timer_queue_migrate(from,to);
+    REQUIRE_LOCK(rc==-3 && from->count==2 && to->count==1);
+    REQUIRE_LOCK(first->tc_queue==&from->head && last->tc_queue==&from->head);
+    ++w->blocked;
+    REQUIRE_LOCK(timer_call_enter_with_leeway(last,&w->remote,later,0,0,false));
+    rc=timer_queue_migrate(from,to);
+    REQUIRE_LOCK(rc==2 && to->count==3 && !from->count && queue_empty(&from->head));
+    REQUIRE_LOCK(!priority_queue_min(&from->mpq_pqhead,struct timer_call,tc_pqlink));
+    REQUIRE_LOCK(from->earliest_soft_deadline==UINT64_MAX && to->earliest_soft_deadline==due);
+    REQUIRE_LOCK(first->tc_queue==&to->head && last->tc_queue==&to->head);
+    w->moved+=rc;
+    REQUIRE_LOCK(timer_call_cancel(last) && !last->tc_queue && to->count==2);
+    REQUIRE_LOCK(!timer_call_cancel(last) && to->count==2 && !held_queues[i]);
+    REQUIRE_LOCK(priority_queue_min(&to->mpq_pqhead,struct timer_call,tc_pqlink)==first);
+    ++w->removed;
+    getCpuDatap()->rtclock_timer.deadline=UINT64_MAX;
+    RELEASE(&w->transferred,epoch);
+}
+// Both producers have stopped touching this queue before the idle CPU
+// arms its PPI. Cross-check the ARM deadline against the heap root.
+uint64_t rearm_next(void)
+{
+    rtclock_timer_t *rt=&getCpuDatap()->rtclock_timer;
+    timer_call_t head=priority_queue_min(&rt->queue.mpq_pqhead,struct timer_call,tc_pqlink);
+    REQUIRE_LOCK(head && rt->deadline==head->tc_pqlink.deadline);
+    REQUIRE_LOCK(rt->queue.earliest_soft_deadline==rt->deadline);
+    return rt->deadline;
+}
+void rearm_expire(unsigned g,uint64_t due)
+{
+    struct worker *w=self();
+    rtclock_timer_t *rt=&getCpuDatap()->rtclock_timer;
+    REQUIRE_LOCK(g==w->generation && rt->deadline==due && ticks()>=due);
+    REQUIRE_LOCK(rt->queue.count==1+(g&1) && rt->queue.earliest_soft_deadline==due);
+    rt->deadline=timer_queue_expire(&rt->queue,ticks());
+    REQUIRE_LOCK(rt->deadline==UINT64_MAX && !rt->queue.count && queue_empty(&rt->queue.head));
+    REQUIRE_LOCK(!w->wait.call.tc_queue && slot(g)->state==PENDING && w->dispatches==g);
+    REQUIRE_LOCK(w->fired==(g+1)/2 && !held_queues[cpu_id()]);
+}
+unsigned rearm_metric(unsigned id,unsigned metric)
+{
+    struct worker *w=&workers[id];
+    switch (metric) {
+    case 0: return w->blocked;
+    case 1: return w->moved;
+    case 2: return w->removed;
+    case 3: return w->fired;
+    case 4: return w->dispatches;
+    default: queue_failed();
+    }
+}
+
+#define timer_call_enter_with_leeway schedule_call
+#define timer_call_cancel cancel_call
 
 void rearm_init(unsigned n)
 {
+    timer_scan_limit_abs=60*__builtin_arm_rsr64("cntfrq_el0");
+    for (unsigned i=0;i<n;i++) {
+        clock_cpu[i].cpu_running=true;
+        clock_cpu[i].rtclock_timer.deadline=UINT64_MAX;
+        mpqueue_head_t *q=clock_queue(i);
+        queue_init(&q->head);
+        priority_queue_init(&q->mpq_pqhead);
+        q->earliest_soft_deadline=UINT64_MAX;
+    }
     waitq_init(&channel,WQT_QUEUE,SYNC_POLICY_FIFO);
     for (unsigned id=0;id<n;id+=2) {
         thread_t t=job_thread(id);
@@ -65,7 +158,11 @@ void rearm_init(unsigned n)
         t->options=THREAD_ABORTSAFE;
         t->started=true;
         t->sched_mode=TH_MODE_FIXED;
-        t->wait_timer=&workers[id].timer;
+        struct worker *w=&workers[id];
+        t->wait_timer=&w->wait.call;
+        timer_call_setup(t->wait_timer,rearm_claim,w);
+        timer_call_setup(&w->migrant.call,migrated_fire,w);
+        timer_call_setup(&w->remote.call,migrated_fire,w);
     }
 }
 void rearm_register(unsigned g,uint64_t deadline)
@@ -87,6 +184,13 @@ void rearm_block(void)
     REQUIRE_LOCK(t!=current_thread() && t->state==(TH_RUN|TH_WAIT) && waitq_same(t->waitq,&channel));
     t->state &= ~TH_RUN;
     unlock_waiter(t);
+    if (!(cpu_id()&1)) {
+        struct worker *w=self();
+        unsigned epoch=(w->generation+1)/2;
+        w->cutoff=slot(w->generation)->deadline;
+        RELEASE(&w->ready,epoch);
+        await_epoch(&w->transferred,epoch);
+    }
 }
 void thread_setrun(thread_t t,sched_options_t opts)
 {
@@ -106,14 +210,19 @@ void rearm_event(unsigned g)
     REQUIRE_LOCK(waitq_wakeup64_one(&channel,key(g),THREAD_AWAKENED,WAITQ_WAKEUP_DEFAULT)==KERN_SUCCESS);
     REQUIRE_LOCK(!HERE.queue && !locked_waiter && !wait_preempt);
 }
-void rearm_claim(unsigned g,uint64_t deadline)
+static void rearm_claim(void *arg,void *param)
 {
+    struct worker *w=self();
+    REQUIRE_LOCK(arg==w && !param && !w->wait.call.tc_queue && !w->wait.owner);
+    REQUIRE_LOCK(!held_queues[cpu_id()] && ++w->dispatches==w->generation);
+    unsigned g=w->generation;
+    uint64_t deadline=w->wait.call.tc_soft_deadline;
     thread_t t=job_thread(worker_id());
     lock_waiter(t);
     struct delivery *d=slot(g);
     REQUIRE_LOCK(g==self()->generation && d->generation==g && d->state==ARMED);
     REQUIRE_LOCK(t->wait_timer_armed && t->wait_event==key(g) && t->state==TH_WAIT);
-    REQUIRE_LOCK(ticks()>=deadline && deadline==d->deadline && deadline==self()->timer.tc_soft_deadline);
+    REQUIRE_LOCK(ticks()>=deadline && deadline==d->deadline && deadline==self()->wait.call.tc_soft_deadline);
     d->state=PENDING;
     unlock_waiter(t);
 }
@@ -182,6 +291,11 @@ unsigned rearm_finish(unsigned n,unsigned cycles)
     for (unsigned i=0;i<n;i+=2) {
         REQUIRE_LOCK(worker_locks[i].next==worker_locks[i].serving);
         REQUIRE_LOCK(workers[i].taken==2*cycles && workers[i].canceled==cycles);
+    }
+    for (unsigned i=0;i<n;i++) {
+        REQUIRE_LOCK(!held_queues[i] && clock_lock[i].next==clock_lock[i].serving);
+        REQUIRE_LOCK(!clock_queue(i)->count && queue_empty(&clock_queue(i)->head));
+        REQUIRE_LOCK(clock_queue(i)->earliest_soft_deadline==UINT64_MAX);
     }
     return fifo.serving;
 }
