@@ -1,4 +1,8 @@
-// QEMU virt only. Serial shutdowns followed by shared-deadline waves.
+// QEMU virt only. Serial, shared-deadline and overlapping shutdowns.
+extern uint64_t hp_live_begin(unsigned,unsigned);
+extern void hp_live_depart(void);
+extern void hp_live_scan(void);
+extern void hp_live_report(void);
 extern void hp_batch_begin(unsigned);
 extern void hp_batch_check(unsigned,uint64_t);
 extern unsigned hp_tickets(unsigned);
@@ -19,6 +23,8 @@ struct hp_record {
     uint64_t start,due,notified,sgi,ppi,drained,off,on,cookie,joined,local_due,local_irq;
     uint64_t order,fires,offline,online,tickets;
 };
+static struct hp_record overlap;
+static uint64_t signaled[CPU_COUNT];
 static struct hp_record history[CPU_COUNT][HP_CYCLES];
 static struct {
     uint64_t request,ack,leaving,ready;
@@ -47,6 +53,13 @@ static void mask_irqs(unsigned i)
     SYNC();
     CHECK(!((MMIO(SGI(i)+0x100)|MMIO(SGI(i)+0x200)|MMIO(SGI(i)+0x300))&(PPI|1)));
 }
+void hp_word(uint64_t value) { word(value); }
+void hp_live_signal(unsigned i)
+{
+    CHECK(i==index_cpu() && !LOAD(&signaled[i]));
+    STORE(&signaled[i],1);
+    __asm__ volatile("dsb ishst\n msr icc_sgi1r_el1,%0\n isb" :: "r"(1ULL) : "memory");
+}
 void notify_boot(unsigned i)
 {
     unsigned g=LOAD(&state[i].generation)+1;
@@ -63,7 +76,10 @@ void receive_sgi(uint64_t iar)
     CHECK(src && src<CPU_COUNT && (iar==0 || iar==27) && iar==hp_irq[i].vector);
     CHECK(!LOAD(&hp_irq[i].received) && (MMIO(SGI(i)+0x300)&(1u<<iar)));
     if (!iar) {
-        CHECK(!i && LOAD(&state[src].ack)==LOAD(&state[src].request));
+        CHECK(!i);
+        if (r==&overlap) {
+            for (unsigned j=1;j<CPU_COUNT;j++) CHECK(LOAD(&signaled[j]));
+        } else CHECK(LOAD(&state[src].ack)==LOAD(&state[src].request));
         r->sgi=REG(cntvct_el0);
     } else {
         uint64_t due=i?r->local_due:r->due;
@@ -204,7 +220,7 @@ static void resume_cpu(unsigned i,unsigned g)
 static void report(void) __attribute__((noreturn));
 static void report(void)
 {
-    word(0x43325148504c0002ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
+    word(0x43325148504c0003ULL); word(CPU_COUNT); word(version); word(REG(cntfrq_el0));
     word(HP_CYCLES);
     for (unsigned i=0;i<CPU_COUNT;i++) {
         CHECK(LOAD(&cores[i].done));
@@ -220,6 +236,8 @@ static void report(void)
         }
     }
     for (unsigned k=0;k<HP_CYCLES-HP_SERIAL;k++) word(deliveries[k]);
+    hp_live_report();
+    word(overlap.sgi); word(overlap.ppi); word(overlap.drained);
     word(0x48504c20454e4400ULL);
     stop();
 }
@@ -245,12 +263,30 @@ static void idle(void *last)
         for (unsigned epoch=1;epoch<=HP_SERIAL;epoch++)
             for (unsigned n=1;n<CPU_COUNT;n++) restart_cpu(n,epoch);
         for (unsigned g=HP_SERIAL+1;g<=HP_CYCLES;g++) restart_batch(g);
+        // Use the two HVC profiles to hold the scan or the pending SGI
+        // through the last deadline. SMC has no artificial delay.
+        unsigned hold_scan=!use_smc && REG(cntfrq_el0)==19200000;
+        overlap.due=hp_live_begin(CPU_COUNT-1,hold_scan);
         STORE(&started,1);
+        hp_live_scan();
+        CHECK(MMIO(SGI(0)+0x200)&1);
+        if (!use_smc && !hold_scan) {
+            while (REG(cntvct_el0)<overlap.due) __asm__ volatile("yield");
+        }
+        uint64_t next=service_irq(1,&overlap,0);
+        if (next!=UINT64_MAX) {
+            CHECK(next==overlap.due && service_irq(1,&overlap,27)==UINT64_MAX);
+        }
+        overlap.drained=REG(cntvct_el0);
     } else if (g<HP_CYCLES) {
         wait_until(&state[i].request,g+1);
         offline_cpu(i,g+1);
     } else wait_until(&started,1);
     mask_irqs(i);
+    if (i) {
+        hp_live_depart();
+        STORE(&cores[i].online,0);
+    }
     finish(i);
 }
 void *memset(void *dst,int value,__SIZE_TYPE__ size)

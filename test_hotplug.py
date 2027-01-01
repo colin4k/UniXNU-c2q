@@ -6,21 +6,23 @@ import xnu_smp as smp
 
 
 HZ = 19200000
-# Two-vCPU SMC capture. Second deadline needs a separate timer interrupt.
+# SMC captures with a deterministic final shutdown appended. Second deadline needs a separate timer interrupt.
 WORDS = [
-    0x43325148504c0002,2,65537,HZ,4,0,2,0,6,1,2,1,4,
+    0x43325148504c0003,2,65537,HZ,4,0,2,0,8,1,2,1,4,
     125986,125986,153079,157578,0,168206,170159,170438,115201,179199,198399,201591,21,1,1,0,
     207154,399154,209746,210638,404277,405725,405778,405783,180737,409795,428995,430422,21,2,1,0,
     432494,432494,436449,486600,0,488293,437586,488619,246273,493308,512508,521783,21,3,1,0,256,
     525260,909260,526614,555076,914185,915650,554623,915667,311809,920778,939978,941364,21,4,1,0,256,
     0x21,0x21,
+    2000000,2480000,2000010,2000020,2000030,2000040,2000050,2000060,2480010,
+    1,1,1,1,2,0x21,0x100,2000070,2480000,2480020,
     0x48504c20454e4400,
 ]
 
 
 # Four-vCPU capture with concurrent shutdown and interleaved queue transfers.
 QUAD = [
-    0x43325148504c0002,4,65537,HZ,4,0,2,0,12,1,2,1,4,2,2,1,4,3,2,1,4,
+    0x43325148504c0003,4,65537,HZ,4,0,2,0,14,1,2,1,4,2,2,1,4,3,2,1,4,
     124562,124562,163538,167916,0,178006,178728,179027,115201,188010,207210,210858,21,1,1,0,
     274974,466974,276064,314487,495946,497507,497573,497578,180737,511173,530373,547717,21,2,1,0,
     1042054,1042054,1057873,1083758,0,1085808,1070858,1086116,246273,1101880,1121080,1122604,21,3,1,0,768,
@@ -33,7 +35,9 @@ QUAD = [
     796776,988776,803768,804863,995618,996238,996328,996333,180739,1001451,1020651,1025649,21,2,1,0,
     1042054,1042054,1057579,1083758,0,1085808,1072439,1092871,246275,1099595,1118795,1122054,21,3,1,0,1025,
     1128382,1512382,1129966,1133304,1518087,1519691,1133090,1520283,311811,1535186,1554386,1556993,21,4,1,0,768,
-    0x462351,0x426315,0x48504c20454e4400,
+    0x462351,0x426315,
+    2000000,2480000,2000010,2000020,2000030,2000040,2000050,2000060,2480010,
+    5,5,1,1,14,0x246531,0x502,0x401,0x300,2000070,2480000,2480020,0x48504c20454e4400,
 ]
 
 
@@ -73,14 +77,34 @@ def trace(record,count):
                 yield i,name
 
 
+    paths=hp.live_paths(record,count)
+    def until(i,name=None):
+        while paths[i]:
+            fn=paths[i].pop(0)
+            yield i,fn
+            if fn==name:
+                return
+    yield from until(0,'hp_live_scan')
+    yield from until(1,'scan_locked')
+    yield from until(0,'edit_queued')
+    yield from until(1,'timer_call_entry_dequeue_async')
+    yield from until(0,'hp_live_locked')
+    for i in range(1,count):
+        yield from until(i,'hp_ticket')
+    yield from until(0,'seed_callback')
+    for i in hp.ticket_order(record,count,'live'):
+        yield from until(i,'hp_ticket')
+    yield from until(0)
+
+
 class Hotplug(unittest.TestCase):
     def test_capture(self):
         self.assertEqual(hp.verify(sample(),2,HZ),Counter(
-            restarts=4,moved=8,local=4,deferred=2,immediate=2,batches=2,batch_restarts=2,waiters=0))
+            restarts=4,moved=10,local=4,at_ppi=1,in_scan_writers=1,remote_cancel=1,deferred=2,immediate=2,batches=2,batch_restarts=2,waiters=0))
 
     def test_preempted_before_second_sgi(self):
         # The host can delay a vCPU until the forwarded deadline has elapsed.
-        record=sample(**{'cpu1.2.sgi':sample()['cpu1.2.due'],'cpu1.2.ppi':0,'cpu0.irq':5})
+        record=sample(**{'cpu1.2.sgi':sample()['cpu1.2.due'],'cpu1.2.ppi':0,'cpu0.irq':7})
         self.assertEqual(hp.verify(record,2,HZ)['immediate'],3)
         with self.assertRaisesRegex(ValueError,'IRQ total'):
             hp.verify(sample(**{'cpu1.2.ppi':0}),2,HZ)
@@ -153,6 +177,47 @@ class Hotplug(unittest.TestCase):
         record['cpu1.3.tickets'],record['cpu2.3.tickets']=record['cpu2.3.tickets'],record['cpu1.3.tickets']
         with self.assertRaisesRegex(ValueError,'ticket order'):
             hp.verify_trace(record,4,events)
+
+    def test_live_deadline_paths(self):
+        for stage,changes in [
+            ('at_ppi',{}),
+            ('at_sgi',{'live.sgi':2480000,'live.ppi':0,'live.after_sgi':6,'cpu0.irq':13}),
+            ('in_scan',{'live.returned':2480011,'live.sgi':2480012,'live.ppi':0,
+                        'live.initial':6,'live.after_sgi':6,'cpu0.irq':13}),
+        ]:
+            data=sample(4,**changes)
+            self.assertEqual(hp.verify(data,4,HZ)[stage],1)
+            hp.verify_trace(data,4,trace(data,4))
+
+    def test_live_corruption(self):
+        for key,value in [('writers',12),('skips',0),('detached',2),('deliveries',0x246513),
+                          ('initial',4),('initial',6),('after_sgi',6),('due',2480001),
+                          ('seed',2000010),('first',2000020),('last',2479999),
+                          ('cpu2.tickets',0x502),('ppi',2479999),('drained',2480001)]:
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                hp.verify(sample(4,**{'live.'+key:value}),4,HZ)
+
+    def test_live_interleaving(self):
+        record=sample(4)
+        events=list(trace(record,4))
+        start=events.index((0,'hp_live_begin'))
+        # Keep each CPU's local path intact, violate just the inter-core ordering.
+        for event,before,reason in [
+            ((1,'timer_call_entry_dequeue_async'),(0,'edit_queued'),'cancellation order'),
+            ((0,'timer_call_entry_dequeue'),(3,'hp_ticket'),'queue during scan'),
+            ((0,'live_callback'),(1,'hp_live_signal'),'before publication'),
+        ]:
+            bad=events.copy()
+            j=bad.index(event,start)
+            if event[1]=='live_callback':
+                group=bad[j-1:j+1]
+                del bad[j-1:j+1]
+            else:
+                group=[bad.pop(j)]
+            k=bad.index(before,start)
+            bad[k:k]=group
+            with self.subTest(event=event),self.assertRaisesRegex(ValueError,reason):
+                hp.verify_trace(record,4,bad)
 
     def test_wrong_profile(self):
         with self.assertRaises(ValueError):

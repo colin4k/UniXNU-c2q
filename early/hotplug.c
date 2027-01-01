@@ -20,6 +20,11 @@ static void empty_clock(unsigned i)
 
 static unsigned ticket_base, queued;
 static uint64_t deliveries;
+static struct {
+    uint64_t start, due, canceled, locked, seed, published, first, last, returned;
+    unsigned writers, fired, initial, after_sgi;
+    bool hold_seed;
+} live;
 
 void hp_batch_begin(unsigned n)
 {
@@ -37,7 +42,7 @@ static __attribute__((noinline)) void hp_ticket(unsigned i,unsigned ticket)
     struct hp_set *p=&sets[i];
     unsigned t=ticket-ticket_base;
     if (!p->issued) {
-        REQUIRE_LOCK(t<batch_n && ACQUIRE(&clock_lock[0].serving)==ticket_base);
+        REQUIRE_LOCK(t<batch_n && ACQUIRE(&clock_lock[0].serving)==ticket_base-(live_mode ? 1u : 0u));
         p->tickets=t;
         __atomic_fetch_add(&queued,1,__ATOMIC_ACQ_REL);
         while (ACQUIRE(&queued)<batch_n) __asm__ volatile("yield");
@@ -119,6 +124,136 @@ static void add_timer(struct guarded_call *g,uint64_t due,unsigned flags)
     REQUIRE_LOCK(!timer_call_enter_with_leeway(&g->call,g,due,0,flags,false));
     REQUIRE_LOCK(g->call.tc_queue==&clock_queue(cpu_id())->head && g->call.tc_pqlink.deadline==due);
 }
+// Final shutdown. CPU 0 cancels a timer on CPU 1 while shutdown holds
+// its queue lock, then scans its own queue while every secondary inserts.
+extern void hp_word(uint64_t);
+extern void hp_live_signal(unsigned);
+
+static void canceled_callback(void *arg,void *token)
+{
+    (void)arg; (void)token;
+    queue_failed();
+}
+static uint64_t live_due(unsigned i,unsigned which)
+{
+    // Second entries in ascending CPU order, then first entries in reverse.
+    if (which==2) return live.start-2*batch_n+i-1;
+    return i==1 ? live.due : live.start-i;
+}
+static void live_callback(void *arg,void *token)
+{
+    struct hp_set *p=arg;
+    unsigned i=p->id;
+    REQUIRE_LOCK(!cpu_id() && i && i<=batch_n && p==&sets[i]);
+    struct guarded_call *g=token;
+    REQUIRE_LOCK(g==&p->first || g==&p->second);
+    unsigned which=g==&p->first ? 1 : 2;
+    uint64_t now=ticks(), due=live_due(i,which);
+    REQUIRE_LOCK(live.published && !held_queues[0] && !g->owner && !g->call.tc_queue);
+    REQUIRE_LOCK(now>=due && g->call.tc_soft_deadline==due && g->call.tc_pqlink.deadline==due);
+    unsigned k=live.fired++;
+    REQUIRE_LOCK(k<2*batch_n && i==(k<batch_n ? k+1 : 2*batch_n-k));
+    REQUIRE_LOCK(which==(k<batch_n ? 2 : 1));
+    deliveries=(deliveries<<4)|(2*(i-1)+which);
+    if (!k) live.first=now;
+    if (live.fired==2*batch_n) live.last=now;
+}
+static void hp_live_locked(void)
+{
+    REQUIRE_LOCK(live_mode && held_queues[0]==1 && clock_queue(0)->count==1);
+    ticket_base=clock_lock[0].serving+1;
+    REQUIRE_LOCK(ticket_base==clock_lock[0].next);
+    RELEASE(&live_scan,1);
+    await_epoch(&queued,batch_n);
+    REQUIRE_LOCK(ACQUIRE(&clock_lock[0].next)==ticket_base+batch_n);
+    live.locked=ticks();
+}
+static void seed_callback(void *arg,void *token)
+{
+    REQUIRE_LOCK(!cpu_id() && arg==&live && token==&sets[0].local && !held_queues[0]);
+    REQUIRE_LOCK(live.locked && !live.seed && !sets[0].local.call.tc_queue);
+    live.seed=ticks();
+    // XNU drops the queue lock around callbacks. Keep this scan open
+    // until every writer has released both the queue and its call lock.
+    unsigned mask=(2u<<batch_n)-2;
+    while (ACQUIRE(&live.writers)!=mask) __asm__ volatile("yield");
+    live.published=ticks();
+    if (live.hold_seed) {
+        while (ticks()<live.due) __asm__ volatile("yield");
+    }
+    REQUIRE_LOCK(clock_queue(0)->count==2*batch_n && clock_lock[0].next==ticket_base+2*batch_n);
+    REQUIRE_LOCK(clock_lock[0].serving==clock_lock[0].next && !live.fired);
+}
+uint64_t hp_live_begin(unsigned n,unsigned hold_seed)
+{
+    hp_batch_begin(n);
+    live_mode=true;
+    live.hold_seed=hold_seed;
+    live.start=ticks();
+    live.due=live.start+__builtin_arm_rsr64("cntfrq_el0")/40;
+    timer_call_setup(&sets[0].local.call,seed_callback,&live);
+    add_timer(&sets[0].local,live.start-2*n-1,TIMER_CALL_LOCAL);
+    return live.due;
+}
+void hp_live_depart(void)
+{
+    unsigned i=cpu_id();
+    struct hp_set *p=&sets[i];
+    empty_clock(i);
+    REQUIRE_LOCK(i && getCpuDatap()->cpu_running && complete_pair(p));
+    p->issued=0;
+    if (i==1) {
+        struct guarded_call *target=&collisions[0].target;
+        timer_call_setup(&target->call,canceled_callback,NULL);
+        add_timer(target,live.start,0);
+    }
+    timer_call_setup(&p->first.call,live_callback,p);
+    timer_call_setup(&p->second.call,live_callback,p);
+    add_timer(&p->first,live_due(i,1),0);
+    add_timer(&p->second,live_due(i,2),0);
+    if (i==1) scan_gate[1]=1;
+    ml_cpu_down();
+    empty_clock(i);
+    REQUIRE_LOCK(!getCpuDatap()->cpu_running && !timer_queue_shutdown_discarded);
+}
+static void live_check(uint64_t next)
+{
+    mpqueue_head_t *q=clock_queue(0);
+    REQUIRE_LOCK(!cpu_id() && !expire_skips[0] && q->earliest_soft_deadline==next);
+    if (next==UINT64_MAX) {
+        REQUIRE_LOCK(live.fired==2*batch_n && live.last>=live.due);
+        empty_clock(0);
+    } else {
+        REQUIRE_LOCK(next==live.due && live.fired+1==2*batch_n && q->count==1);
+        REQUIRE_LOCK(priority_queue_min(&q->mpq_pqhead,struct timer_call,tc_pqlink)==&sets[1].first.call);
+    }
+}
+void hp_live_scan(void)
+{
+    struct collision *c=&collisions[0];
+    await_epoch(&c->scanning,1);
+    edit_gate[0]=1;
+    REQUIRE_LOCK(timer_call_cancel(&c->target.call));
+    REQUIRE_LOCK(c->detached==1 && timer_queue_shutdown_lock_skips==1);
+    REQUIRE_LOCK(!c->target.call.tc_queue && !c->target.call.tc_async_dequeue && !c->target.owner);
+    REQUIRE_LOCK(!timer_call_cancel(&c->target.call));
+    live.canceled=ticks();
+    scan_gate[0]=1;
+    timer_queue_expire_local(NULL);
+    live.returned=ticks();
+    live.initial=live.fired;
+    live_check(getCpuDatap()->rtclock_timer.deadline);
+}
+void hp_live_report(void)
+{
+    hp_word(live.start); hp_word(live.due); hp_word(live.canceled); hp_word(live.locked);
+    hp_word(live.seed); hp_word(live.published); hp_word(live.first); hp_word(live.returned);
+    hp_word(live.last); hp_word(live.initial); hp_word(live.after_sgi);
+    hp_word(timer_queue_shutdown_lock_skips); hp_word(collisions[0].detached);
+    hp_word(live.writers); hp_word(deliveries);
+    for (unsigned i=1;i<=batch_n;i++) hp_word(sets[i].tickets);
+}
+
 void hp_depart(unsigned epoch,uint64_t due)
 {
     unsigned i=cpu_id();
@@ -154,7 +289,10 @@ static kern_return_t hp_xcall(unsigned target,void (*fn)(void *),void *arg)
     }
     REQUIRE_LOCK(p->first.call.tc_queue==&clock_queue(0)->head);
     REQUIRE_LOCK(p->second.call.tc_queue==&clock_queue(0)->head);
-    notify_boot(i);
+    if (live_mode) {
+        hp_live_signal(i);
+        REQUIRE_LOCK(!(__atomic_fetch_or(&live.writers,1u<<i,__ATOMIC_ACQ_REL)&(1u<<i)));
+    } else notify_boot(i);
     return KERN_SUCCESS;
 }
 uint64_t hp_dispatch(unsigned from)
@@ -164,6 +302,11 @@ uint64_t hp_dispatch(unsigned from)
     REQUIRE_LOCK(from==src && (!i || i==src));
     timer_queue_expire_local(NULL);
     rtclock_timer_t *rt=&getCpuDatap()->rtclock_timer;
+    if (live_mode) {
+        live_check(rt->deadline);
+        if (!live.after_sgi) live.after_sgi=live.fired;
+        return rt->deadline;
+    }
     if (rt->deadline!=UINT64_MAX) {
         REQUIRE_LOCK(!i && !sets[src].order && rt->deadline==sets[src].due);
         REQUIRE_LOCK(rt->queue.count==(batch_n ? 2*batch_n : 2) && rt->queue.earliest_soft_deadline==rt->deadline);

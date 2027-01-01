@@ -5,6 +5,8 @@ from itertools import islice
 SERIAL = 2
 CYCLES = 4
 SYMBOLS = set("""
+    hp_live_begin hp_live_depart hp_live_scan hp_live_locked hp_live_signal
+    seed_callback live_callback canceled_callback scan_locked edit_queued check_detached
     restart_batch hp_ticket hp_batch_check hp_arrive
     hp_init restart_cpu offline_cpu hp_depart timer_call_enter_with_leeway
     timer_call_cancel timer_queue_assign timer_call_entry_dequeue timer_queue_cancel
@@ -19,13 +21,13 @@ TIMES = 'start due notified sgi ppi drained off on cookie joined local_due local
 def fields(count,method,hz):
     if count not in (2,4,8) or method not in ('hvc','smc') or hz not in (19200000,62500000):
         raise ValueError('Invalid hotplug profile')
-    data = dict(magic=0x43325148504c0002,cpus=count,psci=range(2,0x80000000),
+    data = dict(magic=0x43325148504c0003,cpus=count,psci=range(2,0x80000000),
                 cntfrq=hz,cycles=CYCLES)
     # One SGI per serial transfer or batch, then at most one PPI per future deadline.
     n = (count-1)*SERIAL + (CYCLES-SERIAL)
     for i in range(count):
         cpu = dict(affinity=i,entry=1 if method=='hvc' else 2,final=int(i!=0),
-                   irq=CYCLES if i else range(n,n+count+1))
+                   irq=CYCLES if i else range(n+1,n+count+3))
         data.update({f'cpu{i}.{key}':v for key,v in cpu.items()})
     for i in range(1,count):
         for g in range(1,CYCLES+1):
@@ -36,6 +38,17 @@ def fields(count,method,hz):
             data.update({f'cpu{i}.{g}.{key}':v for key,v in values.items()})
     for g in range(SERIAL+1,CYCLES+1):
         data[f'batch{g}.deliveries']=range(1,1<<(8*(count-1)))
+    moved=2*(count-1)
+    for name in ('start due canceled locked seed published first returned last').split():
+        data['live.'+name]=range(1,1<<64)
+    for name in ('initial','after_sgi'):
+        data['live.'+name]=range(moved-1,moved+1)
+    data.update({'live.skips':1,'live.detached':1,'live.writers':(1<<count)-2,
+                 'live.deliveries':range(1,1<<(4*moved))})
+    for i in range(1,count):
+        data[f'live.cpu{i}.tickets']=range(1<<16)
+    for name in ('sgi','ppi','drained'):
+        data['live.'+name]=range(1<<64)
     data['end']=0x48504c20454e4400
     return data
 
@@ -44,7 +57,8 @@ def ticket_order(record,count,g):
     n=count-1
     order=[None]*(2*n)
     for i in range(1,count):
-        pair=record[f'cpu{i}.{g}.tickets']
+        key=f'cpu{i}.{g}' if g!='live' else f'live.cpu{i}'
+        pair=record[key+'.tickets']
         for phase,t in enumerate((pair&255,pair>>8)):
             if not phase*n<=t<(phase+1)*n or order[t] is not None:
                 raise ValueError(f'batch {g} invalid or repeated ticket {t}')
@@ -62,6 +76,36 @@ def check_deliveries(record,count,g):
         second=codes.index(f'{2*i:x}')
         if record[f'cpu{i}.{g}.order']!=(12 if first<second else 21):
             raise ValueError(f'batch {g} CPU {i} callback order')
+
+
+def verify_live(record,count,hz,previous):
+    r={key[5:]:v for key,v in record.items() if key.startswith('live.')}
+    n=count-1
+    ticket_order(record,count,'live')
+    times=[previous]+[r[k] for k in 'start canceled locked seed published first returned sgi drained'.split()]
+    if times!=sorted(times) or r['due']-r['start']!=hz//40:
+        raise ValueError('Live scan timing')
+    # All second timers precede every first timer. CPU 1 owns the last one.
+    codes=list(range(2,2*n+1,2))+list(range(2*n-1,0,-2))
+    if f"{r['deliveries']:x}"!=''.join(f'{code:x}' for code in codes):
+        raise ValueError('Mixed deadline order')
+    last=r['last']
+    if last<max(r['due'],r['first']) or last>r['drained']:
+        raise ValueError('Live final deadline')
+    if r['initial']==2*n:
+        valid=r['after_sgi']==2*n and not r['ppi'] and last<=r['returned']
+        stage='in_scan'
+    elif r['after_sgi']==2*n:
+        valid=not r['ppi'] and r['sgi']<=last
+        stage='at_sgi'
+    else:
+        valid=r['sgi']<r['due']<=r['ppi']<=last
+        stage='at_ppi'
+    if record['cpu0.entry']==1:
+        valid=valid and (stage=='in_scan' if hz==19200000 else r['sgi']>=r['due'])
+    if not valid:
+        raise ValueError('Live scan or IRQ order')
+    return Counter({stage:1,'remote_cancel':1,'in_scan_writers':n,'moved':2*n})
 
 
 def verify(record,count,hz):
@@ -104,7 +148,9 @@ def verify(record,count,hz):
             check_deliveries(record,count,g)
             stats.update(batches=1,batch_restarts=count-1,waiters=count-2)
             last=max_irq
-    if record['cpu0.irq']!=stats['immediate']+2*stats['deferred']:
+    stats.update(verify_live(record,count,hz,last))
+    expected=stats['immediate']+2*stats['deferred']+1+stats['at_ppi']
+    if record['cpu0.irq']!=expected:
         raise ValueError('boot IRQ total')
     return stats
 
@@ -199,5 +245,56 @@ def verify_trace(record,count,events):
         if powered!=count-1:
             raise ValueError('Missing or extra CPU_ON')
         parallel_phase((e for e in wave if e[0]),count,BATCH_JOIN)
-    if any(True for _ in stream):
-        raise ValueError('Trailing hotplug events')
+    verify_live_trace(record,count,list(stream))
+
+
+def live_paths(record,count):
+    fired=['timer_call_entry_dequeue','live_callback']
+    initial=record['live.initial']
+    after=record['live.after_sgi']
+    boot=(['hp_live_begin']+ENTER+['hp_live_scan','timer_call_cancel','edit_queued',
+          'check_detached','timer_queue_cancel','timer_call_cancel']+SERVICE[3:]+
+          ['hp_live_locked','timer_call_entry_dequeue','seed_callback']+fired*initial+
+          SERVICE+fired*(after-initial))
+    if record['live.ppi']:
+        boot+=SERVICE+fired
+    paths=[boot]
+    for i in range(1,count):
+        collision=['scan_locked','timer_call_entry_dequeue_async'] if i==1 else []
+        paths.append(['hp_live_depart']+ENTER*(2+int(i==1))+['ml_cpu_down','timer_queue_shutdown']+
+                     collision+BATCH_DRAIN*2+['hp_xcall','hp_live_signal'])
+    return paths
+
+
+def verify_live_trace(record,count,events):
+    paths=live_paths(record,count)
+    for i,path in enumerate(paths):
+        actual=[name for cpu,name in events if cpu==i]
+        if actual!=path:
+            k=next((j for j,pair in enumerate(zip(path,actual)) if pair[0]!=pair[1]),
+                   min(len(path),len(actual)))
+            raise ValueError(f'Live CPU {i} event {k} expected {path[k:k+3]}, got {actual[k:k+3]}')
+    if len(events)!=sum(map(len,paths)):
+        raise ValueError('Live trace contains an unknown CPU')
+    def pos(i,name):
+        return events.index((i,name))
+    # Neither valid totals nor independent per-CPU paths prove a collision.
+    if not (pos(1,'scan_locked')<pos(0,'timer_call_cancel')<pos(0,'edit_queued')<
+            pos(1,'timer_call_entry_dequeue_async')<pos(0,'check_detached')):
+        raise ValueError('Shutdown cancellation order')
+    writers=range(1,count)
+    if pos(0,'timer_call_entry_enqueue_deadline')>=min(pos(i,'hp_live_depart') for i in writers):
+        raise ValueError('Shutdown before seed registration')
+    tickets=[pos(i,'hp_ticket') for i in writers]
+    seed=pos(0,'timer_call_entry_dequeue')
+    if not pos(0,'hp_live_locked')<min(tickets)<=max(tickets)<seed:
+        raise ValueError('Writers did not queue during scan')
+    inserts=[i for j,(i,fn) in enumerate(events)
+             if i and fn=='timer_call_entry_enqueue_deadline' and j>tickets[i-1]]
+    if inserts!=ticket_order(record,count,'live'):
+        raise ValueError('Live insertion order')
+    if not (max(pos(i,'hp_live_signal') for i in writers)<pos(0,'live_callback')):
+        raise ValueError('Dispatch before publication')
+    if any(i and fn=='timer_call_entry_enqueue_deadline' and tickets[i-1]<j<seed
+           for j,(i,fn) in enumerate(events)):
+        raise ValueError('Insert while scanner holds lock')

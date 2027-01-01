@@ -4,6 +4,11 @@ static cpu_data_t clock_cpu[8];
 static struct processor clock_proc[8];
 static struct ticket_lock clock_lock[8];
 static unsigned held_queues[8];
+#ifdef C2Q_HOTPLUG
+static bool live_mode;
+static unsigned live_scan;
+static void hp_live_locked(void);
+#endif
 struct guarded_call {
     struct timer_call call;
     unsigned owner;
@@ -16,6 +21,7 @@ static unsigned clock_index(mpqueue_head_t *queue)
 {
 #ifdef C2Q_HOTPLUG
     if (queue==clock_queue(0)) return 0;
+    if (live_mode && !cpu_id() && queue==clock_queue(1)) return 1;
     REQUIRE_LOCK(queue==clock_queue(cpu_id()));
     return cpu_id();
 #else
@@ -43,7 +49,11 @@ static unsigned expire_skips[8], migrate_skips[8];
 static bool during_expiry(unsigned epoch) { return ((epoch-1)&2)!=0; }
 static void scan_locked(struct collision *c,unsigned epoch)
 {
+#ifdef C2Q_HOTPLUG
+    REQUIRE_LOCK(live_mode && cpu_id()==1 && held_queues[1]==2);
+#else
     REQUIRE_LOCK(held_queues[cpu_id()]==((during_expiry(epoch)?1u:3u)<<worker_id()));
+#endif
     RELEASE(&c->scanning,epoch);
     await_epoch(&c->pending,epoch);
     REQUIRE_LOCK(ACQUIRE(&c->target.owner)==(cpu_id()^1)+1);
@@ -76,6 +86,10 @@ static void clock_take(mpqueue_head_t *q)
     unsigned i=clock_index(q), cpu=cpu_id();
     struct collision *c=&collisions[worker_id()];
     REQUIRE_LOCK(!held_queues[cpu] || (i&1 && held_queues[cpu]==(1u<<(i-1))));
+#ifdef C2Q_HOTPLUG
+    // Reserve the first boot-queue ticket for the in-progress expiry scan.
+    if (live_mode && cpu && !i) await_epoch(&live_scan,1);
+#endif
     unsigned ticket=issue(&clock_lock[i]);
 #ifdef C2Q_HOTPLUG
     if (!i && cpu && batch_n) hp_ticket(cpu,ticket);
@@ -92,6 +106,12 @@ static void clock_take(mpqueue_head_t *q)
     if (scan_gate[cpu] && i==cpu) {
         unsigned epoch=scan_gate[cpu];
         scan_gate[cpu]=0;
+#ifdef C2Q_HOTPLUG
+        if (!cpu) {
+            hp_live_locked();
+            return;
+        }
+#endif
         scan_locked(c,epoch);
     }
 }

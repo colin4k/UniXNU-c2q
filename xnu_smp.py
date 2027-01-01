@@ -371,10 +371,23 @@ def boot(count,method,hz=19200000,trace=False,migrate=False,*,parallel=False,tim
             record = read_record(result.stdout,xnu_hotplug.fields(count,method,hz))
             stats = xnu_hotplug.verify(record,count,hz)
             if trace:
-                xnu_hotplug.verify_trace(record,count,trace_events(log.read_text(),points))
+                raw=log.read_text()
+                events=trace_events(raw,points)
+                try:
+                    xnu_hotplug.verify_trace(record,count,events)
+                except ValueError as exc:
+                    # QEMU's temporary trace disappears on return. Keep a
+                    # matched snapshot even if the next boot rewrites the UART log.
+                    folder=Path(tempfile.mkdtemp(prefix=name+'-failure-',dir=OUT))
+                    (folder/'uart.log').write_text(result.stdout)
+                    (folder/'trace.log').write_text(raw)
+                    (folder/'events.log').write_text(str(exc)+'\n'+''.join(
+                        f'{j} CPU {cpu} {fn}\n' for j,(cpu,fn) in enumerate(events)))
+                    raise ValueError(f'{name}: {exc}. Logs in {folder}') from exc
             label = (f"PSCI {stats['restarts']} restarts, {stats['moved']} XNU timers drained, "
                      f"{stats['local']} local callbacks, {stats['batches']} batches, "
-                     f"{stats['waiters']} forced queue waiters")
+                     f"{stats['waiters']} batch waiters, {stats['in_scan_writers']} writers during expiry, "
+                     f"{stats['remote_cancel']} remote cancel")
         elif rearm:
             record = read_record(result.stdout,xnu_rearm.fields(count,method,hz))
             stats = xnu_rearm.verify(record,count,hz)
