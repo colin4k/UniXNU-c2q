@@ -8,7 +8,7 @@ import tempfile
 
 from qemu_check import boot
 from xnu_cold import RAM
-from xnu_context import CHAIN, DUAL, IRQ_IPC, TIMED_IPC
+from xnu_context import CHAIN, CONTENTION, DUAL, IRQ_IPC, TIMED_IPC
 from xnu_platform import BASE
 from xnu_timer import RATES
 
@@ -38,18 +38,44 @@ def dual_events(case):
     return events + ['dual_read']
 
 
+def inheritance_events(case):
+    update = 'turnstile_update_thread_promotion_locked'
+    push = [update,'thread_update_turnstile_promotion_locked','chain_policy']
+    events = ['chain_start',update,update]
+    events += ['chain_attach','thread_add_turnstile_promotion','chain_policy']*2
+    events += ['chain_propagate'] + push + ['chain_check']
+    changes = {'ctxchainrekey':2,'ctxdrop':1,'ctxrestore':2}.get(case,0)
+    return events + (['chain_propagate'] + push*2 + ['chain_check'])*changes
+
+
+def contention_events(case):
+    # Include every context switch and message transfer. A matching total
+    # cannot show whether the competitor actually delayed the receiver.
+    switch,post,release = 'Switch_context','ipc_mqueue_post','ipc_port_release_send'
+    events = [switch,'chain_open'] + [post]*10 + ['pair_block',switch]*2
+    events += inheritance_events(case) + ['contend','sched_traditional_processor_csw_check']
+    early = case in ('ctxinvert','ctxdrop','ctxurgent')
+    if early:
+        events.extend(['ast_on','ast_taken_kernel'])
+        if case == 'ctxurgent':
+            events.append('thread_preempted_in_kernel')
+        events.extend(['thread_block_reason','contention_pick',switch,'competitor_entry',switch])
+    events += ['chain_receive','waitq_wakeup64_one','sched_thread_promote_reason',
+               'chain_detach','thread_remove_turnstile_promotion','chain_policy',
+               release,switch,post,'sched_thread_unpromote_reason']*2
+    if not early:
+        events.extend([switch,'competitor_entry'])
+    events += [switch,'contention_finish','chain_close'] + [release]*10
+    return events + [switch,'ast_on',switch,'ast_on',switch]
+
+
 def chain_events(case):
     events = ['chain_open'] + ['pair_block']*2
     if case in CHAIN[2:]:
         timed = 1 if case == 'ctxchainleaf' else 2
         events[timed:timed] = ['ipc_deadline','timer_call_enter_with_leeway']
-    update = 'turnstile_update_thread_promotion_locked'
-    push = [update,'thread_update_turnstile_promotion_locked','chain_policy']
-    events += ['chain_start',update,update]
-    events += ['chain_attach','thread_add_turnstile_promotion','chain_policy']*2
-    events += ['chain_propagate'] + push + ['chain_check']
-    if case == 'ctxchainrekey':
-        events += (['chain_propagate'] + push*2 + ['chain_check'])*2
+    events += inheritance_events(case)
+    push = ['turnstile_update_thread_promotion_locked','thread_update_turnstile_promotion_locked','chain_policy']
     detach = ['chain_detach','thread_remove_turnstile_promotion','chain_policy']
     if case in CHAIN[2:]:
         events += ['ipc_wait_irq','port_timer_irq','rtclock_intr','thread_timer_expire',
@@ -65,6 +91,8 @@ def chain_events(case):
 
 
 def round_events(case):
+    if case in CONTENTION:
+        return contention_events(case)
     if case in CHAIN:
         return chain_events(case)
     if case in DUAL:
@@ -107,7 +135,10 @@ def entry_points(elf):
     names = set(round_events('ctxrcvlateirq')) | {'Switch_context','ipc_mqueue_post','ipc_port_release_send'}
     if elf.stem in DUAL:
         names.update(dual_events('ctxdualexpireb'))
-    if elf.stem in CHAIN:
+    if elf.stem in CONTENTION:
+        names.update(contention_events('ctxurgent'))
+        names.update(chain_events('ctxchainleaf'))
+    elif elf.stem in CHAIN:
         names.update(chain_events('ctxchainleaf'))
     # The scheduler runs at the identity alias and IPC at the high kernel alias.
     return {symbols[name]+offset:name for name in names for offset in (0,BASE-RAM)}
@@ -124,6 +155,10 @@ def check_trace(case,hz):
             match = re.match(r'^Trace .*?\[[0-9a-fA-F]+/([0-9a-fA-F]+)/',line)
             if match:
                 calls.append(points[int(match[1],16)])
+    if case in CONTENTION:
+        verify_events(case,calls)
+        print(case,hz,'scheduling and IPC trace OK')
+        return
     totals = Counter(calls)
     sender = case.startswith('ctxsnd')
     if case in CHAIN:
@@ -141,6 +176,6 @@ def check_trace(case,hz):
 
 
 if __name__ == '__main__':
-    for case in TIMED_IPC + IRQ_IPC + DUAL + CHAIN:
+    for case in TIMED_IPC + IRQ_IPC + DUAL + CHAIN + CONTENTION:
         for hz in RATES:
             check_trace(case,hz)

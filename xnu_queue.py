@@ -192,6 +192,7 @@ def compile_queue(src,work,compile_arm,kernel):
         (ROOT/'early/port_wait.c').read_text(),
         (ROOT/'early/port_timer.c').read_text(),
         (ROOT/'early/dual_wait.c').read_text(),
+        (ROOT/'early/contention.c').read_text(),
         (ROOT/'early/chain_wait.c').read_text(),
         (ROOT/'early/worker_pool.c').read_text(),
     ]

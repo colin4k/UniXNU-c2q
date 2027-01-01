@@ -21,6 +21,14 @@ def record(case,hz):
         return header + [29,0,0,1,0,32,19,13,13,10,0,0xffffffff,5,8]
     if case=='ctxrefault':
         return header + [30,0,0,1,0,32,7,2,1,79,6,0xffffffff,5,13]
+    competition = {
+        'ctxinvert':(73,88,8,1020,1), 'ctxinherit':(74,80,0,2520,0),
+        'ctxdrop':(75,88,8,1620,1), 'ctxrestore':(76,80,0,2920,0),
+        'ctxurgent':(77,88,8,2547,5),
+    }
+    if case in competition:
+        mode,switches,early,priorities,request = competition[case]
+        return header + [mode,switches,early,25,16,32,42,priorities,request,early,96,0xffffffff,5,108]
     chain = {
         'ctxchain':(69,25,2510,0,96), 'ctxchainrekey':(70,29,2910,0,96),
         'ctxchainleaf':(71,25,1616,8,88), 'ctxchainmid':(72,25,2510,8,88),
@@ -297,6 +305,42 @@ class ThreadContext(unittest.TestCase):
                 verify_events(tail,round_events(head)*8)
             with self.assertRaises(ValueError):
                 verify_events(head,round_events(tail)*8)
+
+    def test_receiver_preemption_order(self):
+        from trace_ipc import round_events, verify_events
+        from xnu_context import CONTENTION
+        from itertools import permutations
+        for case in CONTENTION:
+            events = round_events(case)*8
+            verify_events(case,events)
+            stats = record(case,19200000)
+            self.assertEqual(events.count('Switch_context'),stats[12])
+            self.assertEqual(events.count('thread_block_reason'),stats[13])
+            self.assertEqual(events.count('ipc_mqueue_post'),stats[21])
+            self.assertEqual(events.count('ipc_port_release_send'),stats[21])
+            self.assertEqual(events.count('competitor_entry'),8)
+            self.assertEqual(events.index('competitor_entry') < events.index('chain_receive'),bool(stats[20]))
+            # Preserve counts, but run D on the wrong side of the first receive.
+            broken = events.copy()
+            i,j = broken.index('chain_receive'),broken.index('competitor_entry')
+            broken[i],broken[j] = broken[j],broken[i]
+            with self.assertRaises(ValueError):
+                verify_events(case,broken)
+        for expected,wrong in permutations(CONTENTION,2):
+            with self.assertRaises(ValueError):
+                verify_events(expected,round_events(wrong)*8)
+
+    def test_urgent_preemption_path(self):
+        from trace_ipc import round_events, verify_events
+        events = round_events('ctxurgent')*8
+        for name in ('sched_traditional_processor_csw_check','thread_preempted_in_kernel',
+                     'ast_taken_kernel','contention_pick','Switch_context','contention_finish'):
+            broken = events.copy()
+            broken.remove(name)
+            with self.assertRaises(ValueError):
+                verify_events('ctxurgent',broken)
+        with self.assertRaises(ValueError):
+            verify_events('ctxinvert',events)
 
     def test_two_port_dependency_evidence(self):
         from trace_ipc import round_events, verify_events

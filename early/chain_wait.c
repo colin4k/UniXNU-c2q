@@ -1,7 +1,7 @@
 // B waits for C on P1. C waits for A on P2. The two send turnstiles stay
 // attached to distinct ports, even when a timeout breaks the dependency.
 static struct waitq *chain_ports[3];
-static unsigned chain_peak, chain_remaining, chain_detaches, chain_hops;
+static unsigned chain_priority, chain_remaining, chain_detaches, chain_hops;
 static unsigned chain_samples;
 
 static boolean_t chain_policy(thread_t t)
@@ -13,6 +13,8 @@ static boolean_t chain_policy(thread_t t)
     int push = thread_get_inheritor_turnstile_base_priority(t);
     t->user_promotion_basepri = MIN(push,MAXPRI_USER);
     t->base_pri = MAX(base,t->user_promotion_basepri);
+    // Control: keep both XNU heaps intact but ignore the boost on A only.
+    if (chain_mode == CHAIN_MASKED && t == &slots[0].thread) t->base_pri = base;
     applying_chain_policy = true;
     thread_recompute_sched_pri(t,SETPRI_DEFAULT);
     applying_chain_policy = false;
@@ -65,7 +67,8 @@ static void chain_check(int leaf, int middle)
     thread_t a = &slots[0].thread, c = &slots[2].thread;
     check(!active && port_ts.ts_priority == leaf && relay_ts.ts_priority == middle);
     check(c->user_promotion_basepri == leaf && c->base_pri == middle && c->sched_pri == middle);
-    check(a->user_promotion_basepri == middle && a->base_pri == middle && a->sched_pri == middle);
+    int effective = chain_mode == CHAIN_MASKED ? 10 : middle;
+    check(a->user_promotion_basepri == middle && a->base_pri == effective && a->sched_pri == effective);
     check(thread_get_inheritor_turnstile_base_priority(c) == leaf);
     check(thread_get_inheritor_turnstile_base_priority(a) == middle);
     identity();
@@ -91,23 +94,25 @@ static void chain_start(void)
         waitq_unlock(&ts->ts_waitq);
     }
     chain_attach(&relay_ts,a);
-    check(a->sched_pri == 16);
+    check(a->sched_pri == (chain_mode == CHAIN_MASKED ? 10 : 16));
     chain_attach(&port_ts,c);
     chain_check(25,25);
-    if (chain_mode == CHAIN_REKEY) {
+    if (chain_mode == CHAIN_REKEY || chain_mode == CHAIN_DROP || chain_mode == CHAIN_RESTORE) {
         lock_waiter(b);
         b->sched_pri = b->base_pri = 12;
         unlock_waiter(b);
         chain_propagate(b);
         chain_check(12,16); // C's own base limits the downward change
+    }
+    if (chain_mode == CHAIN_REKEY || chain_mode == CHAIN_RESTORE) {
         lock_waiter(b);
         b->sched_pri = b->base_pri = 29;
         unlock_waiter(b);
         chain_propagate(b);
         chain_check(29,29);
     }
-    if (!chain_peak) chain_peak = a->sched_pri;
-    check(a->sched_pri == chain_peak);
+    if (!chain_priority) chain_priority = c->sched_pri;
+    check(c->sched_pri == chain_priority);
 }
 
 static void chain_detach(unsigned id)
@@ -130,7 +135,7 @@ static void chain_detach(unsigned id)
         if (id == 1) {
             check(c->base_pri == 16 && a->sched_pri == 16 && relay_ts.ts_priority == 16);
         } else {
-            check(a->sched_pri == 10 && c->base_pri == chain_peak && port_ts.ts_priority == chain_peak);
+            check(a->sched_pri == 10 && c->base_pri == chain_priority && port_ts.ts_priority == (chain_mode == CHAIN_DROP ? 12 : chain_priority));
         }
         unsigned observed = 100*c->base_pri + a->base_pri;
         if (!chain_remaining) chain_remaining = observed;
@@ -203,11 +208,12 @@ static thread_t chain_event(enum port_action op, struct waitq *q, thread_t t)
 
 static void chain_dispatch(thread_t self)
 {
-    unsigned step = switches%9;
+    unsigned step = pair_step();
     if (step == 1 || step == 2) {
         pair_send(self,CHAIN_SEND_COUNT,chain_event);
     } else if (step == 3) {
         chain_start();
+        if (contention()) contend();
         if (pair_timeout) {
             pair_expire();
             chain_detach(pair_timeout);
@@ -218,6 +224,7 @@ static void chain_dispatch(thread_t self)
     } else {
         check(step == 6 && !active && !reserved && !chain_ports[1] && !chain_ports[2]);
         check(slots[2].thread.sched_pri == 16 && self->sched_pri == 10);
+        if (contention()) contention_finish();
         ipc_call(3,true,CHAIN_SEND_COUNT,false,chain_event,&ipc_clock);
         ++chain_samples;
         resume_for_exit(self);
@@ -227,8 +234,11 @@ static void chain_dispatch(thread_t self)
 static void chain_report(uint64_t *report)
 {
     check(chain_samples == 8 && chain_detaches == 16);
-    check(chain_hops == (chain_mode == CHAIN_REKEY ? 40 : pair_timeout == 1 ? 16 : 8));
+    unsigned hops = chain_mode == CHAIN_REKEY || chain_mode == CHAIN_RESTORE ? 40 :
+                    chain_mode == CHAIN_DROP ? 24 : pair_timeout == 1 ? 16 : 8;
+    check(chain_hops == hops);
     check(report[0] == pair_boosts && report[1] == 16 && report[2] == expirations);
-    results[18] = chain_peak;
+    results[18] = chain_priority;
     results[19] = chain_remaining;
+    if (contention()) contention_report();
 }

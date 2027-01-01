@@ -247,7 +247,7 @@ static thread_t dual_event(enum port_action op, struct waitq *q, thread_t t)
 
 static void dual_dispatch(thread_t self)
 {
-    unsigned step = switches%9;
+    unsigned step = pair_step();
     const unsigned ticket = DUAL_SEND_COUNT;
     if (step == 1 || step == 2) {
         pair_send(self,ticket,dual_event);

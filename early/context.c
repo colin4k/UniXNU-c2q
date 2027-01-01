@@ -27,8 +27,13 @@ _Static_assert(CTX_FAULT-CTX_VMBOOT == VM_FAULT_SETUP, "VM stage dispatch");
 static enum scenario scenario;
 enum { IPC_VARIANTS = CTX_SND_TIE_LOSE - CTX_RCV_EARLY + 1, DUAL_VARIANTS = 6 };
 static bool ipc_irq;
-enum chain_case { NO_CHAIN, CHAIN_NORMAL, CHAIN_REKEY, CHAIN_LEAF, CHAIN_MIDDLE };
+enum chain_case { NO_CHAIN, CHAIN_NORMAL, CHAIN_REKEY, CHAIN_LEAF, CHAIN_MIDDLE,
+                  CHAIN_MASKED, CHAIN_INHERIT, CHAIN_DROP, CHAIN_RESTORE, CHAIN_URGENT };
 static enum chain_case chain_mode;
+static bool contention(void) { return chain_mode >= CHAIN_MASKED; }
+static thread_t contention_pick(thread_t, ast_t);
+static unsigned extra_switches;
+static bool suspended_receiver;
 static unsigned dual_high, pair_timeout, pair_resumes, pair_boosts, pair_restores;
 static bool two_senders(void) { return dual_high || chain_mode; }
 static void chain_report(uint64_t *);
@@ -37,7 +42,7 @@ static void dual_report(void);
 static unsigned ipc_irqs, ipc_eois;
 static void port_irq_complete(const uint64_t *);
 void port_timer_irq(uint64_t, const uint64_t *);
-static struct slot slots[3];
+static struct slot slots[4];
 static unsigned nthreads;
 static thread_t previous;
 #define READY_QUEUE (test_proc.runq)
@@ -79,6 +84,8 @@ static uint64_t dispatches = 1; // one-based thread IDs, starting at A
 static cpu_data_t *local_cpu;
 static unsigned active, visits[3], switches, preemptions, owners, returns, finished;
 static uint64_t rate;
+// Keep the worker lifecycle independent of extra visits to the CPU competitor.
+static unsigned pair_step(void) { return (switches-extra_switches)%9; }
 
 static unsigned reasons, deferred;
 extern thread_t Switch_context(thread_t, thread_continue_t, thread_t);
@@ -216,7 +223,7 @@ thread_t ctx_init(uint64_t hz, unsigned which)
     rate = hz;
     unsigned base = CTX_SND_TIE_LOSE + IPC_VARIANTS + 1;
     unsigned chain_base = base + DUAL_VARIANTS;
-    check(which < chain_base+CHAIN_MIDDLE);
+    check(which < chain_base+CHAIN_URGENT);
     if (which >= chain_base) {
         chain_mode = which-chain_base+1;
         pair_timeout = chain_mode == CHAIN_LEAF ? 1 : chain_mode == CHAIN_MIDDLE ? 2 : 0;
@@ -263,10 +270,12 @@ void ctx_sample(thread_t last, uint64_t *regs, unsigned depth)
     identity();
     struct slot *s = &slots[active];
     check(last == previous);
-    if (kernel_workers() && last && last != &slots[0].thread) {
+    if (last == &slots[3].thread) {
+        check(contention() && !active && pair_step() == 6 && last->state == TH_WAIT);
+    } else if (kernel_workers() && last && last != &slots[0].thread) {
         unsigned index = last == &slots[1].thread ? 1 : 2;
         check(last == &slots[index].thread);
-        if (two_senders() && switches%9 >= 2 && switches%9 <= 6) {
+        if (two_senders() && pair_step() >= 2 && pair_step() <= 6) {
             check(last->active && last->state == TH_WAIT);
         } else if (!two_senders() && blocking_ipc() && switches%5 == 2) {
             check(index == 1 && last->state == port_wait_state() && last->active);
@@ -275,9 +284,9 @@ void ctx_sample(thread_t last, uint64_t *regs, unsigned depth)
         }
     }
     if (kernel_workers() && active) {
-        bool resumed = two_senders() ? switches%9 >= 7 : blocking_ipc() && switches%5 == 4;
+        bool resumed = two_senders() ? pair_step() >= 7 : blocking_ipc() && switches%5 == 4;
         if (resumed) {
-            check(active == (two_senders() ? switches%9-6 : 2));
+            check(active == (two_senders() ? pair_step()-6 : 2));
             check(current_thread()->active && current_thread()->state == TH_RUN);
         } else {
             kthread_call(WORKER_RUNNING,current_thread(),active,0);
@@ -337,7 +346,7 @@ static void priority_event(thread_t old)
 unsigned ctx_complete(void)
 {
     if (scenario >= CTX_PAGES && !dynamic_stack()) return true;
-    if (two_senders()) return switches == 72;
+    if (two_senders()) return switches-extra_switches == 72;
     if (pool_case()) return switches == (blocking_ipc() ? 40 : 24);
     if (wait_case()) return switches == (scenario == CTX_EVENT ? 4 : 5);
     return switches == (scenario == CTX_PRIORITY ? 7 : scenario == CTX_FIFO ? 60 : 64);
@@ -351,10 +360,14 @@ static thread_t publish_switch(thread_t old, thread_t next, unsigned from_irq)
     unsigned i = 0;
     while (i < nthreads && next != &slots[i].thread) ++i;
     check(i < nthreads);
-    if (two_senders()) {
+    if (contention() && (i == 3 || (active == 3 && suspended_receiver))) {
+        ++extra_switches;
+        check(pair_step() == (suspended_receiver ? 3 : 5));
+        check(i == 3 ? active == (suspended_receiver ? 0 : 1) : i == 0);
+    } else if (two_senders()) {
         unsigned first = chain_mode ? 2 : dual_first();
         const unsigned order[] = {0,1,2,0,first,3-first,0,1,2};
-        check(i == order[switches%9]);
+        check(i == order[pair_step()]);
     } else if (blocking_ipc()) {
         static const unsigned order[] = {0,1,2,1,2};
         check(i == order[switches%5]);
@@ -558,9 +571,14 @@ wait_result_t thread_block_reason(thread_continue_t cont, void *param, ast_t rea
 {
     thread_t old = current_thread();
     check(!cont && !param && old->state == TH_RUN && ast_peek(AST_PREEMPTION)==AST_NONE);
-    check(reason == (AST_URGENT | AST_PREEMPT | (active && scenario != CTX_SLICE ? 0 : AST_QUANTUM)));
-    reasons = (reasons << 4) | reason;
-    thread_t next = ctx_next(1);
+    thread_t next;
+    if (contention()) {
+        next = contention_pick(old,reason);
+    } else {
+        check(reason == (AST_URGENT | AST_PREEMPT | (active && scenario != CTX_SLICE ? 0 : AST_QUANTUM)));
+        reasons = (reasons << 4) | reason;
+        next = ctx_next(1);
+    }
     thread_t last = Switch_context(old, NULL, next);
     check(last == previous && current_thread() == old);
     return THREAD_AWAKENED;
@@ -704,7 +722,7 @@ void ctx_report(void)
 {
     identity();
     audit_ready();
-    check(!active && visits[0]+visits[1]+visits[2]+pair_resumes == switches+1);
+    check(!active && visits[0]+visits[1]+visits[2]+pair_resumes+extra_switches == switches+1);
     if (scenario == CTX_PRIORITY) {
         check(slots[1].thread.state == TH_WAIT && slots[2].thread.state == TH_WAIT);
     }
