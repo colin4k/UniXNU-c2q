@@ -42,8 +42,19 @@ def check(banks, placements):
 
 
 if __name__ == '__main__':
-    data = json.loads(Path(sys.argv[1]).read_text())
-    result = check(data['banks'], data['placements'])
+    def unique(pairs):
+        data = {}
+        for key, value in pairs:
+            if key in data:
+                raise ValueError('Duplicate key')
+            data[key] = value
+        return data
+    try:
+        data = json.loads(Path(sys.argv[1]).read_text(), object_pairs_hook=unique)
+        result = check(data['banks'], data['placements'])
+    except Exception:
+        print('invalid_input', file=sys.stderr)
+        sys.exit(1)
     print(json.dumps(result, indent=2))
     if result['unresolved']:
         sys.exit(2)
