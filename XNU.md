@@ -20,7 +20,7 @@ python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --conte
 
 ### 构建记录与重建
 
-sources、cold、smp、early、efi 五个阶段各在 out/manifest/<stage>.json 写一份记录，保存有效选项、输入和输出的 SHA-256。构建阶段先作废旧记录并核对上游，编译与既有校验通过、输入未变且本次输出集合完全匹配后才发布；中断或失败不留下有效记录。旧的 out/ 目录没有这些记录，升级后第一次运行会要求重建一次。
+sources、cold、smp、early、efi 五个阶段各在 out/manifest/<stage>.json 写一份记录，保存有效选项、输入和输出的 SHA-256。构建阶段先作废旧记录并核对上游，编译与既有校验通过、输入未变且本次输出集合完全匹配后才发布；发布前还会按本轮选项重新核对上游记录，上游失效时先列出 sources 重建命令再列出本阶段命令。重复或非法的输出路径、记录文件的读写异常都按构建拒绝处理，不写出本机路径；中断或失败不留下有效记录。通过 diagnostic_sources.py 校验归档后构建时，sources 记录标为 archive；直接运行 upstream_check.py 时，只有两棵源码树的字节与 out/upstream 中 SHA-256 匹配的归档一致才标 archive，否则保守标为 vendored。旧的 out/ 目录没有这些记录，升级后第一次运行会要求重建一次。
 
 运行 qemu_check.py、xnu_smp.py 或 trace_ipc.py 时，先按所选镜像的依赖链核对记录，再启动任何 QEMU、nm 或 dumpdtb 进程。错误首行区分 `Stale build products. Build stopped.` 与 `Stale build products. QEMU was not started.`；每行列出阶段、仓库相对路径和原因（missing、changed、changed during build、requires 等），最后按 sources、cold、smp、early、efi 的顺序去重列出最小重建命令。命令均在仓库根执行；选择多个 cold 层时取最高一层，`--context` 已包含 SMP 构建，因此不会再单列 SMP 命令。修改 early/ 或导入闭包中的任一模块会使依赖它的阶段失效，需要按提示重建。
 

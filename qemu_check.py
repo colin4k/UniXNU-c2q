@@ -269,22 +269,22 @@ def build_parser():
 def run(args):
     items = scenarios(args)
     todo = targets(items)
-    try:
-        smp_images = []
-        if args.context:
-            import xnu_smp
-            smp_images = xnu_smp.images()
-            todo = smp_images + [target for target in todo if target not in smp_images]
-        build_manifest.require(todo)
-        if args.context:
-            import xnu_smp
-            xnu_smp.run()
-        for item in items:
-            boot(**item)
-    except build_manifest.StaleBuild as exc:
-        print(exc,file=sys.stderr)
-        sys.exit(1)
+    smp_images = []
+    if args.context:
+        import xnu_smp
+        smp_images = xnu_smp.images()
+        todo = smp_images + [target for target in todo if target not in smp_images]
+    build_manifest.require(todo)
+    if args.context:
+        import xnu_smp
+        xnu_smp.run()
+    for item in items:
+        boot(**item)
 
 
 if __name__ == '__main__':
-    run(build_parser().parse_args())
+    try:
+        run(build_parser().parse_args())
+    except build_manifest.StaleBuild as exc:
+        print(exc,file=sys.stderr)
+        sys.exit(1)

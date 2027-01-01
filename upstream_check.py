@@ -6,6 +6,7 @@ from adt_check import verify_adt
 import build_manifest
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from build_board import verify, SHA
@@ -14,17 +15,84 @@ ROOT = Path(__file__).resolve().parent
 OUT = ROOT/'out/integration'
 
 
-def source_kind(upstream, soc):
-    """Tell verified archives from a directly supplied source tree.
+def _stream_digest(handle):
+    digest = hashlib.sha256()
+    for block in iter(lambda: handle.read(1 << 20), b''):
+        digest.update(block)
+    return digest.hexdigest()
 
-    diagnostic_sources.py extracts verified archives into a private temporary
-    directory under out/upstream and passes both trees from that directory.
+
+def _tree_digests(root):
+    base = Path(root)
+    records = {}
+    for path in sorted(base.rglob('*')):
+        if path.is_file():
+            with open(path, 'rb') as handle:
+                records[path.relative_to(base).as_posix()] = _stream_digest(handle)
+    return records
+
+
+def _archive_digests(archive, folder):
+    """Map source-tree paths to digests for files extracted from one archive."""
+    top, _, sub = folder.partition('/')
+    records = {}
+    with tarfile.open(archive, 'r:gz') as bundle:
+        for member in bundle:
+            if not member.isfile():
+                continue
+            if '/' not in member.name:
+                raise ValueError('Unexpected archive member')
+            name = member.name.split('/', 1)[1]
+            parts = name.split('/')
+            if name.startswith('/') or any(part in ('', '.', '..') for part in parts):
+                raise ValueError('Unexpected archive member')
+            rel = sub + '/' + name if sub else name
+            handle = bundle.extractfile(member)
+            records[rel] = _stream_digest(handle)
+    return top, records
+
+
+def source_kind(upstream, soc):
+    """Return 'archive' only when both trees match the verified pinned archives.
+
+    diagnostic_sources.py verifies and extracts the archives listed in
+    diagnostic-sources.json.  A tree passed directly has no such evidence
+    unless its bytes equal those archives and every archive still matches its
+    pinned SHA-256; otherwise it is conservatively marked as vendored source.
     """
-    cache = (ROOT/'out/upstream').resolve()
-    parent = upstream.parent
-    if parent == soc.parent and parent.parent == cache and parent != cache:
-        return 'archive'
-    return 'vendored'
+    cache = ROOT/'out/upstream'
+    try:
+        specs = json.loads((ROOT/'diagnostic-sources.json').read_text())
+    except (OSError, ValueError):
+        return 'vendored'
+    if not isinstance(specs, list) or not specs:
+        return 'vendored'
+    roots = {upstream.name: upstream, soc.name: soc}
+    if len(roots) != 2:
+        return 'vendored'
+    expected = {name: {} for name in roots}
+    try:
+        for item in specs:
+            folder = item['folder']
+            archive = cache/(item['repo'].split('/')[-1]+'.tgz')
+            with open(archive, 'rb') as handle:
+                if _stream_digest(handle) != item['sha256']:
+                    return 'vendored'
+            top, records = _archive_digests(archive, folder)
+            if top not in roots:
+                return 'vendored'
+            expected[top].update(records)
+    except (OSError, KeyError, TypeError, tarfile.TarError, ValueError):
+        return 'vendored'
+    if not all(expected.values()):
+        return 'vendored'
+    try:
+        for name, root in roots.items():
+            if _tree_digests(root) != expected[name]:
+                return 'vendored'
+    except (OSError, ValueError):
+        return 'vendored'
+    return 'archive'
 
 
 def integrate(upstream, soc, xnu=False, entry=False):

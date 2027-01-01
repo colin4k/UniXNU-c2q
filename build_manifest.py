@@ -7,7 +7,6 @@ checks passed; run entry points call require() before starting any process.
 
 Only the standard library is used so the module works on Python 3.10 and 3.12.
 """
-import argparse
 import hashlib
 import json
 import os
@@ -135,57 +134,106 @@ def _kind(stage, path):
     return 'image'
 
 
-def _files_under(root, folder):
-    base = root / folder
-    if not base.is_dir():
-        return []
-    return sorted(path.relative_to(root).as_posix() for path in base.rglob('*') if path.is_file())
+class _Scan:
+    """Per-operation cache; a fresh instance is created for every public call."""
+
+    def __init__(self, root):
+        self.root = root
+        self._early = None
+        self._sources = None
+        self._inputs = {}
+        self._deps = {}
+        self._digests = {}
+
+    def early(self):
+        if self._early is None:
+            base = self.root / 'early'
+            if not base.is_dir():
+                self._early = ()
+            else:
+                self._early = tuple(sorted(
+                    path.relative_to(self.root).as_posix() for path in base.rglob('*')
+                    if path.is_file() and path.suffix in EARLY_SUFFIXES
+                    and '__pycache__' not in path.parts))
+        return self._early
+
+    def sources(self):
+        if self._sources is None:
+            names = set(SOURCE_ROOT_FILES)
+            names.update(name for name in SOURCE_OPTIONAL_FILES
+                         if (self.root / name).is_file())
+            for folder in SOURCE_DIRS + SOURCE_OPTIONAL_DIRS:
+                base = self.root / folder
+                if base.is_dir():
+                    names.update(path.relative_to(self.root).as_posix()
+                                 for path in base.rglob('*') if path.is_file())
+            self._sources = tuple(sorted(names))
+        return self._sources
+
+    def stage_inputs(self, stage, mode=None):
+        key = (stage, mode)
+        if key not in self._inputs:
+            names = set(self.early())
+            if stage == 'sources':
+                names.update(self.sources())
+                names.update(module_files(Q_MODULES))
+            elif stage == 'cold':
+                names.update(module_files(P_MODULES))
+                names.add(ADT)
+                names.update(O2)
+            elif stage == 'smp':
+                names.update(module_files(P_MODULES))
+                names.update(O2)
+            elif stage == 'early':
+                if mode in ('upstream', 'xnu'):
+                    names.add(ADT)
+                if mode == 'xnu':
+                    names.add(OBJECTS + 'bcopy.o')
+                    names.add('xnu_objects.py')
+            else:
+                names = set(EFI_INPUTS)
+            self._inputs[key] = tuple(sorted(names))
+        return self._inputs[key]
+
+    def dependencies(self, target):
+        if target not in self._deps:
+            stage = TARGET_STAGE[target]
+            mode = None
+            if stage == 'early':
+                mode = 'xnu' if target == EARLY_XNU else \
+                    'upstream' if target == EARLY_UPSTREAM else 'none'
+            self._deps[target] = frozenset(self.stage_inputs(stage, mode))
+        return self._deps[target]
+
+    def digest(self, rel):
+        if rel not in self._digests:
+            try:
+                self._digests[rel] = ('ok', _hash_path(self.root / rel))
+            except FileNotFoundError:
+                self._digests[rel] = ('missing', None)
+            except OSError:
+                self._digests[rel] = ('unreadable', None)
+        return self._digests[rel]
 
 
 def source_files(root):
     """Repository inputs of the sources stage: specifications, board files and closure."""
-    names = set(SOURCE_ROOT_FILES)
-    names.update(name for name in SOURCE_OPTIONAL_FILES if (root / name).is_file())
-    for folder in SOURCE_DIRS + SOURCE_OPTIONAL_DIRS:
-        names.update(_files_under(root, folder))
-    return sorted(names)
+    return sorted(_Scan(root).sources())
 
 
 def early_files(root):
     """early/ sources with a registered suffix; bytecode and caches are ignored."""
-    base = root / 'early'
-    if not base.is_dir():
-        return []
-    return sorted(path.relative_to(root).as_posix() for path in base.rglob('*')
-                  if path.is_file() and path.suffix in EARLY_SUFFIXES
-                  and '__pycache__' not in path.parts)
+    return sorted(_Scan(root).early())
 
 
 def module_files(modules):
     return sorted(name + '.py' for name in modules)
 
 
-def source_inputs(root):
-    return sorted(set(source_files(root)) | set(module_files(Q_MODULES)) |
-                  set(early_files(root)))
-
-
-def expected_inputs(stage, options, root=ROOT):
-    if stage == 'sources':
-        return source_inputs(root)
-    if stage == 'cold':
-        return sorted(set(module_files(P_MODULES)) | set(early_files(root)) | {ADT} | set(O2))
-    if stage == 'smp':
-        return sorted(set(module_files(P_MODULES)) | set(early_files(root)) | set(O2))
-    if stage == 'early':
-        names = set(early_files(root))
-        if options['mode'] in ('upstream', 'xnu'):
-            names.add(ADT)
-        if options['mode'] == 'xnu':
-            names.add(OBJECTS + 'bcopy.o')
-            names.add('xnu_objects.py')
-        return sorted(names)
-    return sorted(EFI_INPUTS)
+def expected_inputs(stage, options, root=ROOT, session=None):
+    session = session or _Scan(root)
+    mode = options.get('mode') if stage == 'early' else None
+    return sorted(session.stage_inputs(stage, mode))
 
 
 def expected_outputs(stage, options):
@@ -234,34 +282,6 @@ def _target_stage_table():
 
 
 TARGET_STAGE = _target_stage_table()
-
-
-def _early_inputs(root, mode):
-    names = set(early_files(root))
-    if mode in ('upstream', 'xnu'):
-        names.add(ADT)
-    if mode == 'xnu':
-        names.add(OBJECTS + 'bcopy.o')
-        names.add('xnu_objects.py')
-    return names
-
-
-def target_dependencies(target, root=ROOT):
-    """Inputs whose content affects one stage output."""
-    stage = TARGET_STAGE[target]
-    if stage == 'sources':
-        return set(source_inputs(root))
-    if stage == 'cold':
-        return set(module_files(P_MODULES)) | set(early_files(root)) | {ADT} | set(O2)
-    if stage == 'smp':
-        return set(module_files(P_MODULES)) | set(early_files(root)) | set(O2)
-    if stage == 'early':
-        if target == EARLY_XNU:
-            return _early_inputs(root, 'xnu')
-        if target == EARLY_UPSTREAM:
-            return _early_inputs(root, 'upstream')
-        return _early_inputs(root, 'none')
-    return set(EFI_INPUTS)
 
 
 def _token(value):
@@ -348,14 +368,35 @@ def normalize_options(stage, options, promote=False):
     return {}
 
 
-def _disk_hash(stage, rel, root, problems):
-    path = root / rel
+def _validated_options(stage, rel, raw, problems):
+    if not isinstance(raw, dict):
+        problems.append((stage, rel, 'invalid value options'))
+        return None
+    keys = set(raw)
+    expected = set(OPTION_KEYS[stage])
+    if expected - keys:
+        problems.append((stage, rel, 'missing key options'))
+        return None
+    if keys - expected:
+        problems.append((stage, rel, 'unexpected key options'))
+        return None
     try:
-        digest = _hash_path(path)
-    except FileNotFoundError:
+        normalized = normalize_options(stage, raw)
+    except ValueError:
+        problems.append((stage, rel, 'invalid value options'))
+        return None
+    if normalized != raw:
+        problems.append((stage, rel, 'invalid value options'))
+        return None
+    return normalized
+
+
+def _disk_hash(stage, rel, session, problems):
+    status, digest = session.digest(rel)
+    if status == 'missing':
         problems.append((stage, rel, 'missing'))
         return None
-    except OSError:
+    if status == 'unreadable':
         problems.append((stage, rel, 'unreadable'))
         return None
     return digest
@@ -373,10 +414,6 @@ def _record_rel(stage):
     return MANIFEST_DIR + '/' + stage + '.json'
 
 
-def _pending_rel(stage):
-    return MANIFEST_DIR + '/' + stage + '.pending.json'
-
-
 def _load_json(path, problems, stage, rel):
     try:
         raw = path.read_bytes()
@@ -388,7 +425,7 @@ def _load_json(path, problems, stage, rel):
         return None
     try:
         data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_pairs)
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         problems.append((stage, rel, 'invalid manifest'))
         return None
     if not isinstance(data, dict):
@@ -440,32 +477,15 @@ def _check_mapping(stage, rel, field, mapping, problems):
     return True
 
 
-def _load_record(stage, root, problems):
+def _load_record(stage, session, problems):
     rel = _record_rel(stage)
-    data = _load_json(root / rel, problems, stage, rel)
+    data = _load_json(session.root / rel, problems, stage, rel)
     if data is None:
         return None
     if not _check_common_fields(stage, rel, data, TOP_KEYS, problems):
         return None
-    options = data['options']
-    if not isinstance(options, dict):
-        problems.append((stage, rel, 'invalid value options'))
-        return None
-    keys = set(options)
-    expected_keys = set(OPTION_KEYS[stage])
-    if expected_keys - keys:
-        problems.append((stage, rel, 'missing key options'))
-        return None
-    if keys - expected_keys:
-        problems.append((stage, rel, 'unexpected key options'))
-        return None
-    try:
-        normalized = normalize_options(stage, options)
-    except ValueError:
-        problems.append((stage, rel, 'invalid value options'))
-        return None
-    if normalized != options:
-        problems.append((stage, rel, 'invalid value options'))
+    options = _validated_options(stage, rel, data['options'], problems)
+    if options is None:
         return None
     inputs = data['inputs']
     outputs = data['outputs']
@@ -473,7 +493,7 @@ def _load_record(stage, root, problems):
         return None
     if not _check_mapping(stage, rel, 'outputs', outputs, problems):
         return None
-    want_in = set(expected_inputs(stage, options, root))
+    want_in = set(expected_inputs(stage, options, session.root, session))
     want_out = set(expected_outputs(stage, options))
     got_in = set(inputs)
     got_out = set(outputs)
@@ -650,7 +670,7 @@ def _sorted_problems(problems):
                   key=lambda item: (STAGE_ORDER[item[0]], item[1], item[2]))
 
 
-def _check_sources(selection, root, problems, needed_outputs):
+def _check_sources(selection, session, problems, needed_outputs):
     """Validate the sources record for the requested targets.
 
     Returns a dict describing whether sources outputs are usable and which
@@ -658,7 +678,7 @@ def _check_sources(selection, root, problems, needed_outputs):
     """
     state = {'usable': False, 'record': None, 'output_bad': set(), 'inputs_stale': False,
              'capability': False}
-    record = _load_record('sources', root, problems)
+    record = _load_record('sources', session, problems)
     if record is None:
         return state
     state['record'] = record
@@ -673,7 +693,7 @@ def _check_sources(selection, root, problems, needed_outputs):
                              'requires %s (found %s)' % (flag, _found_flag(options))))
             state['capability'] = True
     for rel in sorted(record['inputs']):
-        digest = _disk_hash('sources', rel, root, problems)
+        digest = _disk_hash('sources', rel, session, problems)
         if digest is None:
             state['inputs_stale'] = True
         elif digest != record['inputs'][rel]:
@@ -683,7 +703,7 @@ def _check_sources(selection, root, problems, needed_outputs):
     for rel in sorted(needed_outputs):
         if rel not in record['outputs']:
             continue
-        digest = _disk_hash('sources', rel, root, problems)
+        digest = _disk_hash('sources', rel, session, problems)
         if digest is None:
             state['output_bad'].add(rel)
         elif digest != record['outputs'][rel]:
@@ -701,9 +721,10 @@ def require(targets):
         return {}
     problems = []
     flags = set()
+    session = _Scan(root)
     by_stage = {stage: [t for t in selection if TARGET_STAGE[t] == stage]
                 for stage in STAGES}
-    deps = {target: target_dependencies(target, root) for target in selection}
+    deps = {target: session.dependencies(target) for target in selection}
     source_needed = set()
     for target in selection:
         for path in deps[target]:
@@ -713,14 +734,14 @@ def require(targets):
     sources_required = bool(by_stage['sources'] or source_needed)
     state = {'usable': False, 'output_bad': set(), 'inputs_stale': False, 'capability': False}
     if sources_required:
-        state = _check_sources(selection, root, problems, sorted(source_needed))
+        state = _check_sources(selection, session, problems, sorted(source_needed))
     for stage in STAGES:
         if stage == 'sources':
             continue
         targets = by_stage[stage]
         if not targets:
             continue
-        record = _load_record(stage, root, problems)
+        record = _load_record(stage, session, problems)
         stage_deps = {path for target in targets for path in deps[target]}
         source_deps = sorted(path for path in stage_deps
                              if TARGET_STAGE.get(path) == 'sources')
@@ -735,12 +756,12 @@ def require(targets):
         for target in targets:
             if target not in record['outputs']:
                 continue
-            digest = _disk_hash(stage, target, root, problems)
+            digest = _disk_hash(stage, target, session, problems)
             if digest is not None and digest != record['outputs'][target]:
                 problems.append((stage, target, 'changed (recorded %s, found %s)' %
                                  (_short(record['outputs'][target]), _short(digest))))
         for path in sorted(stage_deps & set(record['inputs'])):
-            digest = _disk_hash(stage, path, root, problems)
+            digest = _disk_hash(stage, path, session, problems)
             if digest is not None and digest != record['inputs'][path]:
                 problems.append((stage, path, 'changed (recorded %s, found %s)' %
                                  (_short(record['inputs'][path]), _short(digest))))
@@ -768,16 +789,18 @@ def require(targets):
     raise StaleBuild(RUN_HEADER, ordered, _commands(flags, selection))
 
 
-def _check_producer(selection, root, problems):
+def _check_producer(selection, session, problems):
     """Check only the upstream sources record for a stage that is about to build."""
+    if not selection:
+        return set()
     needed = set()
     for target in selection:
-        for path in target_dependencies(target, root):
+        for path in session.dependencies(target):
             if TARGET_STAGE.get(path) == 'sources':
                 needed.add(path)
     if not needed:
         return set()
-    state = _check_sources(selection, root, problems, sorted(needed))
+    state = _check_sources(selection, session, problems, sorted(needed))
     fallback = not state['usable'] or state['inputs_stale']
     flags = set()
     if not state['usable'] or state['inputs_stale'] or state['output_bad'] or state['capability']:
@@ -798,20 +821,28 @@ def begin(stage, options):
     """Invalidate the stage record, verify upstream products and snapshot inputs."""
     _check_stage(stage)
     root = ROOT
+    session = _Scan(root)
     normalized = normalize_options(stage, options, promote=True)
     manifest_dir = root / MANIFEST_DIR
-    manifest_dir.mkdir(parents=True, exist_ok=True)
-    for name in (stage + '.json', stage + '.pending.json'):
-        try:
-            (manifest_dir / name).unlink()
-        except FileNotFoundError:
-            pass
+    record_rel = _record_rel(stage)
     selection = expected_outputs(stage, normalized)
     problems = []
-    flags = _check_producer(selection, root, problems)
+    try:
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        problems.append((stage, record_rel, 'unreadable'))
+    else:
+        for name in (stage + '.json', stage + '.pending.json'):
+            try:
+                (manifest_dir / name).unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                problems.append((stage, record_rel, 'unreadable'))
+    flags = _check_producer(selection, session, problems)
     inputs = {}
-    for rel in expected_inputs(stage, normalized, root):
-        digest = _disk_hash(stage, rel, root, problems)
+    for rel in expected_inputs(stage, normalized, root, session):
+        digest = _disk_hash(stage, rel, session, problems)
         if digest is not None:
             inputs[rel] = digest
     if problems:
@@ -827,7 +858,11 @@ def begin(stage, options):
         raise StaleBuild(BUILD_HEADER, _sorted_problems(problems), _commands(flags, selection))
     pending = {'schema_version': SCHEMA_VERSION, 'stage': stage, 'options': normalized,
                'inputs': dict(sorted(inputs.items()))}
-    _write_json(manifest_dir / (stage + '.pending.json'), pending)
+    try:
+        _write_json(manifest_dir / (stage + '.pending.json'), pending)
+    except OSError:
+        raise StaleBuild(BUILD_HEADER, [(stage, record_rel, 'unreadable')],
+                         _commands(flags | {stage}, selection))
     return normalized
 
 
@@ -852,6 +887,7 @@ def finish(stage, outputs):
     """Publish the stage record after verifying stable inputs and exact outputs."""
     _check_stage(stage)
     root = ROOT
+    session = _Scan(root)
     manifest_dir = root / MANIFEST_DIR
     record_rel = _record_rel(stage)
     pending_path = manifest_dir / (stage + '.pending.json')
@@ -863,43 +899,24 @@ def finish(stage, outputs):
         if not _check_common_fields(stage, record_rel, data, PENDING_KEYS, problems):
             data = None
     if data is not None:
-        raw_options = data['options']
-        if not isinstance(raw_options, dict):
-            problems.append((stage, record_rel, 'invalid value options'))
+        options = _validated_options(stage, record_rel, data['options'], problems)
+        if options is None:
             data = None
-        else:
-            if set(OPTION_KEYS[stage]) - set(raw_options):
-                problems.append((stage, record_rel, 'missing key options'))
-                data = None
-            elif set(raw_options) - set(OPTION_KEYS[stage]):
-                problems.append((stage, record_rel, 'unexpected key options'))
-                data = None
-            else:
-                try:
-                    options = normalize_options(stage, raw_options)
-                except ValueError:
-                    problems.append((stage, record_rel, 'invalid value options'))
-                    data = None
-                else:
-                    if options != raw_options:
-                        problems.append((stage, record_rel, 'invalid value options'))
-                        data = None
     if data is not None:
         pending_inputs = data['inputs']
         if not _check_mapping(stage, record_rel, 'inputs', pending_inputs, problems):
             data = None
     if data is not None:
-        current = expected_inputs(stage, options, root)
+        current = expected_inputs(stage, options, root, session)
         current_set = set(current)
         pending_set = set(pending_inputs)
         for rel in sorted(current_set | pending_set):
             if rel in current_set:
-                try:
-                    digest = _hash_path(root / rel)
-                except FileNotFoundError:
+                status, digest = session.digest(rel)
+                if status == 'missing':
                     problems.append((stage, rel, 'missing'))
                     continue
-                except OSError:
+                if status == 'unreadable':
                     problems.append((stage, rel, 'unreadable'))
                     continue
                 if rel in pending_set:
@@ -913,12 +930,14 @@ def finish(stage, outputs):
                 problems.append((stage, rel, 'changed during build (recorded %s, found missing)' %
                                  _short(pending_inputs[rel])))
         provided = []
+        seen = set()
         invalid = False
         for item in outputs:
             name = item.as_posix() if isinstance(item, Path) else item
-            if not _valid_path(name):
+            if not _valid_path(name) or name in seen:
                 invalid = True
             else:
+                seen.add(name)
                 provided.append(name)
         if invalid:
             problems.append((stage, record_rel, 'invalid value outputs'))
@@ -930,30 +949,48 @@ def finish(stage, outputs):
             problems.append((stage, record_rel, 'unexpected key outputs'))
         recorded = {}
         for rel in sorted(want & got):
-            digest = _disk_hash(stage, rel, root, problems)
+            digest = _disk_hash(stage, rel, session, problems)
             if digest is not None:
                 recorded[rel] = digest
     selection = expected_outputs(stage, options) if options is not None else []
+    if options is not None:
+        flags |= _check_producer(selection, session, problems)
+    if not problems:
+        try:
+            pending_path.unlink()
+        except FileNotFoundError:
+            problems.append((stage, record_rel, 'missing'))
+        except OSError:
+            problems.append((stage, record_rel, 'unreadable'))
+    record = {'schema_version': SCHEMA_VERSION, 'stage': stage, 'options': options,
+              'inputs': dict(sorted(pending_inputs.items())) if data is not None else {},
+              'outputs': dict(sorted(recorded.items())) if data is not None else {}}
+    if not problems:
+        try:
+            _write_json(manifest_dir / (stage + '.json'), record)
+        except OSError:
+            problems.append((stage, record_rel, 'unreadable'))
     if problems:
         try:
             pending_path.unlink()
         except FileNotFoundError:
             pass
+        except OSError:
+            problems.append((stage, record_rel, 'unreadable'))
         for item in problems:
             flags.add(item[0])
+        if 'sources' in flags:
+            for target in selection:
+                kind = TARGET_STAGE[target]
+                if kind in ('cold', 'smp'):
+                    flags.add(kind)
+                elif kind == 'early' and target in (EARLY_UPSTREAM, EARLY_XNU):
+                    flags.add('early')
         if options is None:
             commands = [BASE_COMMANDS[stage]]
         else:
             commands = _commands(flags, selection)
         raise StaleBuild(BUILD_HEADER, _sorted_problems(problems), commands)
-    record = {'schema_version': SCHEMA_VERSION, 'stage': stage, 'options': options,
-              'inputs': dict(sorted(pending_inputs.items())),
-              'outputs': dict(sorted(recorded.items()))}
-    _write_json(manifest_dir / (stage + '.json'), record)
-    try:
-        pending_path.unlink()
-    except FileNotFoundError:
-        pass
     for rel in sorted(recorded):
         print('manifest %s %s %s %s' % (stage, _kind(stage, rel), rel, recorded[rel]))
 
