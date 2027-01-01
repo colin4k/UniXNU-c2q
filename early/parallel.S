@@ -16,7 +16,18 @@ low_compute:
     cmp xzr,xzr
     msr daifclr,#2
     isb
+#ifdef TIMESLICE
+    // x0 ticks, x1 release pointer, x2 quantum number, x3 logical job.
+    mov x8,#1
+    mrs x9,cntvct_el0
+    msr cntv_tval_el0,x0
+    msr cntv_ctl_el0,x8
+    .global timer_enabled
+timer_enabled:
+    isb
+#else
     stlr x2,[x0]
+#endif
 loop_begin:
     add x4,x4,#1
     // Split the translation blocks to exercise multiple IRQ return PCs.

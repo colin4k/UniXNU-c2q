@@ -4,7 +4,7 @@
 
 **结果**　2 核、4 核、8 核均通过。在 QEMU virt 中，每个核心都执行了固定版本 XNU 的 `machine_load_context`、`current_thread` 和 `Switch_context`。启动入口、CPU 数据存储、GICv3 配置和线程切换时机由测试程序提供。尚未运行完整 XNU 多核调度器。
 
-本文描述串行接力镜像 `smp*.elf`。另见[跨核唤醒与线程迁移](MIGRATION.md)，其中 `migrate*.elf` 使用共享页表和并发入队。[并行调度实验](PARALLEL.md) 使用第三类镜像 `parallel*.elf`，在低优先级线程计算期间触发远端抢占。构建和测试命令同时覆盖三类镜像，各 12 组。
+本文描述串行接力镜像 `smp*.elf`。另见[跨核唤醒与线程迁移](MIGRATION.md)，其中 `migrate*.elf` 使用共享页表和并发入队。[并行调度实验](PARALLEL.md) 使用第三类镜像 `parallel*.elf`，在低优先级线程计算期间触发远端抢占。第四类镜像 `timeslice*.elf` 验证[定时器抢占与跨核恢复](TIMESLICE.md)。构建和测试命令同时覆盖四类镜像，各 12 组。
 
 ## 复测
 
@@ -22,7 +22,7 @@ python3 xnu_smp.py --build --trace
 python3 -c "from xnu_smp import boot; boot(8, 'smc', 19200000, trace=True)"
 ~~~
 
-现有 `xnu_cold.py --context` 会一并生成多核镜像，`qemu_check.py --context` 会校验 36 组多核串口记录。指令轨迹是额外检查。串口记录按核心数、调用方式和计数频率保存在 `out/virt/`，例如 `smp8-smc-19200000.log`。同一组合再次运行时覆盖旧记录。生成的 ELF 只供 QEMU 使用。
+现有 `xnu_cold.py --context` 会一并生成多核镜像，`qemu_check.py --context` 会校验 48 组多核串口记录。指令轨迹是额外检查。串口记录按核心数、调用方式和计数频率保存在 `out/virt/`，例如 `smp8-smc-19200000.log`。同一组合再次运行时覆盖旧记录。生成的 ELF 只供 QEMU 使用。
 
 ## 平台差异
 

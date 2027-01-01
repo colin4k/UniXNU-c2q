@@ -30,7 +30,7 @@ static void map_shared_ram(unsigned i)
     CHECK((REG(sctlr_el1)&0x1005)==0x1005);
 }
 static uint64_t started;
-#ifndef PARALLEL
+#if !defined(PARALLEL) && !defined(TIMESLICE)
 struct gate {
     uint64_t entered, reserved, complete, winner, gap;
 } __attribute__((aligned(64)));
@@ -70,7 +70,9 @@ static void identity(unsigned i, unsigned id, unsigned working)
     CHECK(t->stack[0] == 0xabc000+tag && (REG(daif)&128));
 }
 
-#ifdef PARALLEL
+#ifdef TIMESLICE
+#include "timeslice.h"
+#elif defined(PARALLEL)
 #include "parallel.h"
 #else
 void receive_sgi(uint64_t iar)

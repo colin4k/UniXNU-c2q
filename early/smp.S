@@ -80,8 +80,12 @@ irq:
     mrs x1,spsr_el1
     stp x0,x1,[sp,#160]
     mrs x0,icc_iar1_el1
-    mov x1,sp  // Optional saved frame for the parallel probe
+    mov x1,sp  // Saved exception frame for the interrupted thread
+#ifdef TIMESLICE
+    bl receive_timer
+#else
     bl receive_sgi
+#endif
     ldp x0,x1,[sp,#160]
     msr elr_el1,x0
     msr spsr_el1,x1

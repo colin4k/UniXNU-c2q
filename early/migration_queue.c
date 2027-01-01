@@ -84,7 +84,7 @@ void parallel_empty(unsigned cpu)
     REQUIRE(sched_traditional_processor_csw_check(&owner[cpu]) == AST_NONE);
 }
 
-static void push_high(unsigned cpu, thread_t t)
+static void push_worker(unsigned cpu, thread_t t)
 {
     REQUIRE(!t->__runq.runq);
     thread_set_runq_locked(t, &owner[cpu]);
@@ -97,7 +97,7 @@ void parallel_seed(unsigned cpu, unsigned count)
     for (unsigned j=0;j<count;j++) {
         thread_t t = &workers[8+j];
         t->sched_pri = 32+j;
-        push_high(cpu,t);
+        push_worker(cpu,t);
     }
     REQUIRE(owner[cpu].runq.count==count && owner[cpu].runq.highq==31+count);
 }
@@ -110,7 +110,7 @@ void parallel_pull(unsigned cpu, unsigned donor, unsigned remaining)
     REQUIRE(rq->highq==31+remaining && !owner[cpu].runq.count);
     thread_t t = run_queue_dequeue(rq,SCHED_HEADQ);
     REQUIRE(t==&workers[8+remaining-1] && rq->count==remaining-1);
-    push_high(cpu,t);
+    push_worker(cpu,t);
 }
 
 void *parallel_choose(unsigned cpu)
@@ -131,4 +131,68 @@ void parallel_restore(unsigned cpu, void *old)
     REQUIRE(p->active_thread==old && !p->runq.count);
     p->active_thread = &workers[cpu];
     p->current_pri = workers[cpu].sched_pri;
+}
+
+// Time-slice probe. One equal-priority partner is pinned to each CPU.
+// Only slice_offer and slice_balance touch remote queues, under a ticket lock.
+void slice_prepare(unsigned cpu, unsigned id)
+{
+    processor_t p = &owner[cpu];
+    REQUIRE(!p->runq.count && p->active_thread==&workers[id]);
+    REQUIRE(!p->active_thread->__runq.runq && p->current_pri==24);
+    p->first_timeslice = TRUE;
+    workers[8+cpu].sched_pri = 24;
+    push_worker(cpu,&workers[8+cpu]);
+    REQUIRE(sched_traditional_processor_csw_check(p)==AST_NONE);
+}
+
+void slice_expire(unsigned cpu, unsigned id)
+{
+    processor_t p = &owner[cpu];
+    REQUIRE(p->first_timeslice && p->active_thread==&workers[id]);
+    REQUIRE(p->runq.count==1 && p->runq.highq==p->current_pri);
+    p->first_timeslice = FALSE;
+    REQUIRE(sched_traditional_processor_csw_check(p) & AST_PREEMPT);
+    p->active_thread = run_queue_dequeue(&p->runq,SCHED_HEADQ);
+    REQUIRE(p->active_thread==&workers[8+cpu] && !p->runq.count);
+}
+
+void slice_offer(unsigned dest, unsigned id)
+{
+    REQUIRE(workers[id].sched_pri==24);
+    push_worker(dest,&workers[id]);
+}
+
+// Return source and its queue depth before moving a thread. No move if
+// local work is available. Equal depths select the lowest numbered CPU.
+unsigned slice_balance(unsigned cpu, unsigned n)
+{
+    unsigned donor = 0, peak = 0, total = 0;
+    for (unsigned i=0;i<n;i++) {
+        unsigned depth = owner[i].runq.count;
+        total += depth;
+        if (depth>peak) {
+            donor = i;
+            peak = depth;
+        }
+    }
+    REQUIRE(total==n);
+    if (owner[cpu].runq.count) return 0;
+    REQUIRE(peak>1 && donor!=cpu);
+    thread_t t = run_queue_dequeue(&owner[donor].runq,SCHED_HEADQ);
+    REQUIRE(owner[donor].runq.count==peak-1);
+    push_worker(cpu,t);
+    return ((donor+1)<<4)|peak;
+}
+
+unsigned slice_take(unsigned cpu, unsigned n)
+{
+    processor_t p = &owner[cpu];
+    REQUIRE(p->active_thread==&workers[8+cpu] && p->runq.count==1);
+    thread_t next = run_queue_dequeue(&p->runq,SCHED_HEADQ);
+    unsigned id = 0;
+    while (id<n && next!=&workers[id]) ++id;
+    REQUIRE(id<n && !next->__runq.runq && !p->runq.count);
+    p->active_thread = next;
+    return id;
 }

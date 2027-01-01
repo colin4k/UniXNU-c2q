@@ -15,7 +15,7 @@ python3 xnu_smp.py --build --trace
 python3 -m unittest test_parallel test_migration test_xnu_smp
 ~~~
 
-第三条命令覆盖串行接力、批量迁移和并行调度。已有镜像时，单独复测八核 SMC 可执行以下命令。
+第三条命令覆盖串行接力、批量迁移、并行调度和[时间片抢占](TIMESLICE.md)。已有镜像时，单独复测八核 SMC 可执行以下命令。
 
 ~~~sh
 python3 -c "from xnu_smp import boot; boot(8,'smc',19200000,trace=True,parallel=True)"
@@ -62,4 +62,4 @@ QEMU 10.0.13，多线程 TCG，512 MiB。每种核心数分别组合 HVC、SMC �
 
 ## 尚未覆盖的部分
 
-每轮的任务数量固定，工作线程执行时 IRQ 保持屏蔽。测试使用自建取号锁和轮换策略，未接入 XNU 完整处理器组锁、动态负载策略、定时器时间片和嵌套抢占。被抢占的低优先级线程始终在原核恢复。测试平台是 QEMU virt，生成的 ELF 不适合刷入手机。
+每轮的任务数量固定，工作线程执行时 IRQ 保持屏蔽。测试使用自建取号锁和轮换策略，未接入 XNU 完整处理器组锁、动态负载策略、定时器时间片和嵌套抢占。本实验中被抢占的低优先级线程始终在原核恢复。另见[定时器抢占与跨核恢复](TIMESLICE.md)。测试平台是 QEMU virt，生成的 ELF 不适合刷入手机。
