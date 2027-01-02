@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -25,8 +24,133 @@ HAVE_OBJECTS = (OBJECTS / 'arm_init.o').is_file() and (OBJECTS / 'dt_reader.o').
 HAVE_IMAGES = all(path.is_file() for path in IMAGES)
 HAVE_QEMU = shutil.which('qemu-system-aarch64') is not None
 
+QEMU_FIXTURE = """import base64 as _b64
+import json, os, signal, sys, time
+mode = os.environ.get('FAKE_MODE', 'valid_unknown')
+status_path = os.environ['FAKE_STATUS']
+def write_status(**kw):
+    with open(status_path, 'w') as handle:
+        json.dump(kw, handle)
+def proc_name():
+    raw = os.environb.get(b'FAKE_PROC_B64')
+    if raw is None:
+        return b'<unknown process>'
+    return _b64.b64decode(raw)
+def line(proc=None, pid=None, suffix=b'\\n'):
+    if proc is None:
+        proc = proc_name()
+    if pid is None:
+        pid = os.getppid()
+    return (b'qemu-system-aarch64: terminating on signal 15 from pid %d (' % pid
+            + proc + b')' + suffix)
+def finish(code):
+    write_status(started=True, exit=code, term=0)
+    try:
+        os.close(1)
+        os.close(2)
+    except OSError:
+        pass
+    os._exit(code)
+HANDLERS = {
+    'valid': 'name', 'valid_extra_lf': 'extra_lf',
+    'valid_no_newline': 'no_newline', 'valid_extra_bytes': 'extra_bytes',
+    'valid_wrong_pid': 'wrong_pid', 'valid_empty_stderr': 'empty',
+    'valid_bad_proc': 'bad_proc', 'valid_noise': 'noise',
+    'exit0': 'ignore', 'exit7': 'ignore', 'cr': 'ignore', 'extra': 'ignore',
+    'no_output_exit7': 'ignore', 'tail_marker': 'ignore', 'delayed': 'name',
+    'no_end': 'name', 'ignore': 'ignore', 'silent_hang': 'ignore',
+}
+kind = HANDLERS[mode]
+if kind == 'ignore':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    def handler(signum, frame_obj):
+        if kind == 'name':
+            text = line()
+        elif kind == 'extra_lf':
+            text = line() + b'\\n'
+        elif kind == 'no_newline':
+            text = line(suffix=b'')
+        elif kind == 'extra_bytes':
+            text = line() + b'x\\n'
+        elif kind == 'wrong_pid':
+            text = line(pid=1)
+        elif kind == 'empty':
+            text = b''
+        elif kind == 'bad_proc':
+            text = line(b'other-process')
+        elif kind == 'noise':
+            text = line() + b'qemu: extra diagnostic\\n'
+        else:
+            raise AssertionError(kind)
+        if text:
+            sys.stderr.buffer.write(text)
+            sys.stderr.buffer.flush()
+        write_status(started=True, exit=0, term=1)
+        os._exit(0)
+    signal.signal(signal.SIGTERM, handler)
+write_status(started=True)
+args = sys.argv[1:]
+trace_path = None
+for i, a in enumerate(args):
+    if a == '-D':
+        trace_path = args[i + 1]
+frame = open(os.environ['FAKE_FRAME'], 'rb').read()
+trace = open(os.environ['FAKE_TRACE'], 'rb').read()
+def write_trace(data=None):
+    with open(trace_path, 'wb') as handle:
+        handle.write(trace if data is None else data)
+if mode == 'exit0':
+    write_trace(); os.write(1, frame); finish(0)
+elif mode == 'exit7':
+    write_trace(); os.write(1, frame); finish(7)
+elif mode == 'cr':
+    write_trace(); os.write(1, frame[:5] + b'\\r' + frame[5:]); finish(0)
+elif mode == 'extra':
+    write_trace(); os.write(1, frame + b'X\\n'); finish(0)
+elif mode == 'no_output_exit7':
+    finish(7)
+elif mode == 'tail_marker':
+    write_trace()
+    os.write(1, b'ARM-INIT-END\\n'); finish(0)
+elif mode == 'delayed':
+    os.write(1, frame); time.sleep(0.15); write_trace()
+    while True:
+        time.sleep(1)
+elif mode == 'no_end':
+    write_trace(trace.replace(b'4007cc40', b'4007c000')); os.write(1, frame)
+    while True:
+        time.sleep(1)
+elif mode == 'silent_hang':
+    while True:
+        time.sleep(1)
+else:
+    write_trace(); os.write(1, frame)
+    while True:
+        time.sleep(1)
+"""
+
 _EXPECTATIONS = {}
 _REAL = {}
+
+
+def fixture_popen(script, interpreter=None):
+    """Launch the QEMU fixture as a real child of the running interpreter.
+
+    Review r4 finding 2: writing sys.executable into a shebang breaks on
+    interpreter paths with spaces, and execvp then falls through to the next
+    PATH entry, which may be a real QEMU.  Passing the interpreter explicitly
+    keeps the real subprocess and the original argument list.
+    """
+    python = sys.executable if interpreter is None else str(interpreter)
+    real = subprocess.Popen
+
+    def popen(command, *args, **kwargs):
+        if command and command[0] == 'qemu-system-aarch64':
+            command = [python, str(script), *command[1:]]
+        return real(command, *args, **kwargs)
+
+    return popen
 
 
 def expectation(case):
@@ -1378,9 +1502,12 @@ class ModelUnit(unittest.TestCase):
         rewind = ('cpu_io_recompile: rewound execution of TB to %016x\n'
                   'Trace 0: 0x7000000000 [00005001/%016x/00000421/ff031201] text\n'
                   % (report_pc, report_pc))
-        # Insert the rewind pair before the final report_end line.
+        # Insert the rewind pair before the final report_end line; the report
+        # stage starts with the report TB entry in front of it.
+        report_tb = ('Trace 0: 0x7000000000 [00005001/%016x/00000421/ff020200] \n'
+                     % (arm.RAM + arm.REPORT + 0x40))
         vlines = valid.splitlines(True)
-        appended = ''.join(vlines[:-1]) + rewind + vlines[-1]
+        appended = ''.join(vlines[:-1]) + report_tb + rewind + vlines[-1]
         self.assertEqual(arm.parse_trace(appended, points, exp.report_end, exp.report_ranges).rewinds, 1)
         arm.verify_trace(appended, exp)
         guest_pc = exp.func_addr('_PE_init_platform')
@@ -1506,6 +1633,59 @@ class ModelUnit(unittest.TestCase):
             with self.subTest(case=case, after_stop_or_vector=True):
                 with self.assertRaises(ValueError):
                     arm.verify_trace(trace_text(ev), exp_c)
+
+    def test_trace_rewind_keeps_its_place_and_needs_the_report_stage(self):
+        """Review r4 finding 1: a rewind record is stage bound even when cancelled."""
+        def combo(pc, host):
+            return [
+                'cpu_io_recompile: rewound execution of TB to %016x' % pc,
+                'Trace 0: %s [00005001/%016x/00000421/ff020200] ' % (host, pc),
+                'Stopped execution of TB chain before %s [%016x] ' % (host, pc),
+            ]
+        host = 0x7000002000
+        for case in arm.CASES:
+            exp = expectation(case)
+            events = exp.events
+            points = exp.observation_points()
+            rows = trace_text(events, filler=False).splitlines()
+            start, end = exp.report_ranges[0]
+            self.assertGreaterEqual(end - start, 0x10)
+            inside_report = arm.RAM + start + 8
+            high_at = 1 + next(i for i, pc in enumerate(events)
+                               if arm.V <= pc < arm.V + arm.IMAGE_END)
+            stop_at = len(events) - 1
+            places = (
+                ('after the first low event', 1, []),
+                ('in the high stage', high_at, []),
+                ('after the stop or vector', stop_at, []),
+                ('in the capture stage', stop_at, [
+                    'Trace 0: 0x%x [00005001/%016x/00000421/ff020200] '
+                    % (host - 0x40, arm.V + arm.STOP_ENTRY)]),
+                ('after the end entry', len(events), []),
+            )
+            for place, index, extra in places:
+                candidate = list(rows)
+                candidate[index:index] = extra + combo(inside_report, '0x%x' % host)
+                with self.subTest(case=case, place=place):
+                    with self.assertRaisesRegex(
+                            ValueError, 'TB rewind outside the report stage'):
+                        arm.verify_trace('\n'.join(candidate) + '\n', exp)
+            # The same three rows inside the report stage stay acceptable.
+            report_rows = [
+                'Trace 0: 0x%x [00005001/%016x/00000421/ff020200] '
+                % (host - 0x80, arm.RAM + start + 0x10),
+            ] + combo(inside_report, '0x%x' % host)
+            baseline = arm.parse_trace('\n'.join(rows) + '\n', points,
+                                       exp.report_end, exp.report_ranges)
+            accepted = list(rows)
+            accepted[stop_at:stop_at] = report_rows
+            parsed = arm.parse_trace('\n'.join(accepted) + '\n', points,
+                                     exp.report_end, exp.report_ranges)
+            with self.subTest(case=case, place='inside the report stage'):
+                self.assertEqual((parsed.rewinds, parsed.cancels), (1, 1))
+                self.assertEqual(len(baseline.pcs), len(events))
+                self.assertEqual(len(parsed.pcs), len(baseline.pcs) + 1)
+                self.assertEqual(len(arm.verify_trace(parsed, exp)), len(events))
 
     def test_report_code_layout_comes_from_elf_symbols(self):
         """Review r3 finding 2: executable report bounds are ELF symbol ranges."""
@@ -1887,113 +2067,11 @@ class ModelUnit(unittest.TestCase):
         frame_path.write_bytes(exp.expected_frame().encode('ascii'))
         trace_path.write_bytes(trace_text(exp.events, filler=True, symbol=True).encode('ascii'))
         script = tmp / 'qemu-system-aarch64'
-        script.write_text("""#!@PY@
-import base64 as _b64
-import json, os, signal, sys, time
-mode = os.environ.get('FAKE_MODE', 'valid_unknown')
-status_path = os.environ['FAKE_STATUS']
-def write_status(**kw):
-    with open(status_path, 'w') as handle:
-        json.dump(kw, handle)
-def proc_name():
-    raw = os.environb.get(b'FAKE_PROC_B64')
-    if raw is None:
-        return b'<unknown process>'
-    return _b64.b64decode(raw)
-def line(proc=None, pid=None, suffix=b'\\n'):
-    if proc is None:
-        proc = proc_name()
-    if pid is None:
-        pid = os.getppid()
-    return (b'qemu-system-aarch64: terminating on signal 15 from pid %d (' % pid
-            + proc + b')' + suffix)
-def finish(code):
-    write_status(started=True, exit=code, term=0)
-    try:
-        os.close(1)
-        os.close(2)
-    except OSError:
-        pass
-    os._exit(code)
-HANDLERS = {
-    'valid': 'name', 'valid_extra_lf': 'extra_lf',
-    'valid_no_newline': 'no_newline', 'valid_extra_bytes': 'extra_bytes',
-    'valid_wrong_pid': 'wrong_pid', 'valid_empty_stderr': 'empty',
-    'valid_bad_proc': 'bad_proc', 'valid_noise': 'noise',
-    'exit0': 'ignore', 'exit7': 'ignore', 'cr': 'ignore', 'extra': 'ignore',
-    'no_output_exit7': 'ignore', 'tail_marker': 'ignore', 'delayed': 'name',
-    'no_end': 'name', 'ignore': 'ignore', 'silent_hang': 'ignore',
-}
-kind = HANDLERS[mode]
-if kind == 'ignore':
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-else:
-    def handler(signum, frame_obj):
-        if kind == 'name':
-            text = line()
-        elif kind == 'extra_lf':
-            text = line() + b'\\n'
-        elif kind == 'no_newline':
-            text = line(suffix=b'')
-        elif kind == 'extra_bytes':
-            text = line() + b'x\\n'
-        elif kind == 'wrong_pid':
-            text = line(pid=1)
-        elif kind == 'empty':
-            text = b''
-        elif kind == 'bad_proc':
-            text = line(b'other-process')
-        elif kind == 'noise':
-            text = line() + b'qemu: extra diagnostic\\n'
-        else:
-            raise AssertionError(kind)
-        if text:
-            sys.stderr.buffer.write(text)
-            sys.stderr.buffer.flush()
-        write_status(started=True, exit=0, term=1)
-        os._exit(0)
-    signal.signal(signal.SIGTERM, handler)
-write_status(started=True)
-args = sys.argv[1:]
-trace_path = None
-for i, a in enumerate(args):
-    if a == '-D':
-        trace_path = args[i + 1]
-frame = open(os.environ['FAKE_FRAME'], 'rb').read()
-trace = open(os.environ['FAKE_TRACE'], 'rb').read()
-def write_trace(data=None):
-    with open(trace_path, 'wb') as handle:
-        handle.write(trace if data is None else data)
-if mode == 'exit0':
-    write_trace(); os.write(1, frame); finish(0)
-elif mode == 'exit7':
-    write_trace(); os.write(1, frame); finish(7)
-elif mode == 'cr':
-    write_trace(); os.write(1, frame[:5] + b'\\r' + frame[5:]); finish(0)
-elif mode == 'extra':
-    write_trace(); os.write(1, frame + b'X\\n'); finish(0)
-elif mode == 'no_output_exit7':
-    finish(7)
-elif mode == 'tail_marker':
-    write_trace()
-    os.write(1, b'ARM-INIT-END\\n'); finish(0)
-elif mode == 'delayed':
-    os.write(1, frame); time.sleep(0.15); write_trace()
-    while True:
-        time.sleep(1)
-elif mode == 'no_end':
-    write_trace(trace.replace(b'4007cc40', b'4007c000')); os.write(1, frame)
-    while True:
-        time.sleep(1)
-elif mode == 'silent_hang':
-    while True:
-        time.sleep(1)
-else:
-    write_trace(); os.write(1, frame)
-    while True:
-        time.sleep(1)
-""".replace('@PY@', sys.executable))
-        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        script.write_text(QEMU_FIXTURE)
+        launcher = fixture_popen(script)
+        patcher = mock.patch.object(arm.subprocess, 'Popen', launcher)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         status_path.write_text('{}')
         old_path = os.environ.get('PATH', '')
         keys = ('FAKE_MODE', 'FAKE_FRAME', 'FAKE_TRACE', 'FAKE_STATUS',
@@ -2107,6 +2185,62 @@ else:
             with self.assertRaises(ValueError):
                 arm.boot('arminit', timeout=0.5)
             self.assertTrue(status().get('started'))
+        finally:
+            os.environ['PATH'] = old_path
+            for key, value in old_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_boot_fixture_ignores_path_decoy(self):
+        """Review r4 finding 2: spaced interpreter paths never reach a PATH decoy."""
+        exp = expectation('arminit')
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        decoy_dir = tmp / 'decoy'
+        decoy_dir.mkdir()
+        calls = tmp / 'decoy.calls'
+        decoy = decoy_dir / 'qemu-system-aarch64'
+        decoy.write_text('#!/bin/sh\nprintf "%%s\\n" "$0 $*" >> "%s"\nexit 77\n'
+                         % calls)
+        decoy.chmod(0o755)
+        venv_bin = tmp / 'test (copy)' / 'bin'
+        venv_bin.mkdir(parents=True)
+        interpreter = venv_bin / 'python3'
+        interpreter.symlink_to(sys.executable)
+        self.assertIn(' ', str(interpreter))
+        self.assertIn('(', str(interpreter))
+        frame_path = tmp / 'frame.txt'
+        trace_path = tmp / 'trace.txt'
+        status_path = tmp / 'status.json'
+        frame_path.write_bytes(exp.expected_frame().encode('ascii'))
+        trace_path.write_bytes(trace_text(exp.events, filler=True, symbol=True)
+                               .encode('ascii'))
+        script = tmp / 'qemu-system-aarch64'
+        script.write_text(QEMU_FIXTURE)
+        status_path.write_text('{}')
+        old_path = os.environ.get('PATH', '')
+        keys = ('FAKE_MODE', 'FAKE_FRAME', 'FAKE_TRACE', 'FAKE_STATUS',
+                'FAKE_PROC_B64')
+        old_env = {k: os.environ.get(k) for k in keys}
+        os.environ['PATH'] = str(decoy_dir) + os.pathsep + old_path
+        os.environ['FAKE_MODE'] = 'valid'
+        os.environ['FAKE_FRAME'] = str(frame_path)
+        os.environ['FAKE_TRACE'] = str(trace_path)
+        os.environ['FAKE_STATUS'] = str(status_path)
+        os.environ['FAKE_PROC_B64'] = base64.b64encode(
+            arm._sender_names(os.getpid())[0]).decode('ascii')
+        try:
+            with mock.patch.object(arm.subprocess, 'Popen',
+                                   fixture_popen(script, interpreter)):
+                result = arm.boot('arminit', timeout=5)
+            self.assertEqual(result.termination, 'signal')
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.events, exp.events)
+            self.assertEqual(json.loads(status_path.read_text()),
+                             {'started': True, 'exit': 0, 'term': 1})
+            self.assertFalse(calls.exists())
         finally:
             os.environ['PATH'] = old_path
             for key, value in old_env.items():

@@ -4191,13 +4191,15 @@ REWIND_LINE = re.compile(
 
 class TraceData:
     def __init__(self, pcs, cancels, rewinds, lines, report_end=None,
-                 report_ranges=None):
+                 report_ranges=None, rewind_places=None):
         self.pcs = pcs
         self.cancels = cancels
         self.rewinds = rewinds
         self.lines = lines
         self.report_end = report_end
         self.report_ranges = report_ranges
+        # (projected event index before the record, target PC) per rewind line.
+        self.rewind_places = list(rewind_places or ())
 
 
 class _Probe:
@@ -4218,6 +4220,8 @@ def parse_trace(text, points, report_end=None, report_ranges=None):
         raise ValueError('Empty execution trace')
     cancels = 0
     rewinds = 0
+    rewind_places = []
+    projected = 0
     for index, line in enumerate(lines):
         if not line:
             raise ValueError('Blank trace line')
@@ -4242,6 +4246,7 @@ def parse_trace(text, points, report_end=None, report_ranges=None):
             if int(nxt.group(4), 16) % 4:
                 raise ValueError('Unaligned trace PC')
             rewinds += 1
+            rewind_places.append((projected, pc))
             continue
         m = TRACE_LINE.match(line)
         if m:
@@ -4251,6 +4256,7 @@ def parse_trace(text, points, report_end=None, report_ranges=None):
             pc = int(m.group(4), 16)
             if pc % 4:
                 raise ValueError('Unaligned trace PC')
+            cancelled = False
             if index + 1 < len(lines):
                 s_ = STOP_LINE.match(lines[index + 1])
                 if s_:
@@ -4259,6 +4265,9 @@ def parse_trace(text, points, report_end=None, report_ranges=None):
                     if int(s_.group(2), 16) % 4:
                         raise ValueError('Unaligned cancellation PC')
                     cancels += 1
+                    cancelled = True
+            if not cancelled:
+                projected += 1
             continue
         s_ = STOP_LINE.match(line)
         if s_:
@@ -4270,13 +4279,13 @@ def parse_trace(text, points, report_end=None, report_ranges=None):
         raise ValueError('Unexpected trace line: ' + line[:80])
     probe = _Probe(points)
     events = xnu_smp.trace_events(text, probe)
-    if len(events) != len(probe.seen):
+    if len(events) != len(probe.seen) or projected != len(probe.seen):
         raise ValueError('Trace event projection mismatch')
     for cpu, _ in events:
         if cpu != 0:
             raise ValueError('Trace event on unexpected CPU')
     return TraceData(probe.seen, cancels, rewinds, len(lines), report_end,
-                     report_ranges)
+                     report_ranges, rewind_places)
 
 
 def _point_phase(label):
@@ -4311,6 +4320,7 @@ def verify_trace(trace, expectation, points=None):
     else:
         forbidden = set()
     phases = expectation.tb_ranges()
+    report_phase = next(i for i, (name, _) in enumerate(phases) if name == 'report')
 
     def classify(pc):
         if RAM <= pc < RAM + IMAGE_END:
@@ -4330,9 +4340,26 @@ def verify_trace(trace, expectation, points=None):
 
     phase = 0
     seen_a_entry = False
+    # Rewind records keep their slot in the projected sequence and belong to
+    # the low report stage only, even when the attempt that follows is
+    # cancelled and therefore never projected.
+    rewinds = list(trace.rewind_places)
+    if len(rewinds) != trace.rewinds:
+        raise ValueError('Trace rewind positions unavailable')
+    pending = 0
+
+    def check_rewinds(upto):
+        nonlocal pending
+        while pending < len(rewinds) and rewinds[pending][0] <= upto:
+            if phase != report_phase:
+                raise ValueError('TB rewind outside the report stage at %#x'
+                                 % rewinds[pending][1])
+            pending += 1
+
     for index, pc in enumerate(trace.pcs):
         if ended:
             raise ValueError('TB entry after the end marker')
+        check_rewinds(index)
         if pc in forbidden:
             raise ValueError('Forbidden endpoint observed at %#x' % pc)
         found = classify(pc)
@@ -4361,6 +4388,7 @@ def verify_trace(trace, expectation, points=None):
             raise ValueError('TB entry returns to an earlier phase at %#x (entry %d)'
                              % (pc, index))
         phase = found
+    check_rewinds(len(trace.pcs))
     if not ended:
         raise ValueError('Trace has no end marker')
     if observed != expectation.events:
