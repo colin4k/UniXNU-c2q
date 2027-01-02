@@ -263,6 +263,7 @@ def build_parser():
     parser.add_argument('--timer',action='store_true',help='exercise XNU native timer with GICv3')
     parser.add_argument('--queue',action='store_true',help='exercise XNU callouts and running timers')
     parser.add_argument('--context',action='store_true',help='exercise XNU context switching, ASTs and SMP probes')
+    parser.add_argument('--arminit',action='store_true',help='include fixed-layout XNU arm_init chain images')
     return parser
 
 
@@ -274,12 +275,19 @@ def run(args):
         import xnu_smp
         smp_images = xnu_smp.images()
         todo = smp_images + [target for target in todo if target not in smp_images]
+    arm = None
+    if args.arminit:
+        import xnu_arminit as arm
+        extra = [target for target in arm.images() if target not in todo]
+        todo = todo + extra
     build_manifest.require(todo)
     if args.context:
         import xnu_smp
         xnu_smp.run()
     for item in items:
         boot(**item)
+    if args.arminit:
+        arm.run()
 
 
 if __name__ == '__main__':

@@ -5655,7 +5655,7 @@ def run_driver(case, root, code, cwd=None, env=None):
 
 ENTRY_MATRIX_DRIVER = """
 import contextlib, io, json, shutil, subprocess
-import build_manifest, qemu_check, xnu_smp, trace_ipc
+import build_manifest, qemu_check, xnu_smp, trace_ipc, xnu_arminit
 class Found(Exception):
     pass
 calls = []
@@ -5676,7 +5676,8 @@ def require(targets):
     requires.append(list(targets))
     return real_require(targets)
 build_manifest.require = require
-FLAGS = ('upstream', 'xnu', 'cold', 'platform', 'identify', 'timer', 'queue', 'context')
+FLAGS = ('upstream', 'xnu', 'cold', 'platform', 'identify', 'timer', 'queue', 'context',
+         'arminit')
 BATCH = ['--' + name for name in FLAGS]
 ENTRIES = [
     ('qemu_batch', 'qemu_check.run(qemu_check.build_parser().parse_args(BATCH))'),
@@ -6643,6 +6644,12 @@ class EntryPointTests(unittest.TestCase):
              lambda root: (root / 'out/virt/ctxurgentirq.elf').unlink(),
              entry_driver('', 'import trace_ipc\ntrace_ipc.run()'),
              cli_entry_driver(['trace_ipc.py'])),
+            ('B4', expected_qemu_targets({'arminit': True}),
+             lambda root: (root / 'out/virt/arminitmap.elf').write_bytes(b'corrupted image'),
+             lambda root: (root / 'out/virt/arminittree.elf').unlink(),
+             entry_driver('import qemu_check',
+                          'qemu_check.run(qemu_check.build_parser().parse_args([\'--arminit\']))'),
+             cli_entry_driver(['qemu_check.py', '--arminit'])),
         ]
         for name, selection, first, last, library_code, cli_code in scenarios:
             for state in ('first', 'last', 'both'):
@@ -6984,7 +6991,7 @@ print('RESULT_JSON:' + json.dumps(result))
     def test_entry_matrix_faults_and_recovery(self):
         import xnu_context
         flags_order = ('upstream', 'xnu', 'cold', 'platform', 'identify', 'timer', 'queue',
-                       'context')
+                       'context', 'arminit')
         batch_flags = {name: True for name in flags_order}
         ipc_cases = (tuple(xnu_context.TIMED_IPC) + tuple(xnu_context.IRQ_IPC) +
                      tuple(xnu_context.DUAL) + tuple(xnu_context.CHAIN) +
@@ -7082,6 +7089,8 @@ print('RESULT_JSON:' + json.dumps(result))
                 tamper_input('cold', 'out/xnu-objects/start.o', 'b' * 64)
             elif name == 'smp_record_digest':
                 tamper_input('smp', 'out/xnu-objects/start.o', 'f' * 64)
+            elif name == 'arminit_elf_missing':
+                change('out/virt/arminitmap.elf', None)
             else:
                 raise AssertionError(name)
 
@@ -7093,7 +7102,8 @@ print('RESULT_JSON:' + json.dumps(result))
         faults = ('adt_replaced', 'adt_missing', 'valid_new_adt', 'defconfig_changed',
                   'spec_changed', 'spec2_changed', 'narrow_sources', 'start_object_changed',
                   'bcopy_changed', 'smp_elf_missing', 'cold_elf_missing', 'efi_record_digest',
-                  'early_record_digest', 'cold_record_digest', 'smp_record_digest')
+                  'early_record_digest', 'cold_record_digest', 'smp_record_digest',
+                  'arminit_elf_missing')
         old_adt = digest(fake_content(SPEC_ADT))[:12]
         replaced_adt = digest(b'replaced adt')[:12]
         handwritten = {
@@ -7219,12 +7229,16 @@ def fake_boot(*args, **kwargs):
     current.append(['boot', canonical(args, kwargs)])
 def fake_smp_run(*args, **kwargs):
     current.append(['smp_run', list(args), kwargs])
+def fake_arm_run(*args, **kwargs):
+    current.append(['arminit_run', list(args), kwargs])
 def fake_require(targets):
     current.append(['require', list(targets)])
     return {}
 build_manifest.require = fake_require
 qemu_check.boot = fake_boot
 xnu_smp.run = fake_smp_run
+import xnu_arminit
+xnu_arminit.run = fake_arm_run
 FLAGS = ('upstream', 'xnu', 'cold', 'platform', 'identify', 'timer', 'queue', 'context')
 tests = []
 for mask in range(256):
@@ -7235,6 +7249,11 @@ for mask in range(256):
     tests.append(argv)
 tests.append(['--bios-dir', '/usr/share/seabios', '--efi', '/usr/share/fw.fd'])
 tests.append(['--xnu', '--context', '--efi', '/usr/share/other.fd', '--bios-dir', '/opt/bios'])
+tests.append(['--arminit'])
+tests.append(['--context', '--arminit'])
+tests.append(['--bios-dir', '/usr/share/seabios', '--arminit'])
+tests.append(['--xnu', '--cold', '--platform', '--identify', '--timer', '--queue',
+              '--context', '--arminit', '--bios-dir', '/opt/bios', '--efi', '/usr/share/fw.fd'])
 logs = []
 for argv in tests:
     current = []
@@ -7246,14 +7265,15 @@ print('RESULT_JSON:' + json.dumps({'logs': logs}))
         payload = run_driver(self, root, driver)
         flags_order = ('upstream', 'xnu', 'cold', 'platform', 'identify', 'timer', 'queue',
                        'context')
+        all_flags = flags_order + ('arminit',)
         boot_counts = {'upstream': 12, 'xnu': 13, 'cold': 13, 'platform': 13, 'identify': 17,
                        'timer': 15, 'queue': 17, 'context': 177}
         require_counts = {'upstream': 10, 'xnu': 11, 'cold': 11, 'platform': 11, 'identify': 15,
                           'timer': 11, 'queue': 12, 'context': 119}
-        self.assertEqual(len(payload['logs']), 258)
+        self.assertEqual(len(payload['logs']), 262)
         for index, item in enumerate(payload['logs']):
             argv = item['argv']
-            flags = {name: ('--' + name) in argv for name in flags_order}
+            flags = {name: ('--' + name) in argv for name in all_flags}
             efi = SPEC_DEFAULT_EFI
             bios_dir = None
             if '--efi' in argv:
@@ -7265,6 +7285,8 @@ print('RESULT_JSON:' + json.dumps({'logs': logs}))
             if flags['context']:
                 expected_log.append(['smp_run', [], {}])
             expected_log.extend(['boot', call] for call in calls)
+            if flags['arminit']:
+                expected_log.append(['arminit_run', [], {}])
             with self.subTest(argv=argv):
                 self.assertEqual(item['log'], expected_log)
                 require_targets = item['log'][0][1]
@@ -7272,6 +7294,8 @@ print('RESULT_JSON:' + json.dumps({'logs': logs}))
                 scenario_targets = {expected_profile_target(call) for call in calls}
                 if flags['context']:
                     scenario_targets |= set(expected_smp_images())
+                if flags['arminit']:
+                    scenario_targets |= set(expected_arminit_images())
                 self.assertEqual(set(require_targets), scenario_targets)
             if index < 256 and bin(index).count('1') <= 1:
                 boots = [entry for entry in item['log'] if entry[0] == 'boot']
@@ -7291,6 +7315,29 @@ print('RESULT_JSON:' + json.dumps({'logs': logs}))
         self.assertEqual(full['log'], [['require', expected_qemu_targets(full_flags)],
                                        ['smp_run', [], {}]] +
                          [['boot', call] for call in expected_qemu_calls(full_flags)])
+        with_arm = dict(full_flags, arminit=True)
+        arm_full = payload['logs'][-1]
+        self.assertEqual(len([entry for entry in arm_full['log'] if entry[0] == 'boot']), 199)
+        self.assertEqual(len([entry for entry in arm_full['log'] if entry[0] == 'smp_run']), 1)
+        self.assertEqual(len([entry for entry in arm_full['log']
+                              if entry[0] == 'arminit_run']), 1)
+        self.assertEqual(arm_full['log'], [['require', expected_qemu_targets(
+                                               with_arm, efi='/usr/share/fw.fd',
+                                               bios_dir='/opt/bios')],
+                                           ['smp_run', [], {}]] +
+                         [['boot', call] for call in expected_qemu_calls(
+                             with_arm, efi='/usr/share/fw.fd', bios_dir='/opt/bios')] +
+                         [['arminit_run', [], {}]])
+        self.assertEqual(len(expected_qemu_targets(with_arm)) -
+                         len(expected_qemu_targets(full_flags)), 5)
+        self.assertEqual(len(expected_qemu_targets(full_flags)), 136)
+        single = payload['logs'][-4]
+        self.assertEqual(single['argv'], ['--arminit'])
+        self.assertEqual(len([entry for entry in single['log'] if entry[0] == 'boot']), 11)
+        self.assertEqual(len(single['log'][0][1]), len(expected_qemu_targets(
+            {'arminit': True})))
+        self.assertEqual(len(single['log'][0][1]), 9 + 5)
+        self.assertEqual(single['log'][-1], ['arminit_run', [], {}])
         # SMP run order: count, method, rate, then every kind.
         smp_driver = """
 import json
@@ -7481,6 +7528,10 @@ def expected_smp_images():
             for count in SPEC_SMP_SIZES for kind in SPEC_SMP_KINDS]
 
 
+def expected_arminit_images():
+    return ['out/virt/' + name + '.elf' for name in SPEC_ARMINIT_NAMES]
+
+
 def expected_qemu_targets(flags, efi=SPEC_DEFAULT_EFI, bios_dir=None):
     ordered = []
     for call in expected_qemu_calls(flags, efi=efi, bios_dir=bios_dir):
@@ -7490,4 +7541,8 @@ def expected_qemu_targets(flags, efi=SPEC_DEFAULT_EFI, bios_dir=None):
     if flags.get('context'):
         smp = expected_smp_images()
         ordered = smp + [target for target in ordered if target not in smp]
+    if flags.get('arminit'):
+        for target in expected_arminit_images():
+            if target not in ordered:
+                ordered.append(target)
     return ordered

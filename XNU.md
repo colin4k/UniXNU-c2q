@@ -11,6 +11,7 @@ python3 -m pip install ziglang==0.13.0 unicorn==2.1.4 pefile==2024.8.26
 python3 build_board.py
 python3 diagnostic_sources.py --entry
 python3 xnu_cold.py --platform --identify --timer --queue --context
+python3 -c "import xnu_arminit; xnu_arminit.build()"
 sh early/build.sh --xnu
 sh build.sh
 python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --context --bios-dir /usr/share/seabios
@@ -20,11 +21,13 @@ python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --conte
 
 ### 构建记录与重建
 
-sources、cold、smp、early、efi 五个阶段各在 out/manifest/<stage>.json 写一份记录，保存有效选项、输入和输出的 SHA-256。构建阶段先作废旧记录并核对上游，编译与既有校验通过、输入未变且本次输出集合完全匹配后才发布；发布前还会按本轮选项重新核对上游记录，上游失效时先列出 sources 重建命令再列出本阶段命令。重复或非法的输出路径、记录文件的读写异常都按构建拒绝处理，不写出本机路径；中断或失败不留下有效记录。通过 diagnostic_sources.py 校验归档后构建时，sources 记录标为 archive；直接运行 upstream_check.py 时，只有两棵源码树的字节与 out/upstream 中 SHA-256 匹配的归档一致才标 archive，否则保守标为 vendored。旧的 out/ 目录没有这些记录，升级后第一次运行会要求重建一次。
+sources、cold、smp、arminit、early、efi 六个阶段各在 out/manifest/<stage>.json 写一份记录，保存有效选项、输入和输出的 SHA-256。构建阶段先作废旧记录并核对上游，编译与既有校验通过、输入未变且本次输出集合完全匹配后才发布；发布前还会按本轮选项重新核对上游记录，上游失效时先列出 sources 重建命令再列出本阶段命令。重复或非法的输出路径、记录文件的读写异常都按构建拒绝处理，不写出本机路径；中断或失败不留下有效记录。通过 diagnostic_sources.py 校验归档后构建时，sources 记录标为 archive；直接运行 upstream_check.py 时，只有两棵源码树的字节与 out/upstream 中 SHA-256 匹配的归档一致才标 archive，否则保守标为 vendored。旧的 out/ 目录没有这些记录，升级后第一次运行会要求重建一次。
 
-运行 qemu_check.py、xnu_smp.py 或 trace_ipc.py 时，先按所选镜像的依赖链核对记录，再启动任何 QEMU、nm 或 dumpdtb 进程。错误首行区分 `Stale build products. Build stopped.` 与 `Stale build products. QEMU was not started.`；每行列出阶段、仓库相对路径和原因（missing、changed、changed during build、requires 等），最后按 sources、cold、smp、early、efi 的顺序去重列出最小重建命令。命令均在仓库根执行；选择多个 cold 层时取最高一层，`--context` 已包含 SMP 构建，因此不会再单列 SMP 命令。修改 early/ 或导入闭包中的任一模块会使依赖它的阶段失效，需要按提示重建。
+运行 qemu_check.py、xnu_smp.py 或 trace_ipc.py 时，先按所选镜像的依赖链核对记录，再启动任何 QEMU、nm 或 dumpdtb 进程。错误首行区分 `Stale build products. Build stopped.` 与 `Stale build products. QEMU was not started.`；每行列出阶段、仓库相对路径和原因（missing、changed、changed during build、requires 等），最后按 sources、cold、smp、arminit、early、efi 的顺序去重列出最小重建命令。命令均在仓库根执行；选择多个 cold 层时取最高一层，`--context` 已包含 SMP 构建，因此不会再单列 SMP 命令。修改 early/ 或导入闭包中的任一模块会使依赖它的阶段失效，需要按提示重建。
 
 这些检查用于防止误混用旧产物、旧对象或不同配置生成的镜像，并不防御同时伪造产物与记录的攻击者。检查通过或 QEMU 场景通过都不代表完整内核、真机或 iOS 启动。
+
+[arm_init 连续执行链](ARM-INIT.md) 单独构建五个固定布局镜像（arminit、arminitargs、arminitmap、arminitreloc、arminittree），属于 arminit 阶段而非 early 镜像。运行 qemu_check.py --arminit 会在原有场景之后依次核对这五例；只覆盖 QEMU virt 单核、512 MiB 测试内存，在 BL _thread_bootstrap 处停止，不验证线程自举、完整内核或手机启动。
 
 上下文构建和回归还包含[多核启动与核间中断](SMP.md)、[跨核唤醒与线程迁移](MIGRATION.md)、[并行调度与跨核抢占](PARALLEL.md)、[定时器抢占与跨核恢复](TIMESLICE.md)、[持续调度与休眠唤醒](STREAM.md)、[多核 WaitQ 事件与超时竞争](SMP-WAIT.md)、[独立锁与提前唤醒](INTERLOCK.md)、[跨核迁移后的定时器重新登记](REARM.md)和[CPU 下线与重新上线](HOTPLUG.md)。每类独立镜像各有 12 组测试，覆盖 PSCI、GICv3、XNU 上下文、多生产者队列、优先级运行队列及抢占恢复。运行 `python3 xnu_smp.py --trace` 可逐核核对指令轨迹。下文单核用例的数量单独统计。
 

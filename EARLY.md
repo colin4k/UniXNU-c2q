@@ -43,6 +43,10 @@ python3 qemu_check.py --bios-dir /usr/share/seabios
 | ARM64 直接入口 | 768 MiB | 0x40000000, 0x30000000 | VIRT END |
 | EDK2 无显示 | 768 MiB | 0x40000000, 0x30000000 | 77 个描述符，按预期无 GOP |
 
+## 与 arm_init 链的关系
+
+early/ 目录还包含 early/arminit_layout.c 与 early/arminit.S，它们只用于独立的 arminit 阶段构建固定布局镜像，不参与 early 的八个普通镜像、upstream.bin 或 xnu.bin。因为早期文件按目录扫描登记，改动这两个文件会使 sources、cold、smp、arminit 和 early 记录失效，按 XNU.md 的提示依次重建即可。arm_init 链的环境、边界与结果见 [ARM-INIT.md](ARM-INIT.md)。
+
 ## 真机缺口
 
 [SM-T970 的移植记录](https://github.com/rui12366B/UniXNU-gts7xlwifi/blob/c7e2944c15122790c0bf8bcef392e2e7f3686793/porting.toml) 明确依赖独立 UEFI 工程，未在仓库中提供该固件。c2q 仍需确认三星实际启动交接、实机内存图、安全的日志通道及面板状态。没有这些证据时，继续保留 example=true。诊断 DTB 不作为 QEMU 或手机的启动 DTB。

@@ -18,7 +18,7 @@ jobs:
       - run: python3 -c "import xnu_arminit; xnu_arminit.build()"
       - run: sh early/build.sh --xnu
       - run: sh build.sh
-      - run: python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --context --bios-dir /usr/share/seabios
+      - run: python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --context --arminit --bios-dir /usr/share/seabios
       - uses: actions/upload-artifact@v4
         with:
           name: c2q-offline-diagnostics

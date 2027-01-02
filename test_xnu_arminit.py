@@ -634,6 +634,65 @@ class ModelUnit(unittest.TestCase):
             arm.subprocess.Popen = original
         self.assertEqual(calls, [])
 
+    def test_run_preflight_and_case_order(self):
+        import contextlib
+        import io
+        images = arm.images()
+        self.assertEqual(images, ['out/virt/' + case + '.elf' for case in arm.CASES])
+        original_require = arm.build_manifest.require
+        original_boot = arm.boot
+        calls = []
+
+        def fake_require(targets):
+            calls.append(('require', list(targets)))
+            raise build_manifest.StaleBuild(build_manifest.RUN_HEADER, [], [])
+
+        def fake_boot(case):
+            calls.append(('boot', case))
+            raise AssertionError('must not boot')
+
+        arm.build_manifest.require = fake_require
+        arm.boot = fake_boot
+        try:
+            with self.assertRaises(build_manifest.StaleBuild):
+                arm.run()
+        finally:
+            arm.build_manifest.require = original_require
+            arm.boot = original_boot
+        self.assertEqual(calls, [('require', images)])
+
+        calls.clear()
+        kinds = {'arminit': 1, 'arminitargs': 1, 'arminitmap': 8, 'arminitreloc': 2,
+                 'arminittree': 8}
+
+        class Done:
+            def __init__(self, kind):
+                self.kind = kind
+
+        def require_ok(targets):
+            calls.append(('require', list(targets)))
+            return {target: Path(target) for target in targets}
+
+        def boot_ok(case):
+            calls.append(('boot', case))
+            return Done(kinds[case])
+
+        arm.build_manifest.require = require_ok
+        arm.boot = boot_ok
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                arm.run()
+        finally:
+            arm.build_manifest.require = original_require
+            arm.boot = original_boot
+        self.assertEqual(calls, [('require', images)] +
+                         [('boot', case) for case in arm.CASES])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), len(arm.CASES))
+        self.assertIn('arminit', lines[0])
+        self.assertIn('arminitreloc', lines[3])
+
     def test_fake_qemu_failures(self):
         if not HAVE_IMAGES:
             self.skipTest('run xnu_arminit.build()')
