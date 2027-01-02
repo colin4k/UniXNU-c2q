@@ -1,15 +1,19 @@
 """Host model, strict linker, frame and trace checks for the arm_init chain."""
+import base64
 import copy
 import hashlib
 import json
 from unittest import mock
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 import build_manifest
@@ -44,6 +48,82 @@ def blob(case):
     return expectation(case).expected_frame()
 
 
+def elf_report_symbols(data):
+    """Independent ELF symbol-table reader for .report functions and data."""
+    shoff, = struct.unpack_from('<Q', data, 40)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 58)
+
+    def hdr(i):
+        return struct.unpack_from('<IIQQQQIIQQ', data, shoff + i * shentsize)
+
+    strtab = hdr(shstrndx)
+    names = data[strtab[4]:strtab[4] + strtab[5]]
+
+    def sname(i):
+        h = hdr(i)
+        end = names.find(b'\0', h[0])
+        return names[h[0]:end if end >= 0 else len(names)]
+
+    report_index = next(i for i in range(shnum) if sname(i) == b'.report')
+    symtab = next(hdr(i) for i in range(shnum) if sname(i) == b'.symtab')
+    st = hdr(symtab[6])
+    strs = data[st[4]:st[4] + st[5]]
+    funcs, data_syms = [], []
+    for j in range(symtab[5] // 24):
+        off = symtab[4] + j * 24
+        st_name, st_info, _, st_shndx, st_value, st_size = \
+            struct.unpack_from('<IBBHQQ', data, off)
+        if st_shndx != report_index:
+            continue
+        end = strs.find(b'\0', st_name)
+        name = strs[st_name:end if end >= 0 else len(strs)]
+        typ = st_info & 0xf
+        if typ == 2:
+            funcs.append((st_value, st_size, name))
+        elif typ == 1 or name.startswith(b'$d'):
+            data_syms.append((st_value, st_size, name))
+    funcs.sort()
+    data_syms.sort()
+    return funcs, data_syms
+
+
+def mutate_report_symbol(data, name, field, value):
+    """Return a copy of the ELF with one .report symbol field changed."""
+    mutated = bytearray(data)
+    shoff, = struct.unpack_from('<Q', mutated, 40)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', mutated, 58)
+
+    def hdr(i):
+        return struct.unpack_from('<IIQQQQIIQQ', mutated, shoff + i * shentsize)
+
+    strtab = hdr(shstrndx)
+    names = mutated[strtab[4]:strtab[4] + strtab[5]]
+
+    def sname(i):
+        h = hdr(i)
+        end = names.find(b'\0', h[0])
+        return names[h[0]:end if end >= 0 else len(names)]
+
+    symtab = next(hdr(i) for i in range(shnum) if sname(i) == b'.symtab')
+    st = hdr(symtab[6])
+    strs = mutated[st[4]:st[4] + st[5]]
+    for j in range(symtab[5] // 24):
+        off = symtab[4] + j * 24
+        st_name, st_info, _, st_shndx, st_value, st_size = \
+            struct.unpack_from('<IBBHQQ', mutated, off)
+        end = strs.find(b'\0', st_name)
+        if strs[st_name:end if end >= 0 else len(strs)] != name:
+            continue
+        if field == 'size':
+            struct.pack_into('<Q', mutated, off + 16, value)
+        elif field == 'value':
+            struct.pack_into('<Q', mutated, off + 8, value)
+        else:
+            raise AssertionError(field)
+        return bytes(mutated)
+    raise AssertionError(name)
+
+
 def real(case):
     if case not in _REAL:
         _REAL[case] = arm.boot(case, timeout=40)
@@ -66,8 +146,9 @@ def trace_text(events, filler=True, symbol=False):
         lines.append(line(arm.RAM + arm.ENTRY, 'text' if symbol else ''))
     high_filler = False
     for index, pc in enumerate(events):
-        if filler and index and not high_filler and arm.V <= pc < arm.V + arm.IMAGE_END:
-            lines.append(line(arm.V + arm.STOP_ENTRY + 4, 'text' if symbol else ''))
+        if filler and index and not high_filler and arm.V <= pc < arm.V + arm.IMAGE_END \
+                and pc != arm.V + arm.A_OFF:
+            lines.append(line(arm.V + arm.A_OFF + 8, 'text' if symbol else ''))
             high_filler = True
         if (filler and index == len(events) - 1 and pc == arm.RAM + arm.REPORT_END):
             lines.append(line(arm.RAM + arm.REPORT + 0x40, 'text' if symbol else ''))
@@ -107,6 +188,58 @@ class ModelUnit(unittest.TestCase):
         self.assertEqual(exp.raw_code, bytes(L.code))
         self.assertEqual(exp.raw_arminit, bytes(L.arminit))
         self.assertEqual(exp.got_values('arminit'), L.got_values('arminit'))
+
+    def test_fixed_layout_constants(self):
+        """Pin the reviewed layout and boot-args constants shared by both sides."""
+        fixed = {
+            'RAM': 0x40000000, 'SIZE': 512 << 20, 'V': 0xfffffff008000000,
+            'F': 0xfffffff028000000, 'LINK': 0xfffffff007004000,
+            'M64': 0xffffffffffffffff, 'HEADER': 0, 'ENTRY': 0x1000,
+            'ENTRY_SIZE': 0x20, 'START': 0x4000, 'TTB': 0x8000, 'ARGS': 0x9000,
+            'ARGS_SIZE': 0x480, 'SYSREGS': 0xa000, 'VECTORS': 0xb000,
+            'VECTORS_SIZE': 0x800, 'TREE': 0xc000, 'POOL_OFF': 0x10000,
+            'EXCEP_STACK': 0x32000, 'INT_STACK': 0x36000, 'A_OFF': 0x38780,
+            'A_SIZE': 0xab4, 'CODE': 0x39400, 'WINDOW': 0x50000,
+            'WINDOW_SIZE': 0x10000, 'BUF': 0x60000, 'GOT': 0x7c000,
+            'EMPTY': 0x7c800, 'STOP_TABLE': 0x7c840, 'STOP_COUNT': 7,
+            'TRAP': 0x7c880, 'STOP_ENTRY': 0x7c8c0, 'IDENTITY': 0x7c90c,
+            'IDENTITY_END': 0x7c96c, 'REPORT_END': 0x7cc40, 'REPORT': 0x7d000,
+            'IMAGE_END': 0x80000, 'S0': 0x35f40, 'LAYOUT_VERSION': 1,
+            'FIXED_CODE_END': 0x3cf7e, 'FIXED_WINDOW_END': 0x51280,
+            'BA_REVISION': 0, 'BA_VERSION': 2, 'BA_VIRT_BASE': 8,
+            'BA_PHYS_BASE': 0x10, 'BA_MEM_SIZE': 0x18,
+            'BA_TOP_OF_KERNEL_DATA': 0x20, 'BA_VIDEO': 0x28,
+            'BA_MACHINE_TYPE': 0x58, 'BA_DEVICE_TREE': 0x60,
+            'BA_DEVICE_TREE_LENGTH': 0x68, 'BA_COMMAND_LINE': 0x6c,
+            'BA_BOOT_FLAGS': 0x470, 'BA_MEM_SIZE_ACTUAL': 0x478,
+            'GUARD_MAGIC': 0x5a5aa5a55a5aa5a5, 'GUARD_MASK': 0xff,
+            'GUARD_OFFSETS': (0xfff8, 0x2c000, 0x32000, 0x36000, 0x60100,
+                              0x60408, 0x60510, 0x60610),
+            'ARM_INIT_BURST': 0x6c4,
+            'VIDEO_BASE_ADDR': 0x28, 'VIDEO_DISPLAY': 0x30,
+            'VIDEO_ROW_BYTES': 0x38, 'VIDEO_WIDTH': 0x40,
+            'VIDEO_HEIGHT': 0x48, 'VIDEO_DEPTH': 0x50,
+            'BOOT_VIDEO_DEPTH_MASK': 0xff, 'BOOT_VIDEO_DEPTH_SHIFT': 0,
+            'BOOT_VIDEO_ROTATE_SHIFT': 8, 'BOOT_VIDEO_SCALE_SHIFT': 16,
+            'BOOT_VIDEO_BOOT_ROTATE_SHIFT': 24,
+            'KPE_CAN_HAS_ASSERTIONS': 1, 'KPE_CAN_HAS_STATISTICS': 2,
+            'KPE_CAN_HAS_DIAGNOSTIC_API': 4,
+            'CASES': ('arminit', 'arminitargs', 'arminitmap', 'arminitreloc',
+                      'arminittree'),
+            'NEGATIVE_CASES': ('arminitmap', 'arminitreloc', 'arminittree'),
+            'SCENARIO': {'arminit': 0, 'arminitargs': 1, 'arminitmap': 2,
+                         'arminitreloc': 3, 'arminittree': 4},
+            'A_RANGES': ((0, 0xf4), (0x578, 0x6c8), (0x9d0, 0x9e8),
+                         (0xa18, 0xa28), (0xa50, 0xa68), (0xaac, 0xab4)),
+            'A_OUT_EDGES': {0x38: 0xf4},
+            'TEST_ADDR': {'_intstack_top': 0x36000, '_excepstack_top': 0x32000},
+            'SYNTHETIC': {'__mh_execute_header': 0,
+                          'section$start$__TEXT$__thread_starts': 0x7c800,
+                          'section$end$__TEXT$__thread_starts': 0x7c800},
+        }
+        for name, value in fixed.items():
+            with self.subTest(constant=name):
+                self.assertEqual(getattr(arm, name), value)
 
     def test_layout_has_no_cross_build_cache(self):
         first = arm.Layout()
@@ -366,6 +499,18 @@ class ModelUnit(unittest.TestCase):
         self.assertEqual(exp.config_mask, 3)
 
     def test_scenario_constant_matrix_and_tree_state(self):
+        raw_adt = (arm.ROOT / 'out/integration/mock.adt').read_bytes()
+        tree = arm.clock_tree(raw_adt, 'clock32')
+        self.assertEqual(len(tree), 13760)
+
+        def slow_hash(data):
+            h = 0
+            for byte in data:
+                h = (h * 33 + byte) & arm.M64
+            return h
+
+        tree_hash = slow_hash(tree)
+        seen_tree_hashes = []
         specs = {
             'arminit': dict(kind=1, cnk=0x4f, eventi=4, sp=arm.V + arm.S0, cores=8,
                             masks=(0x0f, 0xf0), lr=arm.V + arm.A_OFF + 0x6c8,
@@ -409,8 +554,20 @@ class ModelUnit(unittest.TestCase):
                 self.assertEqual(masks, spec['masks'])
                 self.assertEqual(struct.unpack_from('<QQ', win, off['_cluster_offsets']),
                                  spec['cluster_offsets'])
-                self.assertEqual(exp.hashes()['tree'],
-                                 arm.Expectation.hash_bytes(exp.tree))
+                self.assertEqual(exp.tree, tree)
+                self.assertEqual(exp.hashes()['tree'], tree_hash)
+                seen_tree_hashes.append(exp.hashes()['tree'])
+                image = arm.load_elf(IMAGES[arm.CASES.index(case)].read_bytes())
+                self.assertEqual(image['read'](arm.RAM + arm.TREE, len(tree)), tree)
+        self.assertEqual(len(seen_tree_hashes), len(arm.CASES))
+        self.assertEqual(len(set(seen_tree_hashes)), 1)
+        self.assertEqual(seen_tree_hashes[0], tree_hash)
+        adt = arm.read_adt(tree)
+        cpu0 = adt['/device-tree/cpus/cpu0']
+        self.assertEqual(struct.unpack_from('<I', cpu0['timebase-frequency'])[0], 19200000)
+        self.assertEqual(struct.unpack_from('<I', cpu0['bus-frequency'])[0], 76800000)
+        self.assertEqual(struct.unpack_from('<I', cpu0['clock-frequency'])[0], 921600000)
+        self.assertEqual(len(adt['/device-tree/chosen']['random-seed']), 256)
         for case in ('arminit', 'arminitargs', 'arminitmap'):
             exp = expectation(case)
             got = exp.got_values(case)
@@ -441,6 +598,53 @@ class ModelUnit(unittest.TestCase):
                          bytes(0x48))
         self.assertEqual(struct.unpack_from('<IIII', exp.win_bytes,
                                             off['_topology_cpu_array']), (0, 0, 0, 0))
+
+    def test_boot_args_contract_from_fixed_fields(self):
+        """Boot arguments are built from fixed spec fields, not from the tool."""
+        tree = arm.clock_tree((arm.ROOT / 'out/integration/mock.adt').read_bytes(),
+                              'clock32')
+        self.assertEqual(len(tree), 13760)
+        for case in arm.CASES:
+            expected = bytearray(1152)
+            struct.pack_into('<HH', expected, 0, 2, 2)
+            struct.pack_into('<QQQQ', expected, 8, arm.V, arm.RAM, arm.SIZE,
+                             arm.RAM + 0x80000)
+            struct.pack_into('<Q', expected, 96, arm.V + 0xc000)
+            struct.pack_into('<I', expected, 104, len(tree))
+            expected[108:116] = b'c2q-lab\0'
+            struct.pack_into('<Q', expected, 1136, 0x42)
+            struct.pack_into('<Q', expected, 1144, arm.SIZE)
+            if case == 'arminitargs':
+                expected[108:108 + 1024] = bytes(1024)
+                cmd = b'cpus=4 wfe_events_sec=100000\0'
+                expected[108:108 + len(cmd)] = cmd
+            if case == 'arminittree':
+                struct.pack_into('<Q', expected, 96, arm.V + arm.SIZE)
+            with self.subTest(case=case):
+                self.assertEqual(arm.case_args(tree, case), bytes(expected))
+
+    def test_shared_input_oracles_from_original_objects(self):
+        """Fixed oracles for the shared input helpers (relocate/helper/constants/pool)."""
+        _, start_text, entry, tcr = arm.prepare_constants()
+        self.assertEqual(len(start_text), 9140)
+        self.assertEqual(entry, 1160)
+        self.assertEqual(tcr, 0x22a51a251a)
+        self.assertEqual(arm.Expectation.hash_bytes(start_text), 0x27d5ca3d390da876)
+        ttb = arm.helper((OBJECTS / 'machine.o').read_bytes())
+        self.assertEqual(ttb.hex(), '9f3b03d5002018d5df3f03d5c0035fd6')
+        pool, overflow = arm.expected_tables(arm.RAM, arm.SIZE,
+                                             arm.RAM + arm.POOL_OFF, virt=arm.V)
+        self.assertFalse(overflow)
+        self.assertEqual(len(pool), 28 * arm.PAGE)
+        self.assertEqual(arm.Expectation.hash_bytes(pool), 0xae92c50651519c58)
+
+    def test_frame_field_order_matches_report_program(self):
+        """FRAME_ORDER/HASH_LABELS must match the C report program output order."""
+        source = arm.report_source('arminit')
+        fields = re.findall(r'field\("([a-z0-9_]+)"', source)
+        self.assertEqual(tuple(fields[:len(arm.FRAME_ORDER)]), arm.FRAME_ORDER)
+        self.assertEqual(tuple(fields[len(arm.FRAME_ORDER):]), arm.HASH_LABELS)
+        self.assertEqual(len(fields), len(arm.FRAME_ORDER) + len(arm.HASH_LABELS))
 
     # ---- F4/F2 ELF checks and independent expectation -------------------
     def test_elf_region_and_injection_rejections(self):
@@ -647,6 +851,25 @@ class ModelUnit(unittest.TestCase):
             with self.assertRaises(ValueError):
                 L.validate_objects(mods)
 
+    def test_wrong_object_substitution_rejected(self):
+        """Review r3 finding 4.1: one unit replaced by another real object."""
+        L = layout()
+        replacements = (
+            ('strnlen for pe', 'pe', 'strnlen', '_PE_init_platform'),
+            ('loose_ends for debug', 'debug', 'loose_ends',
+             '_platform_stall_panic_or_spin'),
+            ('pe for arm_init', 'arm_init', 'pe', '_arm_init'),
+            ('loose_ends for machine_routines_apple', 'machine_routines_apple',
+             'loose_ends', '_configure_timer_apple_regs'),
+        )
+        for label, target, source, missing in replacements:
+            mods = copy.deepcopy(L.modules)
+            mods[target] = copy.deepcopy(L.modules[source])
+            with self.subTest(replacement=label):
+                with self.assertRaisesRegex(
+                        ValueError, 'Expected one definition of ' + missing):
+                    L.validate_objects(mods)
+
     def test_macho_parser_rejections(self):
         data = (OBJECTS / 'pe.o').read_bytes()
         with self.assertRaises(ValueError):
@@ -811,6 +1034,118 @@ class ModelUnit(unittest.TestCase):
         self.assertEqual(snapshot(), baseline)
 
     # ---- F6 guards / F9 frame window ------------------------------------
+    def test_pageoff_scale_decodes_encoding_bits(self):
+        """Review r3 finding 1: no shared scale table; width comes from bits."""
+        self.assertFalse(hasattr(arm, 'PAGE_OFF_SCALE'))
+        expected = {
+            0x91000000: 1, 0x39000000: 1, 0x39400000: 1, 0x79000000: 2,
+            0x79400000: 2, 0xb9000000: 4, 0xb9400000: 4, 0xf9000000: 8,
+            0xf9400000: 8, 0x3d800000: 16, 0x3dc00000: 16,
+        }
+        for word, scale in expected.items():
+            with self.subTest(word=hex(word)):
+                self.assertEqual(arm.pageoff_scale(word), scale)
+        for bad in (0x94000000, 0x14000000, 0x7d800000, 0x00000000):
+            with self.subTest(bad=hex(bad)):
+                with self.assertRaises(ValueError):
+                    arm.pageoff_scale(bad)
+
+    def _isolated_arminit_build(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        finished = []
+        patches = [
+            mock.patch.object(arm, 'OUT', tmp),
+            mock.patch.object(arm, 'CASES', ('arminit',)),
+            mock.patch.object(arm.build_manifest, 'begin'),
+            mock.patch.object(arm.build_manifest, 'finish',
+                              side_effect=lambda *a: finished.append(a)),
+        ]
+        for item in patches:
+            item.start()
+        self.addCleanup(lambda: [item.stop() for item in reversed(patches)])
+        return finished
+
+    def test_build_rejects_scale_and_stack_top_counterexamples(self):
+        """Review r3 finding 1: build rejects shared-scale and A+0x694 changes."""
+        record = arm.ROOT / 'out/manifest/arminit.json'
+        before = record.read_bytes() if record.is_file() else None
+        original_scale = arm.pageoff_scale
+
+        def scaled_four(word):
+            if (word & 0xffc00000) == 0xf9400000:
+                return 4
+            return original_scale(word)
+
+        with self.subTest(case='ldr64 scale four'):
+            finished = self._isolated_arminit_build()
+            with mock.patch.object(arm, 'pageoff_scale', scaled_four):
+                with self.assertRaisesRegex(ValueError, 'Fixed code hash mismatch'):
+                    arm.build()
+            self.assertEqual(finished, [])
+
+        def halved(word):
+            form = word & 0xffc00000
+            if form == 0xb9000000:
+                return 2
+            if form == 0x3dc00000:
+                return 8
+            return original_scale(word)
+
+        forms = {(rec[8] & 0xffc00000) for recs in arm.RELOC_CONTRACT.values()
+                 for rec in recs if rec[1] in (arm.PAGEOFF12, arm.GOT_PAGEOFF12)}
+        self.assertIn(0xb9000000, forms)
+        self.assertIn(0x3dc00000, forms)
+        with self.subTest(case='str_w and ldr_q scales halved'):
+            finished = self._isolated_arminit_build()
+            with mock.patch.object(arm, 'pageoff_scale', halved):
+                with self.assertRaisesRegex(ValueError, 'Fixed code hash mismatch'):
+                    arm.build()
+            self.assertEqual(finished, [])
+
+        raw = (OBJECTS / 'arm_init.o').read_bytes()
+        original_parse = arm.parse_macho
+        module = original_parse(raw)
+        _, sec, base = arm.find_symbol(module, '_arm_init')
+        pos = sec['offset'] + base + 0x694
+        old_word, = struct.unpack_from('<I', raw, pos)
+        self.assertEqual(old_word, 0xf9000e68)
+        mutated = bytearray(raw)
+        struct.pack_into('<I', mutated, pos, 0xf9400108)
+        mutated_module = original_parse(bytes(mutated))
+
+        def parse_with_retop(data):
+            if data == raw:
+                return copy.deepcopy(mutated_module)
+            return original_parse(data)
+
+        with self.subTest(case='stack top dereferenced again'):
+            finished = self._isolated_arminit_build()
+            with mock.patch.object(arm, 'parse_macho', parse_with_retop):
+                with self.assertRaisesRegex(ValueError, 'Fixed arm_init hash mismatch'):
+                    arm.build()
+            self.assertEqual(finished, [])
+        after = record.read_bytes() if record.is_file() else None
+        self.assertEqual(after, before)
+
+    def test_fixed_elf_hashes_match_literals(self):
+        def rolling(data):
+            h = 0
+            for byte in data:
+                h = (h * 33 + byte) & arm.M64
+            return h
+        for case in arm.CASES:
+            data = IMAGES[arm.CASES.index(case)].read_bytes()
+            img = arm.load_elf(data)
+            code = img['read'](arm.RAM + arm.CODE, arm.FIXED_CODE_END - arm.CODE)
+            block = img['read'](arm.RAM + arm.A_OFF, arm.A_SIZE)
+            with self.subTest(case=case):
+                self.assertEqual(rolling(code), arm.HASH_LITERALS['code'])
+                self.assertEqual(
+                    rolling(block),
+                    arm.HASH_LITERALS['arminit'][
+                        'arminitreloc' if case == 'arminitreloc' else 'base'])
+
     def test_window_byte_flips_host_snapshots(self):
         for case in arm.CASES:
             exp = expectation(case)
@@ -969,32 +1304,32 @@ class ModelUnit(unittest.TestCase):
                         idx = bad.index(P + before)
                         bad[idx:idx] = [copy_addr, P + skipped_off]
                         with self.assertRaises(ValueError):
-                            arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end), exp)
+                            arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end, exp.report_ranges), exp)
                     for forbidden_off, before in ((0x27c, 0x230), (0x2d0, 0x2f0)):
                         bad = list(events)
                         idx = bad.index(P + before)
                         bad[idx:idx] = [copy_addr, P + forbidden_off]
                         with self.assertRaises(ValueError):
-                            arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end), exp)
+                            arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end, exp.report_ranges), exp)
                     for merge in (0x230, 0x320, 0x368):
                         bad = list(events)
                         bad.remove(P + merge)
                         with self.assertRaises(ValueError):
-                            arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end), exp)
+                            arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end, exp.report_ranges), exp)
                         bad = list(events)
                         idx = bad.index(P + merge)
                         bad.insert(idx, P + merge)
                         with self.assertRaises(ValueError):
-                            arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end), exp)
+                            arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end, exp.report_ranges), exp)
                 else:
                     for merge in (0x230, 0x320, 0x368):
                         self.assertNotIn(P + merge, events)
                     for off in skipped + forbidden:
                         self.assertNotIn(P + off, events)
                 text = trace_text(events)
-                arm.verify_trace(arm.parse_trace(text, points, exp.report_end), exp)
+                arm.verify_trace(arm.parse_trace(text, points, exp.report_end, exp.report_ranges), exp)
                 # Without the synthetic filler blocks as well.
-                arm.verify_trace(arm.parse_trace(trace_text(events, filler=False), points, exp.report_end), exp)
+                arm.verify_trace(arm.parse_trace(trace_text(events, filler=False), points, exp.report_end, exp.report_ranges), exp)
 
     def test_trace_negatives_and_formats(self):
         exp = expectation('arminit')
@@ -1009,7 +1344,7 @@ class ModelUnit(unittest.TestCase):
             return original(text, pts)
         arm.xnu_smp.trace_events = counting
         try:
-            data = arm.parse_trace(valid, points, exp.report_end)
+            data = arm.parse_trace(valid, points, exp.report_end, exp.report_ranges)
         finally:
             arm.xnu_smp.trace_events = original
         self.assertEqual(len(calls), 1)
@@ -1032,7 +1367,7 @@ class ModelUnit(unittest.TestCase):
         lines = ['Trace 0: 0x7000000080 [00005001/%016x/00000521/ff020200] ' % p
                  for p in events]
         candidate = '\n'.join(lines[:7] + [cancel] + lines[7:]) + '\n'
-        self.assertEqual(arm.parse_trace(candidate, points, exp.report_end).cancels, 1)
+        self.assertEqual(arm.parse_trace(candidate, points, exp.report_end, exp.report_ranges).cancels, 1)
         arm.verify_trace(candidate, exp)
         with self.assertRaises(ValueError):
             arm.verify_trace(candidate.replace('before 0x7000000000 [%016x]' % pc,
@@ -1045,7 +1380,7 @@ class ModelUnit(unittest.TestCase):
         # Insert the rewind pair before the final report_end line.
         vlines = valid.splitlines(True)
         appended = ''.join(vlines[:-1]) + rewind + vlines[-1]
-        self.assertEqual(arm.parse_trace(appended, points, exp.report_end).rewinds, 1)
+        self.assertEqual(arm.parse_trace(appended, points, exp.report_end, exp.report_ranges).rewinds, 1)
         arm.verify_trace(appended, exp)
         guest_pc = exp.func_addr('_PE_init_platform')
         with self.assertRaises(ValueError):
@@ -1068,21 +1403,21 @@ class ModelUnit(unittest.TestCase):
                 for index in range(len(ev)):
                     bad = ev[:index] + ev[index + 1:]
                     with self.assertRaises(ValueError):
-                        arm.verify_trace(arm.parse_trace(trace_text(bad), points_c, exp_c.report_end), exp_c)
+                        arm.verify_trace(arm.parse_trace(trace_text(bad), points_c, exp_c.report_end, exp_c.report_ranges), exp_c)
                     bad = ev[:index] + [ev[index]] + ev[index:]
                     with self.assertRaises(ValueError):
-                        arm.verify_trace(arm.parse_trace(trace_text(bad), points_c, exp_c.report_end), exp_c)
+                        arm.verify_trace(arm.parse_trace(trace_text(bad), points_c, exp_c.report_end, exp_c.report_ranges), exp_c)
                 for index in range(len(ev) - 1):
                     if ev[index] != ev[index + 1]:
                         bad = list(ev)
                         bad[index], bad[index + 1] = bad[index + 1], bad[index]
                         with self.assertRaises(ValueError):
-                            arm.verify_trace(arm.parse_trace(trace_text(bad), points_c, exp_c.report_end), exp_c)
+                            arm.verify_trace(arm.parse_trace(trace_text(bad), points_c, exp_c.report_end, exp_c.report_ranges), exp_c)
                 for bad in (ev[:-1], ev[:-2], ev + [arm.RAM + arm.REPORT_END],
                             ev + [arm.V + arm.A_OFF],
                             ev[:-1] + [arm.V + arm.A_OFF, ev[-1]]):
                     with self.assertRaises(ValueError):
-                        arm.verify_trace(arm.parse_trace(trace_text(bad), points_c, exp_c.report_end), exp_c)
+                        arm.verify_trace(arm.parse_trace(trace_text(bad), points_c, exp_c.report_end, exp_c.report_ranges), exp_c)
         # Wrong CPU, orphan/mismatched cancellation, unknown lines.
         self._reject(events[:-1], exp, points, extra='Trace 1: 0x7000000000 '
                      '[00005001/%016x/00000521/ff020200]' % events[0])
@@ -1099,16 +1434,16 @@ class ModelUnit(unittest.TestCase):
             bad.insert(-1, bad_pc)
             with self.subTest(alias=hex(bad_pc)):
                 with self.assertRaises(ValueError):
-                    arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end), exp)
+                    arm.verify_trace(arm.parse_trace(trace_text(bad), points, exp.report_end, exp.report_ranges), exp)
         # Folding the whole high sequence onto the physical alias is rejected.
         folded = [arm.RAM + (pc - arm.V) if arm.V <= pc < arm.V + arm.IMAGE_END else pc
                   for pc in events]
         with self.assertRaises(ValueError):
-            arm.verify_trace(arm.parse_trace(trace_text(folded), points, exp.report_end), exp)
+            arm.verify_trace(arm.parse_trace(trace_text(folded), points, exp.report_end, exp.report_ranges), exp)
         # Positive traces tolerate a +6c4 TB entry inside the retained block.
         extra_6c4 = list(events)
         extra_6c4.insert(-2, arm.V + arm.A_OFF + 0x6c4)
-        arm.verify_trace(arm.parse_trace(trace_text(extra_6c4), points, exp.report_end), exp)
+        arm.verify_trace(arm.parse_trace(trace_text(extra_6c4), points, exp.report_end, exp.report_ranges), exp)
         # Negative cases explicitly reject +6c4 and stop 1.
         for case in arm.NEGATIVE_CASES:
             exp_n = expectation(case)
@@ -1119,11 +1454,169 @@ class ModelUnit(unittest.TestCase):
                 bad.insert(where, arm.V + arm.A_OFF + 0x6c4)
                 with self.subTest(case=case, where=where):
                     with self.assertRaises(ValueError):
-                        arm.verify_trace(arm.parse_trace(trace_text(bad), points_n, exp_n.report_end), exp_n)
+                        arm.verify_trace(arm.parse_trace(trace_text(bad), points_n, exp_n.report_end, exp_n.report_ranges), exp_n)
             bad = list(ev)
             bad.insert(-1, exp_n.stop_addr('_thread_bootstrap'))
             with self.assertRaises(ValueError):
-                arm.verify_trace(arm.parse_trace(trace_text(bad), points_n, exp_n.report_end), exp_n)
+                arm.verify_trace(arm.parse_trace(trace_text(bad), points_n, exp_n.report_end, exp_n.report_ranges), exp_n)
+
+    def test_trace_rejects_report_rodata_and_phase_reversal(self):
+        """Review r3 finding 2: rodata is not executable and phases are one-way."""
+        exp = expectation('arminit')
+        events = exp.events
+
+        def insert_before_end(pc):
+            bad = list(events)
+            bad.insert(-1, pc)
+            return trace_text(bad)
+
+        def with_rewind(text, pc):
+            pair = ('cpu_io_recompile: rewound execution of TB to %016x\n'
+                    'Trace 0: 0x70000000f0 [00005001/%016x/00000421/ff031201] text\n'
+                    % (pc, pc))
+            rows = text.splitlines(True)
+            return ''.join(rows[:-1]) + pair + rows[-1]
+
+        valid = trace_text(events)
+        for pc in (arm.RAM + 0x7d858, arm.RAM + 0x7d98c):
+            with self.subTest(direct=hex(pc)):
+                with self.assertRaises(ValueError):
+                    arm.verify_trace(insert_before_end(pc), exp)
+            with self.subTest(rewind=hex(pc)):
+                with self.assertRaises(ValueError):
+                    arm.verify_trace(with_rewind(valid, pc), exp)
+
+        after_first_low = [events[0], arm.V + arm.STOP_ENTRY + 4] + list(events[1:])
+        with self.subTest(case='capture alias after first low event'):
+            with self.assertRaises(ValueError):
+                arm.verify_trace(trace_text(after_first_low), exp)
+        before_a = [events[0], arm.V + arm.A_OFF + 8] + list(events[1:])
+        with self.subTest(case='high TB before A entry'):
+            with self.assertRaisesRegex(ValueError, 'High TB entry before A entry'):
+                arm.verify_trace(trace_text(before_a), exp)
+
+        for case in arm.CASES:
+            exp_c = expectation(case)
+            ev = list(exp_c.events)
+            marker = ev[-2]
+            self.assertIn(marker, (exp_c.stop_addr('_thread_bootstrap'),
+                                   exp_c.stop_addr('_panic'), arm.V + arm.VECTORS))
+            ev.insert(len(ev) - 1, arm.V + arm.A_OFF + 4)
+            with self.subTest(case=case, after_stop_or_vector=True):
+                with self.assertRaises(ValueError):
+                    arm.verify_trace(trace_text(ev), exp_c)
+
+    def test_report_code_layout_comes_from_elf_symbols(self):
+        """Review r3 finding 2: executable report bounds are ELF symbol ranges."""
+        for case in arm.CASES:
+            exp = expectation(case)
+            data = IMAGES[arm.CASES.index(case)].read_bytes()
+            funcs, data_syms = elf_report_symbols(data)
+            name = arm.RAM + arm.REPORT
+            self.assertEqual(funcs[0][0], name)
+            self.assertEqual(
+                tuple(exp.report_ranges),
+                tuple((v - arm.RAM, v + size - arm.RAM) for v, size, _ in funcs))
+            self.assertEqual(exp.report_end,
+                             max(v + size for v, size, _ in funcs))
+            self.assertEqual(exp.report_section_end,
+                             arm.report_code_layout(data)['section_end'])
+            self.assertEqual(exp.report_data_start,
+                             min(v for v, _, _ in data_syms))
+            self.assertLess(exp.report_end, exp.report_section_end)
+            # Code and read-only data ranges are disjoint in the bound model.
+            code = set()
+            for start, end in exp.report_ranges:
+                code.update(range(start, end))
+            for value, size, _ in data_syms:
+                with self.subTest(case=case, data=hex(value)):
+                    self.assertFalse(any(value + i - arm.RAM in code
+                                         for i in range(max(size, 1))))
+        data = IMAGES[0].read_bytes()
+        with self.subTest(mutation='function spans into rodata'):
+            bad = mutate_report_symbol(data, b'field', 'size', 0x120)
+            with self.assertRaises(ValueError):
+                arm.report_code_layout(bad)
+        with self.subTest(mutation='data symbol inside code'):
+            bad = mutate_report_symbol(data, b'GUARD_ADDR', 'value', arm.RAM + 0x7d100)
+            with self.assertRaises(ValueError):
+                arm.report_code_layout(bad)
+        with self.subTest(mutation='zero size function'):
+            bad = mutate_report_symbol(data, b'field', 'size', 0)
+            with self.assertRaises(ValueError):
+                arm.report_code_layout(bad)
+
+    def test_trace_every_phase_rejects_cross_phase_data_and_unaligned(self):
+        """Self-check b: each phase rejects other-phase code, data and misalignment."""
+        def build(case):
+            exp = expectation(case)
+            ev = exp.events
+            lines = []
+            host = [0x7000000000]
+            def add(pc):
+                lines.append('Trace 0: 0x%x [00005001/%016x/00000421/ff020200] '
+                             % (host[0], pc))
+                host[0] += 0x80
+            add(arm.RAM + arm.ENTRY)
+            for pc in ev[:5]:
+                add(pc)
+            ends = {}
+            ends['entry'] = len(lines)
+            self.assertEqual(ev[5], arm.V + arm.A_OFF)
+            add(ev[5])
+            add(arm.V + arm.A_OFF + 8)
+            for pc in ev[6:-2]:
+                add(pc)
+            ends['high'] = len(lines)
+            add(ev[-2])
+            ends['stop'] = len(lines)
+            if ev[-2] == arm.V + arm.VECTORS:
+                add(arm.V + arm.TRAP)
+            add(arm.V + arm.STOP_ENTRY)
+            add(arm.RAM + arm.IDENTITY)
+            ends['capture'] = len(lines)
+            add(arm.RAM + arm.REPORT)
+            add(arm.RAM + 0x7d5b0)
+            ends['report'] = len(lines)
+            add(ev[-1])
+            ends['end'] = len(lines)
+            return exp, ev, lines, ends
+
+        inserts = {
+            'entry': (arm.RAM + 0x7d5b0, arm.RAM + arm.TREE + 4,
+                      arm.RAM + arm.START + 2),
+            'high': (arm.V + arm.TRAP, arm.RAM + arm.TREE + 4,
+                     arm.V + arm.A_OFF + 8 + 2),
+            'stop': (arm.V + arm.A_OFF + 8, arm.RAM + arm.TREE + 4,
+                     None),
+            'capture': (arm.V + arm.A_OFF + 8, arm.RAM + arm.TREE + 4,
+                        arm.V + arm.STOP_ENTRY + 2),
+            'report': (arm.V + arm.A_OFF + 8, arm.RAM + 0x7d858,
+                       arm.RAM + arm.REPORT + 2),
+            'end': (arm.RAM + arm.REPORT_END, arm.RAM + arm.TREE + 4,
+                    arm.RAM + arm.REPORT_END + 2),
+        }
+        host = 0x7000001000
+        for case in arm.CASES:
+            exp, ev, lines, ends = build(case)
+            good = '\n'.join(lines) + '\n'
+            with self.subTest(case=case, phase='positive'):
+                arm.verify_trace(good, exp)
+            for phase, index in ends.items():
+                other, data, unaligned = inserts[phase]
+                if phase == 'stop':
+                    unaligned = ev[-2] + 2
+                for label, pc in (('other phase code', other),
+                                  ('data address', data),
+                                  ('unaligned', unaligned)):
+                    candidate = list(lines)
+                    candidate.insert(index, 'Trace 0: 0x%x [00005001/%016x/'
+                                     '00000421/ff020200] ' % (host, pc))
+                    host += 0x80
+                    text = '\n'.join(candidate) + '\n'
+                    with self.subTest(case=case, phase=phase, insert=label):
+                        with self.assertRaises(ValueError):
+                            arm.verify_trace(text, exp)
 
     def _reject(self, events, exp, points, extra=None):
         text = trace_text(events)
@@ -1179,6 +1672,10 @@ class ModelUnit(unittest.TestCase):
         early = trace_text([arm.RAM + arm.REPORT + 0x40] + list(events))
         reject_text(early, 'early report TB')
 
+        boundary = list(events)
+        boundary.insert(1, arm.RAM + arm.ENTRY + arm.ENTRY_SIZE)
+        reject_text(trace_text(boundary), 'entry stub end')
+
         late_entry = list(events[:-1]) + [arm.RAM + arm.ENTRY, events[-1]]
         reject_text(trace_text(late_entry), 'entry TB after high phase')
 
@@ -1224,6 +1721,46 @@ class ModelUnit(unittest.TestCase):
             arm.verify_trace(trace_text(bad), tree_exp)
 
     # ---- F1/F7 process and preflight ------------------------------------
+    def test_sender_names_and_signal_stderr_exact_bytes(self):
+        """Review r3 finding 3: raw argv[0] bytes, no charset/bracket/size limit."""
+        pid = 4242
+        prefix = b'qemu-system-aarch64: terminating on signal 15 from pid %d (' % pid
+        names = {
+            'chinese path': '/opt/虚拟环境/bin/qemu-system-aarch64'.encode('utf-8'),
+            'brackets': b'/opt/venv (copy 2)/bin/python3',
+            'over 154 bytes': b'/' + b'deep/' * 40 + b'python3',
+        }
+        self.assertGreater(len(names['over 154 bytes']), 154)
+        for label, name in names.items():
+            good = prefix + name + b')\n'
+            with self.subTest(label=label):
+                self.assertTrue(arm._signal_stderr(pid, good, (name,)))
+                self.assertFalse(arm._signal_stderr(pid, good, (b'<unknown process>',)))
+                self.assertFalse(arm._signal_stderr(pid + 1, good, (name,)))
+                self.assertFalse(arm._signal_stderr(
+                    pid, good.replace(b'signal 15', b'signal 2 '), (name,)))
+                self.assertFalse(arm._signal_stderr(pid, good + b'x', (name,)))
+                self.assertFalse(arm._signal_stderr(pid, good + b'\n', (name,)))
+                self.assertFalse(arm._signal_stderr(pid, good[:-1], (name,)))
+                self.assertFalse(arm._signal_stderr(
+                    pid, prefix + b'other-process' + b')\n', (name,)))
+        self.assertFalse(arm._signal_stderr(
+            pid, b'a' * (arm.SENDER_DIAGNOSTIC_LIMIT + 1), (b'a',)))
+        # /proc fallback and raw first-field extraction.
+        proc = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, proc)
+        self.assertEqual(arm._sender_names(pid, proc_root=proc), (b'<unknown process>',))
+        entry = proc / str(pid)
+        entry.mkdir()
+        raw = b'\xe4\xb8\xad\xe6\x96\x87 (x)/py'
+        (entry / 'cmdline').write_bytes(raw + b'\0--flag\0')
+        self.assertEqual(arm._sender_names(pid, proc_root=proc), (raw,))
+        (entry / 'cmdline').write_bytes(b'\0arg')
+        self.assertEqual(arm._sender_names(pid, proc_root=proc), (b'',))
+        long_name = b'/' + b'l' * 200
+        (entry / 'cmdline').write_bytes(long_name + b'\0x')
+        self.assertEqual(arm._sender_names(pid, proc_root=proc), (long_name,))
+
     def test_boot_preflight_requires_before_inputs(self):
         original_require = arm.build_manifest.require
         def failing_require(targets):
@@ -1329,6 +1866,10 @@ class ModelUnit(unittest.TestCase):
                 mock.patch.object(arm, 'generate_elf',
                                   side_effect=lambda case, *a: Path('out/virt/' + case + '.elf')), \
                 mock.patch.object(arm, 'Expectation', side_effect=lambda case: object()), \
+                mock.patch.object(
+                    arm, 'elf_fixed_hashes',
+                    return_value=(arm.HASH_LITERALS['code'],
+                                  arm.HASH_LITERALS['arminit']['base'])), \
                 mock.patch.object(arm, 'check_elf',
                                   side_effect=[None, ValueError('second image bad')]):
             with self.assertRaises(ValueError):
@@ -1346,17 +1887,25 @@ class ModelUnit(unittest.TestCase):
         trace_path.write_bytes(trace_text(exp.events, filler=True, symbol=True).encode('ascii'))
         script = tmp / 'qemu-system-aarch64'
         script.write_text("""#!@PY@
+import base64 as _b64
 import json, os, signal, sys, time
 mode = os.environ.get('FAKE_MODE', 'valid_unknown')
 status_path = os.environ['FAKE_STATUS']
 def write_status(**kw):
     with open(status_path, 'w') as handle:
         json.dump(kw, handle)
-def line(proc='<unknown process>', pid=None, suffix='\\n'):
+def proc_name():
+    raw = os.environb.get(b'FAKE_PROC_B64')
+    if raw is None:
+        return b'<unknown process>'
+    return _b64.b64decode(raw)
+def line(proc=None, pid=None, suffix=b'\\n'):
+    if proc is None:
+        proc = proc_name()
     if pid is None:
         pid = os.getppid()
-    return ('qemu-system-aarch64: terminating on signal 15 from pid %d (%s)%s'
-            % (pid, proc, suffix))
+    return (b'qemu-system-aarch64: terminating on signal 15 from pid %d (' % pid
+            + proc + b')' + suffix)
 def finish(code):
     write_status(started=True, exit=code, term=0)
     try:
@@ -1380,26 +1929,26 @@ if kind == 'ignore':
 else:
     def handler(signum, frame_obj):
         if kind == 'name':
-            text = line(os.environ.get('FAKE_PROC', '<unknown process>'))
+            text = line()
         elif kind == 'extra_lf':
-            text = line() + '\\n'
+            text = line() + b'\\n'
         elif kind == 'no_newline':
-            text = line(suffix='')
+            text = line(suffix=b'')
         elif kind == 'extra_bytes':
-            text = line() + 'x\\n'
+            text = line() + b'x\\n'
         elif kind == 'wrong_pid':
             text = line(pid=1)
         elif kind == 'empty':
-            text = ''
+            text = b''
         elif kind == 'bad_proc':
-            text = line('other-process')
+            text = line(b'other-process')
         elif kind == 'noise':
-            text = line() + 'qemu: extra diagnostic\\n'
+            text = line() + b'qemu: extra diagnostic\\n'
         else:
             raise AssertionError(kind)
         if text:
-            sys.stderr.write(text)
-            sys.stderr.flush()
+            sys.stderr.buffer.write(text)
+            sys.stderr.buffer.flush()
         write_status(started=True, exit=0, term=1)
         os._exit(0)
     signal.signal(signal.SIGTERM, handler)
@@ -1425,6 +1974,7 @@ elif mode == 'extra':
 elif mode == 'no_output_exit7':
     finish(7)
 elif mode == 'tail_marker':
+    write_trace()
     os.write(1, b'ARM-INIT-END\\n'); finish(0)
 elif mode == 'delayed':
     os.write(1, frame); time.sleep(0.15); write_trace()
@@ -1445,7 +1995,8 @@ else:
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
         status_path.write_text('{}')
         old_path = os.environ.get('PATH', '')
-        keys = ('FAKE_MODE', 'FAKE_FRAME', 'FAKE_TRACE', 'FAKE_STATUS', 'FAKE_PROC')
+        keys = ('FAKE_MODE', 'FAKE_FRAME', 'FAKE_TRACE', 'FAKE_STATUS',
+                'FAKE_PROC_B64')
         old_env = {k: os.environ.get(k) for k in keys}
         os.environ['PATH'] = str(tmp) + os.pathsep + old_path
         os.environ['FAKE_FRAME'] = str(frame_path)
@@ -1455,6 +2006,9 @@ else:
         def reset(mode):
             status_path.write_text('{}')
             os.environ['FAKE_MODE'] = mode
+
+        def set_proc(raw):
+            os.environ['FAKE_PROC_B64'] = base64.b64encode(raw).decode('ascii')
 
         def status():
             return json.loads(status_path.read_text())
@@ -1471,8 +2025,7 @@ else:
                     ('exit7', {'exit': 7, 'term': 0}),
                     ('cr', {'exit': 0, 'term': 0}),
                     ('extra', {'exit': 0, 'term': 0}),
-                    ('no_output_exit7', {'exit': 7, 'term': 0}),
-                    ('tail_marker', {'exit': 0, 'term': 0})):
+                    ('no_output_exit7', {'exit': 7, 'term': 0})):
                 reset(mode)
                 with self.subTest(mode=mode):
                     with self.assertRaises(ValueError):
@@ -1480,11 +2033,17 @@ else:
                     got = status()
                     self.assertEqual(got['exit'], expected['exit'])
                     self.assertEqual(got['term'], expected['term'])
+            # A tail marker with a valid trace is rejected as an incomplete frame.
+            reset('tail_marker')
+            with self.assertRaisesRegex(ValueError, 'Unexpected frame line count'):
+                arm.boot('arminit', timeout=5)
+            self.assertEqual(status()['exit'], 0)
+            self.assertEqual(status()['term'], 0)
             allowed = arm._sender_names(os.getpid())
-            self.assertIn('<unknown process>', allowed)
+            self.assertTrue(all(isinstance(name, bytes) for name in allowed))
             for index, name in enumerate(allowed):
                 reset('valid')
-                os.environ['FAKE_PROC'] = name
+                set_proc(name)
                 with self.subTest(sender=index):
                     result = arm.boot('arminit', timeout=5)
                     self.assertEqual(result.termination, 'signal')
@@ -1492,23 +2051,36 @@ else:
                     self.assertEqual(result.events, exp.events)
                     self.assertEqual(status()['exit'], 0)
                     self.assertEqual(status()['term'], 1)
+            # Synthetic raw sender names (Chinese, brackets, >154 bytes) accepted.
+            for index, raw in enumerate((
+                    '/opt/虚拟环境/bin/qemu-system-aarch64'.encode('utf-8'),
+                    b'/opt/venv (copy 2)/bin/python3',
+                    b'/' + b'p' * 160 + b'/qemu-system-aarch64')):
+                self.assertGreaterEqual(len(raw), 15)
+                reset('valid')
+                set_proc(raw)
+                with self.subTest(raw_sender=index):
+                    with mock.patch.object(arm, '_sender_names',
+                                           lambda pid, raw=raw: (raw,)):
+                        result = arm.boot('arminit', timeout=5)
+                    self.assertEqual(result.termination, 'signal')
+                    self.assertEqual(result.returncode, 0)
             # Direct contract checks for exact single-line diagnostics.
             pid = os.getpid()
-            line = 'qemu-system-aarch64: terminating on signal 15 from pid %d (%%s)' % pid
+            prefix = (b'qemu-system-aarch64: terminating on signal 15 from pid %d ('
+                      % pid)
             for name in allowed:
-                self.assertTrue(arm._signal_stderr(pid, (line % name + '\n').encode(),
-                                                   allowed))
-            for bad in (line % allowed[0], line % allowed[0] + '\n\n',
-                        line % 'other-process' + '\n',
-                        ('qemu-system-aarch64: terminating on signal 15 from pid %d (%s)\n'
-                         % (pid + 1, allowed[0])), b''):
-                self.assertFalse(arm._signal_stderr(pid, bad.encode()
-                                                    if isinstance(bad, str) else bad, allowed))
+                self.assertTrue(arm._signal_stderr(pid, prefix + name + b')\n', allowed))
+            for bad in (prefix + allowed[0] + b')', prefix + allowed[0] + b')\n\n',
+                        prefix + b'other-process' + b')\n',
+                        (b'qemu-system-aarch64: terminating on signal 15 from pid %d ('
+                         % (pid + 1)) + allowed[0] + b')\n', b''):
+                self.assertFalse(arm._signal_stderr(pid, bad, allowed))
             reset('valid')
-            os.environ['FAKE_PROC'] = 'other-process'
+            set_proc(b'other-process')
             with self.assertRaises(ValueError):
                 arm.boot('arminit', timeout=5)
-            os.environ['FAKE_PROC'] = '<unknown process>'
+            set_proc(b'<unknown process>')
             reset('exit0')
             result = arm.boot('arminit', timeout=5)
             self.assertEqual(result.termination, 'exit')
@@ -1575,11 +2147,39 @@ else:
         self.assertIn('<unknown process>', text)
         self.assertIn('/proc/<pid>/cmdline', text)
         self.assertIn('发送者进程名', text)
+        self.assertIn('变长十六进制', text)
+        self.assertIn('rewind 目标固定为 16 位十六进制', text)
+        self.assertNotIn('[<f1>/<16hex PC>', text)
+        self.assertIn('pageoff_scale', text)
+        self.assertIn('编码位', text)
+        self.assertIn('固定哈希', text)
+        self.assertIn('单向的六阶段顺序', text)
+        self.assertIn('STT_FUNC', text)
+        self.assertIn('只读数据区', text)
+        self.assertIn('SENDER_DIAGNOSTIC_LIMIT', text)
+        self.assertIn('# independent-hash-recompute', text)
+        self.assertIn('R3 返工校正', text)
         block = text[text.index('## 验证命令'):]
         self.assertLess(block.index('xnu_arminit.build()'),
                         block.index('unittest test_xnu_arminit'))
         self.assertLess(block.index('unittest test_xnu_arminit'),
                         block.index('qemu_check.py'))
+
+    def test_documented_independent_hash_recompute(self):
+        text = Path('ARM-INIT.md').read_text()
+        marker = '# independent-hash-recompute'
+        self.assertIn(marker, text)
+        start = text.rfind('\n', 0, text.index(marker)) + 1
+        self.assertNotEqual(text.rfind("python3 - <<'PY'", 0, start), -1)
+        end = text.index('\n  PY\n', start)
+        script = textwrap.dedent(text[start:end] + '\n')
+        result = subprocess.run([sys.executable, '-'], input=script, text=True,
+                                capture_output=True, cwd=arm.ROOT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('base 0xc3c32e3aad978a9c 0x241bc51b983492a7 True True',
+                      result.stdout)
+        self.assertIn('arminitreloc 0xc3c32e3aad978a9c 0xd55fadbe4caa48af True True',
+                      result.stdout)
 
 
 @unittest.skipUnless(HAVE_OBJECTS and HAVE_IMAGES and HAVE_QEMU,

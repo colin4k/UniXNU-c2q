@@ -161,15 +161,15 @@
 1. 自行退出：退出码必须为 0 且 stderr 必须为空；
 2. 主动 `SIGTERM`：退出码必须为 0，stderr 必须整体匹配且仅匹配一行 `qemu-system-aarch64: terminating on signal 15 from pid <本进程 pid> (<发送者进程名>)\n`，含唯一的行尾 LF；空诊断、缺失行尾、多一个 LF、额外字节、错误 pid、错误信号或 stderr 噪声一律拒绝。
 
-括号里的名字是**发送信号的本进程**的进程名，由 QEMU `qemu_kill_report` 调 `qemu_get_pid_name(shutdown_pid)` 得到，不是 QEMU 自己的名字：Linux（CI QEMU 10.2.1）读 `/proc/<pid>/cmdline` 的第一个 NUL 结束字符串，即本进程的 `argv[0]`（CI 以 `python3 -m unittest -v` 启动时为 `python3`）；macOS（本机 QEMU 11.2.0）没有 `/proc`，`qemu_get_pid_name` 返回 NULL，输出 `<unknown process>`。实现按同一来源在运行时从自己的 `/proc/self/cmdline` 推出允许的 Linux 写法（本机则只有 `<unknown process>`），不硬编码猜测的进程名；除这些实际发送者写法之外的任何名字都拒绝。CI 日志不打印 stderr 原文，故 10.2.1 的原始行未直接展示，只能由本规则的严格校验在 CI 通过来印证。
+括号里的名字是**发送信号的本进程**的进程名，由 QEMU `qemu_kill_report` 调 `qemu_get_pid_name(shutdown_pid)` 得到，不是 QEMU 自己的名字：Linux（CI QEMU 10.2.1）用 `g_file_get_contents` 读整个 `/proc/<pid>/cmdline`，`printf("%s")` 止于第一个 NUL，所以打印的是本进程 `argv[0]` 的**原始字节**（CI 以 `python3 -m unittest -v` 启动时为 `python3`）；macOS（本机 QEMU 11.2.0）没有 `/proc`，`qemu_get_pid_name` 返回 NULL，输出固定写法 `<unknown process>`。实现按同一来源在运行时从自己的 `/proc/self/cmdline` 取首字段原始字节，用**按字节比较整行**的方式核对：固定前缀、已知本进程 pid、该首字段原始字节、固定后缀 `)\n`，`data == prefix + name + suffix`。因此**不限制字符集**、**不排除括号**、**不设 128 字节上限**，只保留整条诊断 4096 字节的总量上限（`SENDER_DIAGNOSTIC_LIMIT`，与 stderr 捕获上限一致）；"唯一行尾"由整行相等保证，缺行尾、多一个 LF、任何多余字节都拒绝。无法读取 `/proc/<pid>/cmdline`（无 `/proc` 的平台或读取失败）时只允许 QEMU 的固定写法 `<unknown process>`；能读取时允许首字段原始字节（首字段为空则允许空名字，对应 QEMU 输出 `()`；同一行中后续参数不参与），非 UTF-8 字节原样保留。测试覆盖：中文路径、带括号路径、154 字节以上路径均被接受；错误名字、错误 pid、错误信号、多余字节、多一行均被拒绝；`/proc` 缺失、首字段为空、多参数与长名字、非 UTF-8 字节的 `_sender_names` 回退与解析，以及经替身进程以原始字节写出中文/括号/长名字诊断的 `boot()` 路径。CI 日志不打印 stderr 原文，故 10.2.1 的原始行未直接展示，只能由本规则的严格校验在 CI 通过来印证。
 
 `arm` 串口输出拒绝任何 `\r`，只接受客体按约定发出的 LF 行尾，不做全局 CR 删除；帧后余字节、非 ASCII、非 0 退出、超时、需要强杀或缺失 `REPORT_END` 一律失败。替身测试在输出任何字节之前就安装最终的信号处理方式（合法处理器、静默退出处理器或 `SIG_IGN`），每个用例都读取替身写出的实际退出码与是否收到信号，而不依赖固定短延时排序；覆盖合法收工（运行时允许的全部发送者写法）、缺行尾、多 LF、额外字节、错误 pid、空 stderr、错误进程名、stderr 噪声、自行退出 0（stderr 空）、自行以 7 退出、帧插 CR、帧后余字节、无输出 exit 7、仅尾标记、延迟写轨迹后正常收工、缺 `REPORT_END` 超时、忽略 `SIGTERM` 与纯静默挂起。相关测试在本机连续运行 20 次全部通过。
 
 ### 轨迹与 `cpu_io_recompile`（F5）
 
-`parse_trace` 先逐行校验原始文本：必须以 LF 结尾、无 `\r`、无空行和未知行；只允许 CPU 0 的 `Trace` 行（格式 `Trace 0: 0x<host> [<f1>/<16hex PC>/<f3>/<f4>]`，可带 QEMU 11.2 追加的符号名）、紧邻配对的 `Stopped execution of TB chain before 0x<host> [<16hex PC>]` 与 `cpu_io_recompile: rewound execution of TB to <16hex PC>`；所有客体 PC（`Trace`、取消行 PC、rewind 目标）必须 4 字节对齐。取消配对按原始字符串严格比较 host 地址，不做大小写折叠，错配即拒绝。校验原始行后只调用一次 `xnu_smp.trace_events` 完成取消/重试配对，不另写配对逻辑，也不修改 `xnu_smp.py`。随后按执行阶段把事件投影到观测点全集：非观测 TB 只允许落在该阶段的实际代码区间——入口阶段为 entry stub `[0x1000,0x1020)`、`start.o` 实际文本 `[0x4000,0x4000+len(start_text))`、TTB 16 字节；高位阶段为已放置函数的真实函数体（不含对齐 NOP 填充）、保留的 A 六段、停点表 7 个 8 字节表项、`trap_entry` 指令段与 `stop_entry..identity` 指令段；报告阶段为低位 `identity_entry` 段、低 `report_end` 桩与 ELF `.report` 节实际范围 `[0x4007d000,0x4007d98d)`（本机链接结果，运行时从 `.report` 节头读取，不用预算上界）。阶段只能按 入口→高位→报告 推进，反向或提前的 TB 一律拒绝；填充（如高地址 `+0x7cb80`、`trap_entry` 后填充、函数间 NOP `+0x395cc`）、常量字面量（如高地址 `+0x7cb00`）、另一别名（高地址 `+0x7cc40`、低/高别名混用）与对齐错误（如 `R+0x7d001`、`V+A+0x6c6`）全部拒绝；正向样本不在开头预置报告 TB，报告段 TB 只在报告阶段出现。`arm_initreloc`、`arminitmap`、`arminittree` 三个负例显式拒绝观测到 `A+0x6c4`、停点 1 或成功标记；正例允许 `+0x6c4` 作为保留区内可忽略 TB。`cpu_io_recompile: rewound execution of TB to <PC>` 只在实际 `.report` 节范围内接受且必须紧跟同 PC 的 `Trace` 行（例如 `R+0x7fffc` 或 `R+0x7d001` 的 rewind 均拒绝）；它不进入观测点集合，不会造成观测点重复或丢失（本机 11.2.0 实测约 14 万行，配对后事件数不变；CI 10.2.1 同样通过）。轨迹文件末行换行必须完整，截断直接拒绝。
+`parse_trace` 先逐行校验原始文本：必须以 LF 结尾、无 `\r`、无空行和未知行；只允许 CPU 0 的 `Trace` 行（格式 `Trace 0: 0x<host> [<f1>/<PC>/<f3>/<f4>]`，可带 QEMU 11.2 追加的符号名）、紧邻配对的 `Stopped execution of TB chain before 0x<host> [<PC>]` 与 `cpu_io_recompile: rewound execution of TB to <16hex PC>`。**PC 位数**：`Trace` 行与取消行的 host 和客体 PC 正则接受**变长十六进制**（可省略低位前导零），按数值解析和比较；rewind 目标固定为 16 位十六进制。所有客体 PC（`Trace`、取消行 PC、rewind 目标）必须 4 字节对齐。取消配对按原始字符串严格比较 host 地址，不做大小写折叠，错配即拒绝。校验原始行后只调用一次 `xnu_smp.trace_events` 完成取消/重试配对，不另写配对逻辑，也不修改 `xnu_smp.py`。随后用**一条单向的六阶段顺序**约束全部 TB（观测点、可忽略 TB 与 rewind 行都受约束；进入后一阶段不能回到前一阶段，且高别名 TB 只能出现在 `A:entry` 观测之后）：局部低位入口链 → A 入口之后的高位执行 → 停点或向量 → 捕获 → 低位报告 → 结束。每个阶段只接受该阶段的真实代码区间（低位/高位别名分别限定）：入口阶段为 entry stub `[0x1000,0x1020)`、`start.o` 实际文本 `[0x4000,0x4000+len(start_text))`、TTB 16 字节；高位阶段为已放置函数的真实函数体（不含对齐 NOP 填充）和保留的 A 六段；停点/向量阶段为停点表 7 个 8 字节表项与向量入口 `[V+0xb000,V+0xb004)`；捕获阶段为高别名 `trap_entry` `[V+0x7c880,V+0x7c89c)`、`stop_entry..identity` `[V+0x7c8c0,V+0x7c90c)` 与低位 `identity_entry` `[0x4007c90c,0x4007c96c)`；报告阶段为最终 ELF 符号表给出的 `.report` 指令函数区；结束阶段为低 `report_end` 桩 `[0x4007cc40,0x4007cc48)`。**报告程序的指令区与只读数据区分离**：链接脚本把 `.text`/`.text.*`/`.rodata`/`.rodata.*` 合入同一个 `.report` 节，因此 `report_code_layout` 从最终 ELF 的 `.symtab` 读取 `.report` 内的 `STT_FUNC` 符号作为可执行区间（本机为 `report_main`/`hash_region`/`text`/`field`，即 `[0x4007d000,0x4007d854)`），并要求 `$d` 映射符号与 `STT_OBJECT`（`GUARD_ADDR`、`HEX`）不与指令区重叠；`check_elf` 绑定报告代码结束地址、代码区间、节结束地址与数据起始地址并要求重复检查一致，区间不写成预算常量。`.report` 的只读数据（例如 `R+0x7d858` 的 `$d.1`/`GUARD_ADDR` 与 `R+0x7d98c`）不属于任何可执行区间，直接或带 rewind 的 TB 都被拒绝；rewind 目标必须落在报告指令函数区间内且紧跟同 PC 的 `Trace` 行。观测点也按标签映射到阶段并核对落在该阶段真实代码区间，缺失或倒退一律拒绝。填充（如高地址 `+0x7cb80`、`trap_entry` 后填充、函数间 NOP `+0x395cc`）、常量字面量（如高地址 `+0x7cb00`）、另一别名（高地址 `+0x7cc40`、低/高别名混用）与对齐错误（如 `R+0x7d001`、`V+A+0x6c6`）全部拒绝；首个低位事件后插入高别名捕获地址 `V+0x7c8c4`、五例在停点或向量之后插入 `V+A+0x4` 均因进入后一阶段后回到前一阶段或区间不符被拒绝；正向样本不再在 A 之前插入停点地址，改为 A 入口之后的高位可忽略 TB。**跨阶段例外**：合法执行在捕获阶段内部从高别名停点/trap 桩切到低位 `identity_entry`（页表切换发生在 `stop_entry..identity` 的 `br x25` 之后），本实现把两种别名都限定在“捕获”阶段并限定到上述具体地址区间，因此不需要任何跨阶段例外；`arm_initreloc`、`arminitmap`、`arminittree` 三个负例显式拒绝观测到 `A+0x6c4`、停点 1 或成功标记；正例允许 `+0x6c4` 作为保留区内可忽略 TB。它不进入观测点集合，不会造成观测点重复或丢失（本机 11.2.0 实测约 14 万行，配对后事件数不变；CI 10.2.1 同样通过）。轨迹文件末行换行必须完整，截断直接拒绝。
 
-## T-2-2 实现（含 r3 返工）
+## T-2-2 实现（含 r3、r4 返工）
 
 - 文件：`xnu_arminit.py`（严格链接器、固定布局、固定字面量独立模型与反向解码、串口帧解析、阶段化原始轨迹解析、QEMU 启动与严格收工核对）、`early/arminit.S`（入口/向量/报告与停点骨架，数据由构建脚本替换）、`test_xnu_arminit.py`（主机模型、契约变异、五类生成器变异、阶段轨迹与五例真实快照）、`build_manifest.py` 新增 `arminit` 阶段（`sources → cold → smp → arminit → early → efi`）、`.github/workflows/check.yml` 在 `xnu_cold` 之后执行 `python3 -c "import xnu_arminit; xnu_arminit.build()"`。
 - 清单：`arminit` 阶段 5 个 `image-adt` 目标（`out/virt/arminit.elf`、`arminitargs.elf`、`arminitmap.elf`、`arminitreloc.elf`、`arminittree.elf`），选项集合为空；输入 = 本轮早期文件 97 + `out/xnu-objects` 49（O2）+ `out/integration/mock.adt`（由 `sources` 阶段生成，非 `build_board.py`） + `P_MODULES` 16 个 `.py` + `xnu_arminit.py`，共 164 项（P/Q 模块表未扩充）。全阶段 191 条记录，其中 `image-adt` 105；`sources` 50 项（`adt` 1 + `object` 49），`early` 97 个输入。旧 40 个对象输出哈希不变。
@@ -199,7 +199,173 @@
   ```
   复核要点：逐单元核对重定位表顺序与站点、原指令字、目标符号是否为同对象局部定义或已声明导入、ADDEND 与同址站点配对及加数一致性；每条期望值应打印 `OK`。对象字节本身由 `sources` 阶段按固定补丁树和 `compile_arm` 参数生成，其 SHA-256 记录在 `out/manifest/sources.json`。
 - 串口帧：1060 行固定编码——`ARM-INIT-BEGIN`、19 个 `key=16hex` 字段（`scenario/version/length/kind/ok` + 13 个寄存器 + `guards` 保护字命中掩码）、13 个区域哈希（`args/copy/header/sysregs/vectors/tree/pool/got/empty/arminit/code/start/ttb`，滚动 `h=h*33+b mod 2^64`）、`DATA-BEGIN`、1024 行、每行 128 个小写十六进制字符（64 KiB 可写窗 `W` 全字节，每行 64 字节）、`DATA-END`、`ARM-INIT-END`。正例 `kind==1` 时 `ok=1`（`arminit` 与 `arminitargs` 都要求成功标记恰好一次），三个负例恒 `ok=0` 且禁止出现成功标记。解析器逐项校验字段名、顺序、长度、小写与结尾换行，拒缺项、重复、重排、余字节和未知行。窗口比较由生产函数 `compare_window` 直接按字节比较，失败时指出首处差异及所属符号。
-- 独立预期与共享函数（F2/F8）：`Expectation` 的布局全部来自字面量固定表 `FIXED_UNITS`/`FIXED_FUNC`/`FIXED_LITERALS`/`FIXED_DATA`/`FIXED_GOT`/`FIXED_CODE_END`/`FIXED_WINDOW_END` 以及期望哈希字面量 `HASH_LITERALS`，不调用 `align_up`，不调用 `Layout` 的任何放置或编码函数；它按固定偏移把原对象函数体与字面量拼成原始镜像，独立计算符号目标、窗口初值、数据指针（含原加数）、GOT 槽、事件、寄存器与期望帧。对最终 ELF 的核对改为反向进行：除重定位站点外的全部低区字节与固定布局原始镜像逐字节比较，站点则从 ELF 机器字解码出实际目标地址并与“固定偏移表 + 原符号”推出的地址比较（分支、ADRP 页、PAGEOFF 低 12 位、GOT 槽、数据指针分别解码），不再维护第二份编码代码；生成器的 `align_up`、布局规划、GOT 生成、符号解析、指令编码被分别单独改坏时，模型期望值保持不变且 `check_elf` 一律拒绝（五类各有测试，见 `test_generator_mutations_leave_expectation_unchanged_and_fail_check_elf`）。仍然共享的函数与数据只有：原对象解析（`parse_macho`、`find_symbol`、`function_span`，读入 Mach-O 节/符号/重定位并由上面固定契约与字面量表约束）、指令解码（`decode_insn`、`decode_adr`，用于 CFG 与 ELF 反向解码；若解码错误，CFG 与反向解码都会拒绝错对象而不是一起算对）、声明式常量（`FUNCTIONS`、`W_SYMBOLS`、`RELOC_CONTRACT`、`DATA_RELOC_CONTRACT`、`STOPS`、`SYNTHETIC`、`TEST_ADDR`、`ALIASES`、`GUARD_*`、`HARNESS_HEX`、`STOP_TABLE_HEX`、`FRAME_ORDER` 等）、未改动的项目输入模块（`xnu_bootstrap.relocate/expected_tables`、`xnu_cold.read_constants/helper`、`xnu_platform.platform_args`、`xnu_identify.clock_tree`、`adt_check.read_adt`）以及规范要求复用的 `xnu_smp.trace_events`。这些共享项只提供原对象、输入或固定字面量，不参与生成器的布局与编码计算；两边各自独立的偏移表与解码路径不会因同一处布局/编码修改而同步漂移。启动 CPU 编号由拓扑输入推出并用作 `master_cpu` 与 `CpuDataEntries` 索引；物理别名按 `physBase + C − virtBase` 从本轮参数推出；配置位按头文件常量 `kPEICanHasAssertions/Statistics/DiagnosticAPI` 与 `MACH_ASSERT`、`DEVELOPMENT` 推出（本轮 3），未写表项保持原值。五例期望高位事件数（停点前）为 80/80/80/75/14。
+- 独立预期与共享函数（F2/F8，r4 更新）：`Expectation` 的布局全部来自字面量固定表 `FIXED_UNITS`/`FIXED_FUNC`/`FIXED_LITERALS`/`FIXED_DATA`/`FIXED_GOT`/`FIXED_CODE_END`/`FIXED_WINDOW_END` 以及期望哈希字面量 `HASH_LITERALS`，不调用 `align_up`，不调用 `Layout` 的任何放置或编码函数；它按固定偏移把原对象函数体与字面量拼成原始镜像，独立计算符号目标、窗口初值、数据指针（含原加数）、GOT 槽、事件、寄存器与期望帧。对最终 ELF 的核对改为反向进行：除重定位站点外的全部低区字节与固定布局原始镜像逐字节比较，站点则从 ELF 机器字解码出实际目标地址并与“固定偏移表 + 原符号”推出的地址比较（分支、ADRP 页、PAGEOFF 低 12 位、GOT 槽、数据指针分别解码），不再维护第二份编码代码；**PAGEOFF12 的访问宽度与缩放不再使用任何共用表**，`pageoff_scale(word)` 只从机器字编码位推出（ADD/SUB 立即数为 1；无符号偏移访存按 size 位取 `1<<size`；SIMD&FP 的 size=00 且 opc=1x 为 16 字节 Q，其余按 `1<<size`，非零 size 配 opc=1x 拒绝），`check_instruction`、`patch_pageoff`、`verify_patched`、`verify_linked` 全部调用它；`PAGE_OFF_SCALE` 表已删除。生成器的 `align_up`、布局规划、GOT 生成、符号解析、指令编码被分别单独改坏时，模型期望值保持不变且 `check_elf` 一律拒绝（五类各有测试，见 `test_generator_mutations_leave_expectation_unchanged_and_fail_check_elf`）；共享的 `pageoff_scale` 被改坏（64 位 LDR 缩放改 4、STR W/LDR Q 缩放减半）时生成与反向解码会同步漂移，但 `build()` 的固定哈希在 `finish` 之前拒绝且不发布记录（见下）。仍然共享的函数与数据只有：原对象解析（`parse_macho`、`find_symbol`、`function_span`，读入 Mach-O 节/符号/重定位并由上面固定契约与字面量表约束）、指令解码（`decode_insn`、`decode_adr`、`pageoff_scale`，用于 CFG 与 ELF 反向解码；解码错误或缩放改动由契约、固定哈希与对应测试发现）、声明式常量（`FUNCTIONS`、`W_SYMBOLS`、`RELOC_CONTRACT`、`DATA_RELOC_CONTRACT`、`STOPS`、`SYNTHETIC`、`TEST_ADDR`、`ALIASES`、`GUARD_*`、`HARNESS_HEX`、`STOP_TABLE_HEX`、`FRAME_ORDER`、`HASH_LITERALS` 等）、ELF 报告布局解析（`report_code_layout`，从最终 ELF 符号表得指令区与数据区分界并绑定到 `Expectation`，其变异由报告边界测试与 `test_report_code_layout_comes_from_elf_symbols` 发现）、未改动的项目输入模块（`xnu_bootstrap.relocate/expected_tables`、`xnu_cold.read_constants/helper`、`xnu_platform.platform_args`、`xnu_identify.clock_tree`、`adt_check.read_adt`）以及规范要求复用的 `xnu_smp.trace_events`。这些共享项只提供原对象、输入或固定字面量，不参与生成器的布局与编码计算；两边各自独立的偏移表、反向解码与固定哈希路径不会因同一处布局/编码修改而同步漂移。启动 CPU 编号由拓扑输入推出并用作 `master_cpu` 与 `CpuDataEntries` 索引；物理别名按 `physBase + C − virtBase` 从本轮参数推出；配置位按头文件常量 `kPEICanHasAssertions/Statistics/DiagnosticAPI` 与 `MACH_ASSERT`、`DEVELOPMENT` 推出（本轮 3），未写表项保持原值。五例期望高位事件数（停点前）为 80/80/80/75/14。
+- **固定哈希与构建前核验（r4）**：`build()` 在 `finish` 前对每个最终 ELF 按实际加载地址取出 code 段（`[0x39400,0x3cf7e)`）和 A 段（`[0x38780,0x39234)`），用与客体 `hash_region` 相同的滚动公式 `h=h*33+b mod 2^64` 计算哈希，并与固定字面量 `HASH_LITERALS['code']`（五例均为 `0xc3c32e3aad978a9c`）及 `HASH_LITERALS['arminit']`（`base=0x241bc51b983492a7`，`arminitreloc=0xd55fadbe4caa48af`）比较；任何不符都抛错且不调用 `finish`、不发布任何 `arminit` 构建记录。评审 r3 的三类反例都有对应测试（`test_build_rejects_scale_and_stack_top_counterexamples`）：共用 `pageoff_scale` 令 64 位 LDR 缩放为 4、令 STR W 与 LDR Q 缩放减半，以及仅把原 `arm_init.o` 的 `A+0x694` 从 `f9000e68` 改为 `f9400108`（取栈顶后再读），均在 `build()` 阶段被拒且 `finish` 未调用。
+  固定哈希可由独立脚本只读原对象重算（不调用 `Layout`、`Expectation` 或 `RELOC_CONTRACT` 的补丁代码）：脚本按下表读取 `out/xnu-objects/*.o` 的节字节与 Mach-O 重定位表，按 `FIXED_*` 放置函数、字面量、数据与 GOT，用自写的编码与 `pageoff_scale` 等价位推导逐条重定位，再按同一滚动公式对 code 段与 A 段求值。复核方法（在仓库根目录执行，输出两行 `base`/`arminitreloc` 与 `True True`）：
+  ```sh
+  python3 - <<'PY'
+  # independent-hash-recompute
+  import struct
+  import xnu_arminit as a
+
+  def scale_from_word(w):
+      if (w & 0x1f000000) == 0x11000000:
+          return 1
+      if (w & 0x3b000000) == 0x39000000:
+          size = (w >> 30) & 3
+          if w & 0x04000000:
+              opc = (w >> 22) & 3
+              if opc >= 2:
+                  if size == 0:
+                      return 16
+                  raise ValueError('bad fp width')
+          return 1 << size
+      raise ValueError('bad pageoff')
+
+  def glob_addr(obj, name):
+      if name in a.FIXED_FUNC:
+          return a.FIXED_FUNC[name]
+      if name in a.ALIASES:
+          return a.FIXED_FUNC[a.ALIASES[name]]
+      if name in a.FIXED_DATA:
+          return a.WINDOW + a.FIXED_DATA[name]
+      if name in a.STOPS:
+          return a.STOP_TABLE + 8 * (a.STOPS[name] - 1)
+      if name in a.SYNTHETIC:
+          return a.SYNTHETIC[name]
+      if name in a.TEST_ADDR:
+          return a.TEST_ADDR[name]
+      if (obj, name) in a.FIXED_LITERALS:
+          return a.FIXED_LITERALS[(obj, name)]
+      raise KeyError(name)
+
+  def build(kind):
+      mods = {o: a.parse_macho((a.ROOT / ('out/xnu-objects/%s.o' % o)).read_bytes())
+              for o in a.OBJECTS}
+      code = bytearray(a.FIXED_CODE_END - a.CODE)
+      arm = bytearray(a.A_SIZE)
+      cursor = [a.CODE]
+
+      def place_blob(addr, blob):
+          for pos in range(cursor[0], addr, 4):
+              struct.pack_into('<I', code, pos - a.CODE, 0xd503201f)
+          code[addr - a.CODE:addr - a.CODE + len(blob)] = blob
+          cursor[0] = addr + len(blob)
+
+      def place_unit(obj, name):
+          m = mods[obj]
+          sec = m['sections'][0]
+          text_off = sec['offset']
+          if obj == 'strnlen':
+              fstart = 0
+              base_off = a.FIXED_FUNC['_strnlen'] - 0x20
+              place_blob(base_off, m['data'][text_off:text_off + 0x124])
+              spans = [(0x20, 0xc0), (0xc0, 0x124)]
+          elif obj == 'arm_init':
+              _, sec, fstart = a.find_symbol(m, '_arm_init')
+              base_off = a.A_OFF
+              for x, y in a.A_RANGES:
+                  arm[x:y] = m['data'][text_off + fstart + x:text_off + fstart + y]
+              for i in range(0, a.A_SIZE, 4):
+                  if not any(x <= i < y for x, y in a.A_RANGES):
+                      struct.pack_into('<I', arm, i, 0xd4200000)
+              spans = [(fstart + x, fstart + y) for x, y in a.A_RANGES]
+          else:
+              start, end, _ = a.function_span(m, name)
+              fstart = start
+              base_off = a.FIXED_FUNC[name]
+              place_blob(base_off, m['data'][text_off + start:text_off + end])
+              spans = [(start, end)]
+
+          def local_target(sym):
+              if sym['sect'] < 1:
+                  return None
+              ssec = m['sections'][sym['sect'] - 1]
+              if ssec['sect'] in ('__cstring', '__literal16'):
+                  return a.FIXED_LITERALS[(obj, sym['name'])]
+              if ssec['sect'] == '__text':
+                  return base_off + (sym['value'] - ssec['addr'] - fstart)
+              if sym['name'] in a.FIXED_DATA:
+                  return a.WINDOW + a.FIXED_DATA[sym['name']]
+              raise ValueError('unexpected section')
+
+          addends = {}
+          for addr, kindnum, extern, width, pcrel, low in m['relocs'][1]:
+              if kindnum == 10:
+                  val = low & 0xffffff
+                  if val & 0x800000:
+                      val -= 1 << 24
+                  addends[addr] = val
+          for addr, kindnum, extern, width, pcrel, low in m['relocs'][1]:
+              if kindnum in (-1, 10) or not any(x <= addr < y for x, y in spans):
+                  continue
+              sym = m['syms'][low]
+              if kindnum in (5, 6):
+                  target = a.FIXED_GOT[sym['name']]
+              else:
+                  try:
+                      target = glob_addr(obj, sym['name'])
+                  except KeyError:
+                      target = local_target(sym)
+                  target += addends.get(addr, 0)
+                  if kind == 'arminitreloc' and obj == 'arm_init' and \
+                          sym['name'] == 'l_.str.2' and (addr - fstart) in (0x5d8, 0x5dc):
+                      target += 2
+              rel = addr - fstart
+              pc_off = base_off + rel
+              word, = struct.unpack_from('<I', m['data'], text_off + addr)
+              if kindnum == 2:
+                  delta = target - pc_off
+                  new = (word & 0xfc000000) | ((delta // 4) & 0x3ffffff)
+              elif kindnum in (3, 5):
+                  pages = (target >> 12) - (pc_off >> 12)
+                  new = (word & 0x9f00001f) | ((pages & 3) << 29) | \
+                      (((pages >> 2) & 0x7ffff) << 5)
+              else:
+                  scale = scale_from_word(word)
+                  imm = target & 0xfff
+                  if imm % scale:
+                      raise ValueError('misaligned pageoff')
+                  new = (word & 0xffc003ff) | ((imm // scale) << 10)
+              if obj == 'arm_init':
+                  struct.pack_into('<I', arm, rel, new)
+              else:
+                  struct.pack_into('<I', code, pc_off - a.CODE, new)
+
+      for obj, name in a.FUNCTIONS:
+          place_unit(obj, name)
+      place_unit('arm_init', '_arm_init')
+      for (obj, sym), addr in sorted(a.FIXED_LITERALS.items(), key=lambda kv: kv[1]):
+          m = mods[obj]
+          _, sec, off = a.find_symbol(m, sym, kinds=(0xe,))
+          if sec['sect'] == '__cstring':
+              end = m['data'].index(b'\0', sec['offset'] + off)
+              blob = m['data'][sec['offset'] + off:end + 1]
+          else:
+              blob = m['data'][sec['offset'] + off:sec['offset'] + off + 16]
+          if cursor[0] > addr:
+              raise ValueError('literal overlap')
+          code[addr - a.CODE:addr - a.CODE + len(blob)] = blob
+          cursor[0] = addr + len(blob)
+      if cursor[0] != a.FIXED_CODE_END:
+          raise ValueError('code end mismatch')
+      return bytes(code), bytes(arm)
+
+  def rolling(data):
+      h = 0
+      for b in data:
+          h = (h * 33 + b) & a.M64
+      return h
+
+  for kind in ('base', 'arminitreloc'):
+      code, arm = build(kind)
+      ch, ah = rolling(code), rolling(arm)
+      want = a.HASH_LITERALS['arminit']['arminitreloc'
+                                         if kind == 'arminitreloc' else 'base']
+      print(kind, hex(ch), hex(ah), ch == a.HASH_LITERALS['code'], ah == want)
+  PY
+  ```
+  脚本输出为 `base 0xc3c32e3aad978a9c 0x241bc51b983492a7 True True` 与 `arminitreloc 0xc3c32e3aad978a9c 0xd55fadbe4caa48af True True`；`test_documented_independent_hash_recompute` 在测试中抽取并执行同一段脚本以防文档漂移。
 - 轨迹与收工：见上文“轨迹与 `cpu_io_recompile`”和“进程收工规则”。`-d exec,nochain -D <本轮私有临时文件> -dfilter 0x40000000..0x4007ffff,0xfffffff008000000..0xfffffff00807ffff`；观测点由入口、保留区全部 `BL+4`（含未走调用返回点）、自调用返回点、`_memcpy`/`_find_entry`、七个停点、向量与 `REPORT_END` 构成；事件必须与模型逐项相等，`REPORT_END` 只出现一次且为最后一项。守护循环用 `WFI`。
 
 ## 本机 QEMU 11.2.0 实测（五例，单独报告）
@@ -224,6 +390,8 @@ qemu-system-aarch64: terminating on signal 15 from pid <pid> (<unknown process>)
 
 CI 10.2.1 在 Linux 上按同一源码规则从发送者 `/proc/<pid>/cmdline` 取首项；CI 的启动命令为 `python3 -m unittest -v`，对应脱敏形式应为 `qemu-system-aarch64: terminating on signal 15 from pid <pid> (python3)\n`，但 CI 日志不打印 stderr 原文，该行未从 CI 直接观测，仅由严格校验通过间接印证。
 
+r4 在最终代码上再单独运行两轮（同机 QEMU 11.2.0）：两轮十例全部通过，`termination=signal`、退出码 0、`guards=0x00000000000000ff`，事件数 87/87/87/82/21；每例 `rewinds` 均 142,854，两轮 `cancels` 分别为第一轮 `arminitreloc` 1 行、第二轮 `arminitargs` 1 行，其余为 0；轨迹行数 469,247–488,506 行。新的六阶段单向约束与按 ELF 符号分离的指令区边界在全部十例真实轨迹上逐项通过；只读数据区（`R+0x7d858`、`R+0x7d98c`）和跨阶段插入均未出现在真实轨迹中，由主机负测覆盖。
+
 ## qemu_check 集成（T-2-3）
 
 `qemu_check.py` 新增 `--arminit` 开关：在构造旧场景后的第一次 `build_manifest.require` 中，于原目标列表末尾追加五张 arminit 镜像（例如全量七开关为原 136 项后追加 5 项，共 141 项），预检通过后才启动任何 QEMU 进程；随后按原顺序运行旧场景，最后调用 `xnu_arminit.run()` 依次核对五例。未加开关时行为与旧版完全一致。CI 工作流的最终 QEMU 命令增加 `--arminit`，原步骤不删；`test_xnu_arminit.py` 校验 `run()` 先预检后按固定顺序核对五例，`test_build_manifest.py` 覆盖无开关的 256 种组合、单开、与 `--context`、全量以及缺失新目标时预检拒绝且零进程。
@@ -243,11 +411,20 @@ CI 10.2.1 在 Linux 上按同一源码规则从发送者 `/proc/<pid>/cmdline` �
 |---|---|
 | 1 独立期望 | 期望布局改用字面量 `FIXED_*` 表，不再调用 `align_up` 或生成器放置/编码函数；ELF 核对改为逐字节比固定布局镜像 + 从机器字反向解码目标并与固定表加原符号推出的地址比较；五类生成器单点变异各有测试，期望值不变且 `check_elf` 拒绝；共享函数与理由见“独立预期与共享函数”。 |
 | 2 契约 | 每个站点固定原对象完整 32 位指令字，并逐字段比较重定位记录（种类、pcrel、extern、宽度、符号/加数与分支方向）；ADDEND 记录也逐项比较；GOT 低 12 位强制 64 位 LDR；`P+0xc8` 三个 ADDEND 标志变异、`A+0x688`、`P+0x60`、`P+0x40` 变异均在 `test_contract_rejects_pinned_instruction_and_addend_mutations` 中拒绝；Mac 与 CI 的九个新对象 SHA-256 逐字节一致。 |
-| 3 轨迹 | 按入口/高位/报告阶段使用真实代码边界（`.report` 实际节范围），所有客体 PC 要求 4 字节对齐，填充/常量/另一别名拒绝，host 地址按原始字符串严格比较，仍只调用一次 `xnu_smp.trace_events`，正向样本不在开头预置报告 TB；`V+0x7cb80`、`V+0x7cc40`、`R+0x7fffc`、`R+0x7d001`（含 rewind）与大小写不同 host 均拒绝。 |
+| 3 轨迹 | r3 使用入口/高位/报告三阶段与 `.report` 实际节范围；r4 改为六阶段单向顺序（入口链→高位→停点/向量→捕获→低位报告→结束）并把报告指令函数区与只读数据区分开，所有客体 PC 要求 4 字节对齐，填充/常量/另一别名拒绝，host 地址按原始字符串严格比较，仍只调用一次 `xnu_smp.trace_events`，正向样本不在 A 前预置停点 TB；`V+0x7cb80`、`V+0x7cc40`、`R+0x7fffc`、`R+0x7d001`（含 rewind）与大小写不同 host 均拒绝。 |
 | 4 收工 | 明确区分自行退出（退出码 0、stderr 空）与主动 `SIGTERM`（退出码 0、stderr 整体匹配唯一一行含唯一 LF）；按发送者进程名实际来源允许 `<unknown process>`（macOS 无 `/proc`）与运行时自身 `/proc/self/cmdline` 首项（Linux），并写明依据；替身在输出前装好最终处理器，测试核对实际退出码，不依赖固定短延时；本机连续运行 20 次通过。 |
 | 5 字段宽度 | `early/arminit_layout.c` 补齐 `clock_frequency_info_t` 九个字段与 `boot_args.Video` 六个成员宽度；测试按字段名逐项核对 94 个 `WIDTH` 断言。 |
 | 6 测试承接 | 补齐链接器负例、Macho 解析、重复定义、节名错误、掩码截断、ADR 替换、短补丁、未知 kind/符号索引 0/重复站点/ADDEND 改值、五例独立常量矩阵、栈顶 GOT 值、全序列物理别名折叠、无输出 exit 7、仅尾标记、纯静默挂起；段重叠样本文件偏移改为 0x800 并断言拒绝原因为重叠；每次只破坏一项。 |
 | 7 文档 | type 10 计数改为 26；修正 `A+0x28` 调用点与被调函数、`+0x53c…+0x574` 与 `+0x578` 起已保留区、保护字测试覆盖范围、帧行 128 个十六进制字符、收工/轨迹/契约/独立预期与命令顺序（先构建后测试），并按原对象与最终代码复核全文。 |
+
+## R3 返工校正（r4，已并入上文）
+
+| r3 finding | 校正 |
+|---|---|
+| 1 构建反解 | `PAGE_OFF_SCALE` 共享缩放表删除；`pageoff_scale(word)` 只从机器字编码位推出访问宽度和缩放，供 `check_instruction`/`patch_pageoff`/`verify_patched`/`verify_linked` 共用；`build()` 在 `finish` 前按实际加载地址取 code 段与 A 段，用固定滚动哈希核对 `HASH_LITERALS`（`arminitreloc` 用专属 A 哈希），不符不发布任何 arminit 构建记录；三类反例（缩放改 4、STR W/LDR Q 缩放减半、`A+0x694` 取栈顶后再读）都在 `build()` 被拒；固定哈希独立重算脚本与做法见“固定哈希与构建前核验”。 |
+| 2 轨迹阶段 | 六阶段单向顺序（低位入口链→高位执行→停点/向量→捕获→低位报告→结束）同时约束观测点、可忽略 TB 与 rewind 行；报告程序指令区由最终 ELF `.symtab` 的 `STT_FUNC` 与 `$d`/`STT_OBJECT` 分离得到并在 `check_elf` 绑定核对，不写成预算值；`R+0x7d858`、`R+0x7d98c`（直接和带 rewind）不再可执行，首个低位事件后插 `V+0x7c8c4`、五例在停点或向量后插 `V+A+0x4` 均被拒；测试第 70 行附近的正向 filler 改为 `V+A+0x8`；无跨阶段例外（捕获阶段内已限定高/低别名的具体地址区间，页表切换在捕获阶段内部完成）。 |
+| 3 收工诊断 | 主动 `SIGTERM` 诊断按字节比较整行：固定前缀 + 已知 pid + 本进程 `/proc/<pid>/cmdline` 首字段原始字节 + `)\n`；不限制字符集、不排除括号、不设 128 字节上限，只保留整条 4096 字节总量上限；无 `/proc` 或读取失败只允许 QEMU 固定写法 `<unknown process>`，可读空首字段对应 `()`；中文、带括号、154 字节以上路径均接受，错误名字/pid/信号/多余字节/多一行均拒绝。 |
+| 4 测试隔离 | 补齐：某单元换成另一个真实对象（四个替换断言具体缺定义原因）、取到栈顶后再读一次（`A+0x694` 变异在 `build()` 因 A 固定哈希被拒）、统一树哈希由本轮 `mock.adt` 独立生成 clock32 树并跨五例比较且核对 ELF 嵌入树、仅帧尾标记样本写入合法轨迹后因帧不完整（行数）被拒。 |
 
 ## 验证命令
 
@@ -272,4 +449,4 @@ python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --conte
 
 - 未验证任何真实内核、线程自举、中断控制器、串口设备驱动或非 QEMU `virt` 平台；`arm_init` 之后未执行的调用、空函数与占位仅按静态分析列出。
 - 本机 QEMU 11.2.0 只对五例做连续两轮单独报告；CI 的 QEMU 10.2.1 与完整构建矩阵由 push 的 CI 日志核对。CI 日志未打印 stderr 的原始终止行，因此 10.2.1 的发送者进程名形式仅依据 QEMU 源码、运行时 `/proc/self/cmdline` 推导与 CI 严格校验通过间接印证，未从 CI 实际 stderr 原文直接观测。
-- `cpu_io_recompile` 行只在报告程序范围接受；若某个 QEMU 版本仍在该范围输出，本实现按行验证并可重复；其它版本未逐一验证。
+- `cpu_io_recompile` 行只在报告程序指令函数区间接受（只读数据区不可执行），并须紧跟同 PC 的 `Trace` 行；若某个 QEMU 版本仍在该区间输出，本实现按行验证并可重复；其它版本未逐一验证。

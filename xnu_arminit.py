@@ -222,9 +222,6 @@ W_SYMBOLS = (
 )
 OBJECTS = sorted({name for name, _ in FUNCTIONS} | {w[1] for w in W_SYMBOLS if w[1]})
 BRANCH26, PAGE21, PAGEOFF12, GOT_PAGE21, GOT_PAGEOFF12, ADDEND = 2, 3, 4, 5, 6,10
-PAGE_OFF_SCALE = {0x91000000: 1, 0x39000000: 1, 0x39400000: 1, 0x79000000: 2,
-                  0x79400000: 2, 0xb9000000: 4, 0xb9400000: 4, 0xf9000000: 8,
-                  0xf9400000: 8, 0x3d800000: 16, 0x3dc00000: 16}
 DATA_RELOC_CONTRACT = {
     ('routines', '_topology_info'): (
         (0x18, 0, '_topology_cpu_array', 0),
@@ -1660,6 +1657,29 @@ def decode_insn(w):
     raise ValueError('Unsupported instruction %08x' % w)
 
 
+def pageoff_scale(word):
+    """PAGEOFF12 access width derived from the instruction encoding bits.
+
+    No lookup table is shared between the linker and the reverse decoder.
+    ADD/SUB (immediate) uses an unscaled 12-bit offset.  Load/store
+    (unsigned immediate) shifts the field by log2(access size); for the
+    SIMD&FP class, size=00 with opc=1x selects the 16-byte Q form while
+    other opc=1x combinations with a non-zero size are unallocated.
+    """
+    if (word & 0x1f000000) == 0x11000000:
+        return 1
+    if (word & 0x3b000000) == 0x39000000:
+        size = (word >> 30) & 3
+        if word & 0x04000000:
+            opc = (word >> 22) & 3
+            if opc >= 2:
+                if size == 0:
+                    return 16
+                raise ValueError('Unsupported PAGEOFF12 opcode %08x' % word)
+        return 1 << size
+    raise ValueError('Unsupported PAGEOFF12 opcode %08x' % word)
+
+
 class Layout:
     """Generator-side placement, strict contract checks and patching."""
 
@@ -2018,11 +2038,12 @@ class Layout:
             if kind == GOT_PAGE21 and target not in self.got:
                 raise ValueError('GOT target not declared: ' + target)
         else:
-            form = word & 0xffc00000
-            if form not in PAGE_OFF_SCALE:
+            try:
+                pageoff_scale(word)
+            except ValueError:
                 raise ValueError('PAGEOFF12 site has unsupported opcode')
             if kind == GOT_PAGEOFF12:
-                if form != 0xf9400000:
+                if (word & 0xffc00000) != 0xf9400000:
                     raise ValueError('GOT load must be a 64-bit LDR')
                 if target not in self.got:
                     raise ValueError('GOT target not declared: ' + target)
@@ -2288,10 +2309,7 @@ class Layout:
         return (insn & 0x9f00001f) | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5)
 
     def patch_pageoff(self, insn, target):
-        form = insn & 0xffc00000
-        if form not in PAGE_OFF_SCALE:
-            raise ValueError('Unsupported PAGEOFF12 opcode')
-        scale = PAGE_OFF_SCALE[form]
+        scale = pageoff_scale(insn)
         imm = target & 0xfff
         if imm % scale:
             raise ValueError('Misaligned PAGEOFF12 target')
@@ -2335,11 +2353,13 @@ class Layout:
             if page_base != (target_off & ~0xfff):
                 raise ValueError('Patched ADRP target mismatch')
         else:
-            if (raw & 0xffc00000) not in PAGE_OFF_SCALE:
+            try:
+                pageoff_scale(raw)
+            except ValueError:
                 raise ValueError('Patched PAGEOFF form changed')
             if ((raw ^ patched) & ~0x003ffc00) != 0:
                 raise ValueError('PAGEOFF patch touched reserved bits')
-            scale = PAGE_OFF_SCALE[patched & 0xffc00000]
+            scale = pageoff_scale(patched)
             low = ((patched >> 10) & 0xfff) * scale
             if low != (target_off & 0xfff):
                 raise ValueError('Patched PAGEOFF target mismatch')
@@ -2663,6 +2683,9 @@ class Expectation:
             raise ValueError('Unknown scenario ' + case)
         self.case = case
         self.report_end = report_end
+        self.report_section_end = None
+        self.report_ranges = None
+        self.report_data_start = None
         self._objs = {}
         self._walk_cache = {}
         self._got_cache = {}
@@ -3460,19 +3483,36 @@ class Expectation:
         return points
 
     def tb_ranges(self):
-        """Actual executable code ranges per execution phase (RAM-relative)."""
+        """Executable TB ranges for the one-way trace phase order.
+
+        Phases in order: low entry chain, high execution after A entry, stop
+        point or vector, capture, low report program, end stub.  Report code
+        ranges come from the final ELF function symbols, so the read-only data
+        part of .report is never executable.  Capture covers the high-alias
+        stop/trap stubs and the identity-mapped hand-off to the low report.
+        """
+        if self.report_ranges is None or self.report_end is None:
+            raise ValueError('Report code layout is not bound')
+        if self.report_ranges[-1][1] != self.report_end - RAM:
+            raise ValueError('Report code end differs from the bound ranges')
         entry = ((ENTRY, ENTRY + ENTRY_SIZE), (START, START + len(self.start_text)),
                  (TTB, TTB + 16))
         high = list(self.spans)
         high.extend((A_OFF + a, A_OFF + b) for a, b in A_RANGES)
-        high.extend((STOP_TABLE + 8 * k, STOP_TABLE + 8 * k + 8) for k in range(STOP_COUNT))
-        high.append((TRAP, TRAP + 0x1c))
-        high.append((STOP_ENTRY, IDENTITY))
-        if self.report_end is None:
-            raise ValueError('Report code end is not bound')
-        report = ((IDENTITY, IDENTITY_END), (REPORT_END, REPORT_END + 8),
-                  (REPORT, self.report_end - RAM))
-        return tuple(entry), tuple(high), tuple(report)
+        stop = tuple((STOP_TABLE + 8 * k, STOP_TABLE + 8 * k + 8)
+                     for k in range(STOP_COUNT))
+        stop += ((VECTORS, VECTORS + 4),)
+        capture_high = ((TRAP, TRAP + 0x1c), (STOP_ENTRY, IDENTITY))
+        capture_low = ((IDENTITY, IDENTITY_END),)
+        end = ((REPORT_END, REPORT_END + 8),)
+        return (
+            ('entry', (('low', tuple(entry)),)),
+            ('high', (('high', tuple(high)),)),
+            ('stop', (('high', stop),)),
+            ('capture', (('high', capture_high), ('low', capture_low))),
+            ('report', (('low', tuple(self.report_ranges)),)),
+            ('end', (('low', end),)),
+        )
 
     def build_events(self):
         P = self.func['_PE_init_platform']
@@ -3699,12 +3739,12 @@ class Expectation:
                 if page_base != (target_off & ~0xfff):
                     raise ValueError('Linked ADRP target mismatch at %#x' % addr)
             else:
-                form = word & 0xffc00000
-                if form not in PAGE_OFF_SCALE:
+                try:
+                    scale = pageoff_scale(word)
+                except ValueError:
                     raise ValueError('Linked PAGEOFF opcode mismatch at %#x' % addr)
-                if kind == GOT_PAGEOFF12 and form != 0xf9400000:
+                if kind == GOT_PAGEOFF12 and (word & 0xffc00000) != 0xf9400000:
                     raise ValueError('Linked GOT load is not a 64-bit LDR at %#x' % addr)
-                scale = PAGE_OFF_SCALE[form]
                 low = ((word >> 10) & 0xfff) * scale
                 if low != (target_off & 0xfff):
                     raise ValueError('Linked PAGEOFF target mismatch at %#x' % addr)
@@ -3818,8 +3858,14 @@ def _read_image(image, addr, length):
     return image.read(addr, length)
 
 
-def report_code_end(data):
-    """Return the real end address of the linked .report section."""
+def report_code_layout(data):
+    """Return the .report section end and its executable symbol ranges.
+
+    The linker script merges .text and .rodata into one .report output
+    section, so the executable boundary must come from the ELF symbol table:
+    STT_FUNC symbols inside .report define the code ranges and no $d mapping
+    symbol or STT_OBJECT symbol may overlap them.
+    """
     if len(data) < 64 or data[:4] != b'\x7fELF' or data[4] != 2 or data[5] != 1:
         raise ValueError('Expected ELF64 little-endian')
     shoff, = struct.unpack_from('<Q', data, 40)
@@ -3836,24 +3882,103 @@ def report_code_end(data):
     if strtab[4] + strtab[5] > len(data):
         raise ValueError('Section name table outside the file')
     names = data[strtab[4]:strtab[4] + strtab[5]]
-    found = []
-    for i in range(shnum):
+
+    def section_name(i):
         h = header(i)
         if h[0] >= len(names):
-            continue
+            return b''
         end = names.find(b'\0', h[0])
-        name = names[h[0]:end if end >= 0 else len(names)]
+        return names[h[0]:end if end >= 0 else len(names)]
+
+    report_index = None
+    report_header = None
+    symtab = None
+    for i in range(shnum):
+        name = section_name(i)
         if name == b'.report':
-            found.append(h)
-    if len(found) != 1:
+            if report_index is not None:
+                raise ValueError('Duplicate .report section')
+            report_index = i
+            report_header = header(i)
+        elif name == b'.symtab':
+            if symtab is not None:
+                raise ValueError('Duplicate .symtab section')
+            symtab = header(i)
+    if report_index is None:
         raise ValueError('Expected one .report section')
-    h = found[0]
+    h = report_header
     addr, off, size = h[3], h[4], h[5]
     if h[1] != 1 or addr != RAM + REPORT or size <= 0:
         raise ValueError('Unexpected .report section')
     if addr + size > RAM + IMAGE_END or off + size > len(data):
         raise ValueError('Report section outside its bounds')
-    return addr + size
+    if symtab is None or symtab[1] != 2 or symtab[9] != 24 or symtab[6] >= shnum:
+        raise ValueError('Missing ELF symbol table')
+    if symtab[4] + symtab[5] > len(data) or symtab[5] % 24:
+        raise ValueError('Unexpected symbol table size')
+    strsec = header(symtab[6])
+    if strsec[4] + strsec[5] > len(data):
+        raise ValueError('Symbol strings outside the file')
+    strs = data[strsec[4]:strsec[4] + strsec[5]]
+    funcs = []
+    data_syms = []
+    for j in range(symtab[5] // 24):
+        st_name, st_info, _, st_shndx, st_value, st_size = \
+            struct.unpack_from('<IBBHQQ', data, symtab[4] + j * 24)
+        if st_shndx != report_index:
+            continue
+        if st_name >= len(strs):
+            raise ValueError('Symbol name outside the string table')
+        end = strs.find(b'\0', st_name)
+        name = strs[st_name:end if end >= 0 else len(strs)]
+        if not addr <= st_value <= addr + size:
+            raise ValueError('Report symbol outside its section')
+        typ = st_info & 0xf
+        if typ == 2:
+            if st_size <= 0 or st_size % 4 or st_value % 4:
+                raise ValueError('Invalid report function symbol')
+            if st_value + st_size > addr + size:
+                raise ValueError('Report function outside its section')
+            funcs.append((st_value, st_value + st_size, name))
+        elif typ == 1:
+            if st_size <= 0 or st_value + st_size > addr + size:
+                raise ValueError('Invalid report data symbol')
+            data_syms.append((st_value, st_value + st_size, name))
+        elif name.startswith(b'$d'):
+            data_syms.append((st_value, st_value, name))
+        elif name.startswith(b'$x'):
+            if st_value % 4:
+                raise ValueError('Unaligned report code symbol')
+    if not funcs:
+        raise ValueError('Report program has no function symbols')
+    if not data_syms:
+        raise ValueError('Report data symbols missing')
+    funcs.sort()
+    ranges = []
+    previous = addr
+    for start, end, _ in funcs:
+        if start < previous:
+            raise ValueError('Overlapping report function symbols')
+        ranges.append((start, end))
+        previous = end
+    if ranges[0][0] != addr:
+        raise ValueError('Report code does not start at its section')
+    for value, end, _ in data_syms:
+        a0, a1 = (value, end) if end > value else (value, value + 1)
+        for start, fend in ranges:
+            if a0 < fend and start < a1:
+                raise ValueError('Report data overlaps executable code')
+    data_start = min(value for value, _, _ in data_syms)
+    code_end = max(end for _, end in ranges)
+    if data_start < code_end:
+        raise ValueError('Report data overlaps executable code')
+    return {
+        'section_start': addr,
+        'section_end': addr + size,
+        'code_end': code_end - RAM,
+        'data_start': data_start - RAM,
+        'code_ranges': tuple((start - RAM, end - RAM) for start, end in ranges),
+    }
 
 
 def check_elf(elf, case, expectation):
@@ -3864,22 +3989,42 @@ def check_elf(elf, case, expectation):
     if image['entry'] != RAM + ENTRY:
         raise ValueError('Unexpected ELF entry')
     read = image['read']
-    report_end = report_code_end(data)
-    if expectation.report_end is not None and expectation.report_end != report_end:
+    layout = report_code_layout(data)
+    report_section_end = layout['section_end']
+    code_end = RAM + layout['code_end']
+    if expectation.report_end is not None and expectation.report_end != code_end:
         raise ValueError('Report code end differs from the bound expectation')
-    expectation.report_end = report_end
-    if image['filesz_end'] != report_end:
+    if expectation.report_ranges is not None and \
+            expectation.report_ranges != layout['code_ranges']:
+        raise ValueError('Report code ranges differ from the bound expectation')
+    expectation.report_end = code_end
+    expectation.report_ranges = layout['code_ranges']
+    expectation.report_section_end = report_section_end
+    expectation.report_data_start = RAM + layout['data_start']
+    if image['filesz_end'] != report_section_end:
         raise ValueError('Loaded image does not end at the report section')
     expectation.verify_linked(read)
     if read(RAM + STOP_TABLE, REPORT - STOP_TABLE) != harness_bytes():
         raise ValueError('Stop table or harness code mismatch')
-    report = read(RAM + REPORT, report_end - (RAM + REPORT))
+    report = read(RAM + REPORT, report_section_end - (RAM + REPORT))
     for marker in (b'ARM-INIT-BEGIN\n', b'DATA-BEGIN\n', b'DATA-END\n', b'ARM-INIT-END\n'):
         if marker not in report:
             raise ValueError('Report program missing its frame strings')
     if not any(report[:64]):
         raise ValueError('Report program is empty')
     return image
+
+
+def fixed_arm_hash(case):
+    return HASH_LITERALS['arminit']['arminitreloc' if case == 'arminitreloc' else 'base']
+
+
+def elf_fixed_hashes(image):
+    """Hash the code and arm_init blocks at their actual load addresses."""
+    read = image['read']
+    code = read(RAM + CODE, FIXED_CODE_END - CODE)
+    block = read(RAM + A_OFF, A_SIZE)
+    return Expectation.hash_bytes(code), Expectation.hash_bytes(block)
 
 
 def generate_elf(case, layout, tree, start_text, entry, tcr):
@@ -3957,6 +4102,12 @@ def build():
         expected = Expectation(case)
         expectations[case] = expected
         loaded[case] = check_elf(elf_path, case, expected)
+        code_hash, block_hash = elf_fixed_hashes(loaded[case])
+        if code_hash != HASH_LITERALS['code']:
+            raise ValueError('Fixed code hash mismatch for %s: %016x' % (case, code_hash))
+        want_arm = fixed_arm_hash(case)
+        if block_hash != want_arm:
+            raise ValueError('Fixed arm_init hash mismatch for %s: %016x' % (case, block_hash))
     base_case = CASES[0]
     base_low = loaded[base_case]['read'](RAM, STOP_TABLE)
     base_harness = loaded[base_case]['read'](RAM + STOP_TABLE, REPORT - STOP_TABLE)
@@ -4039,12 +4190,14 @@ REWIND_LINE = re.compile(
 
 
 class TraceData:
-    def __init__(self, pcs, cancels, rewinds, lines, report_end=None):
+    def __init__(self, pcs, cancels, rewinds, lines, report_end=None,
+                 report_ranges=None):
         self.pcs = pcs
         self.cancels = cancels
         self.rewinds = rewinds
         self.lines = lines
         self.report_end = report_end
+        self.report_ranges = report_ranges
 
 
 class _Probe:
@@ -4057,7 +4210,7 @@ class _Probe:
         return self.points.get(pc)
 
 
-def parse_trace(text, points, report_end=None):
+def parse_trace(text, points, report_end=None, report_ranges=None):
     if not isinstance(text, str) or not text.endswith('\n') or '\r' in text:
         raise ValueError('Trace text is incomplete')
     lines = text[:-1].split('\n')
@@ -4073,11 +4226,14 @@ def parse_trace(text, points, report_end=None):
             pc = int(r.group(1), 16)
             if pc % 4:
                 raise ValueError('Unaligned TB rewind target')
-            if report_end is not None:
+            if report_ranges is not None:
+                if not any(RAM + a <= pc < RAM + b for a, b in report_ranges):
+                    raise ValueError('TB rewind outside the report code range')
+            elif report_end is not None:
                 if not RAM + REPORT <= pc < report_end:
                     raise ValueError('TB rewind outside the report code range')
-            elif not RAM + REPORT <= pc < RAM + IMAGE_END:
-                raise ValueError('TB rewind outside the report program')
+            else:
+                raise ValueError('TB rewind outside the report code range')
             if index + 1 >= len(lines):
                 raise ValueError('Trailing TB rewind line')
             nxt = TRACE_LINE.match(lines[index + 1])
@@ -4119,16 +4275,33 @@ def parse_trace(text, points, report_end=None):
     for cpu, _ in events:
         if cpu != 0:
             raise ValueError('Trace event on unexpected CPU')
-    return TraceData(probe.seen, cancels, rewinds, len(lines), report_end)
+    return TraceData(probe.seen, cancels, rewinds, len(lines), report_end,
+                     report_ranges)
+
+
+def _point_phase(label):
+    if label.startswith('low:'):
+        return 0
+    if label.startswith(('A:', 'P:', 'I:', 'So:', 'T:', 'f:', 'C:')):
+        return 1
+    if label == 'vector' or label.startswith('stop:'):
+        return 2
+    if label == 'report_end':
+        return 5
+    raise ValueError('Unknown observation point label ' + label)
 
 
 def verify_trace(trace, expectation, points=None):
     points = points if points is not None else expectation.observation_points()
     if isinstance(trace, str):
-        trace = parse_trace(trace, points, expectation.report_end)
+        trace = parse_trace(trace, points, expectation.report_end,
+                            expectation.report_ranges)
     elif expectation.report_end is not None:
         if trace.report_end != expectation.report_end:
             raise ValueError('Trace report range differs from the expectation')
+        if expectation.report_ranges is not None and \
+                getattr(trace, 'report_ranges', None) != expectation.report_ranges:
+            raise ValueError('Trace report code ranges differ from the expectation')
     end_pc = RAM + REPORT_END
     observed = []
     ended = False
@@ -4137,46 +4310,57 @@ def verify_trace(trace, expectation, points=None):
                      expectation.stop_addr('_thread_bootstrap')}
     else:
         forbidden = set()
-    entry_ranges, high_ranges, report_ranges = expectation.tb_ranges()
+    phases = expectation.tb_ranges()
 
-    def inside(off, ranges):
-        return any(a <= off < b for a, b in ranges)
+    def classify(pc):
+        if RAM <= pc < RAM + IMAGE_END:
+            alias, off = 'low', pc - RAM
+        elif V <= pc < V + IMAGE_END:
+            alias, off = 'high', pc - V
+        else:
+            return None
+        hits = []
+        for phase_index, (_, groups) in enumerate(phases):
+            for group_alias, ranges in groups:
+                if group_alias == alias and any(a <= off < b for a, b in ranges):
+                    hits.append(phase_index)
+        if len(hits) > 1:
+            raise ValueError('Ambiguous TB phase at %#x' % pc)
+        return hits[0] if hits else None
 
-    phase = 'entry'
+    phase = 0
+    seen_a_entry = False
     for index, pc in enumerate(trace.pcs):
         if ended:
             raise ValueError('TB entry after the end marker')
         if pc in forbidden:
             raise ValueError('Forbidden endpoint observed at %#x' % pc)
+        found = classify(pc)
         if pc in points:
+            label = points[pc]
+            target = _point_phase(label)
+            if found != target:
+                raise ValueError('Observation %s outside its phase code range at %#x'
+                                 % (label, pc))
+            if target < phase:
+                raise ValueError('Observation %s returns to an earlier phase at %#x'
+                                 % (label, pc))
+            phase = target
+            if label == 'A:entry':
+                seen_a_entry = True
             observed.append(pc)
             if pc == end_pc:
                 ended = True
-            elif V <= pc < V + IMAGE_END:
-                if phase == 'report':
-                    raise ValueError('High TB entry after report phase at %#x' % pc)
-                phase = 'high'
             continue
-        if RAM <= pc < RAM + IMAGE_END:
-            off = pc - RAM
-            if inside(off, report_ranges):
-                if phase == 'entry':
-                    raise ValueError('Report TB entry before high phase at %#x' % pc)
-                phase = 'report'
-            elif inside(off, entry_ranges):
-                if phase != 'entry':
-                    raise ValueError('Entry TB entry after leaving entry phase at %#x' % pc)
-            else:
-                raise ValueError('Unexpected TB entry at %#x (entry %d)' % (pc, index))
-        elif V <= pc < V + IMAGE_END:
-            off = pc - V
-            if not inside(off, high_ranges):
-                raise ValueError('Unexpected TB entry at %#x (entry %d)' % (pc, index))
-            if phase == 'report':
-                raise ValueError('High TB entry after report phase at %#x' % pc)
-            phase = 'high'
-        else:
+        if found is None:
             raise ValueError('Unexpected TB entry at %#x (entry %d)' % (pc, index))
+        if found == 1 and not seen_a_entry:
+            raise ValueError('High TB entry before A entry at %#x (entry %d)'
+                             % (pc, index))
+        if found < phase:
+            raise ValueError('TB entry returns to an earlier phase at %#x (entry %d)'
+                             % (pc, index))
+        phase = found
     if not ended:
         raise ValueError('Trace has no end marker')
     if observed != expectation.events:
@@ -4225,40 +4409,40 @@ def _trace_has_end(path, want_pc):
     return int(match.group(4), 16) == want_pc
 
 
-def _sender_names(pid):
-    """Allowed sender-name spellings for QEMU's kill diagnostic.
+SENDER_DIAGNOSTIC_LIMIT = 4096
 
-    QEMU prints the name of the process that sent the signal (not its own
-    name) using qemu_get_pid_name(pid): on Linux it reads the first
-    NUL-terminated field of /proc/<pid>/cmdline, which is our own argv[0];
-    on macOS there is no /proc, so it prints "<unknown process>".  Derive the
-    Linux spelling from our own /proc entry at runtime instead of hardcoding it.
+
+def _sender_names(pid, proc_root='/proc'):
+    """Raw sender-name bytes QEMU may print in its kill diagnostic.
+
+    QEMU prints the process that sent the signal (not its own name):
+    qemu_get_pid_name() reads the whole /proc/<pid>/cmdline file on Linux and
+    printf("%s") stops at the first NUL, so the printed name is the raw bytes
+    of our own argv[0] with no charset, bracket or length restriction.  When
+    /proc is unavailable (macOS) or the file cannot be read, qemu_get_pid_name
+    returns NULL and QEMU prints "<unknown process>".  A readable file whose
+    first field is empty prints "()", so the allowed name is the empty bytes.
+    Only the whole-diagnostic byte cap in _signal_stderr applies.
     """
-    names = ['<unknown process>']
+    path = Path(proc_root) / str(pid) / 'cmdline'
     try:
-        data = Path('/proc/%d/cmdline' % pid).read_bytes()
+        data = path.read_bytes()
     except OSError:
-        data = b''
-    first = data.split(b'\0', 1)[0]
-    if first:
-        try:
-            name = first.decode('ascii')
-        except UnicodeDecodeError:
-            name = ''
-        if name and len(name) <= 128 and not any(c in name for c in '\r\n()'):
-            names.append(name)
-    return tuple(names)
+        return (b'<unknown process>',)
+    return (data.split(b'\0', 1)[0],)
 
 
 def _signal_stderr(pid, data, sender_names):
-    """Exact single-line QEMU termination diagnostic (with its unique LF)."""
-    try:
-        text = bytes(data).decode('ascii')
-    except UnicodeDecodeError:
+    """Byte-exact single-line QEMU termination diagnostic (unique trailing LF)."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) > SENDER_DIAGNOSTIC_LIMIT:
         return False
+    data = bytes(data)
+    prefix = b'qemu-system-aarch64: terminating on signal 15 from pid %d (' % pid
+    suffix = b')\n'
     for name in sender_names:
-        if text == ('qemu-system-aarch64: terminating on signal 15 from pid %d (%s)\n'
-                    % (pid, name)):
+        if not isinstance(name, (bytes, bytearray)):
+            raise TypeError('Sender names must be raw bytes')
+        if data == prefix + bytes(name) + suffix:
             return True
     return False
 
@@ -4389,7 +4573,8 @@ def boot(case, *, timeout=30):
             raise ValueError('Trace file is not ASCII') from None
         if not trace_text.strip():
             raise ValueError('Empty execution trace')
-        trace = parse_trace(trace_text, points, expectation.report_end)
+        trace = parse_trace(trace_text, points, expectation.report_end,
+                            expectation.report_ranges)
         events = verify_trace(trace, expectation, points)
         values, window = verify_frame(text, expectation)
         (ROOT / 'out' / f'arminit-{case}.log').write_text(text)
