@@ -36,7 +36,9 @@ MANIFEST_DIR = 'out/manifest'
 O1_NAMES = ('layout', 'bcopy', 'bzero', 'memcmp_zero', 'strnlen', 'strncmp', 'WKdmCompress_4k',
             'WKdmDecompress_4k', 'WKdmData', 'lz4_encode_arm64', 'lz4_decode_arm64')
 O2_OBJECTS = ('start', 'machine', 'cswitch', 'registers', 'arm_init', 'arm_vm_init', 'cpu',
-              'routines', 'rtclock', 'strings', 'pe', 'dt_init')
+              'routines', 'rtclock', 'strings', 'pe', 'dt_init', 'machine_routines_apple',
+              'debug', 'pe_gen', 'bootargs', 'pe_bootargs', 'pe_identify_machine', 'dt_reader',
+              'loose_ends', 'cpu_common')
 O2_ELF = ('resident', 'pmap', 'vmboot', 'proclayout', 'taskboot', 'kthread', 'migration',
           'smpwait', 'interlock', 'rearm', 'hotplug', 'switchcalls', 'callouts', 'heap',
           'dt_view', 'id_view')

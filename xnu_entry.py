@@ -113,6 +113,24 @@ def build(src, upstream, out, ctx):
         compile_arm(*pe,'-c','dt_init.c','-o','dt_init.o')
         from xnu_identify import compile_readers
         compile_readers(src,work,compile_arm,pe)
+        for path,name,group in (
+                ('osfmk/arm/machine_routines_apple.c','machine_routines_apple.o',kernel),
+                ('osfmk/kern/debug.c','debug.o',kernel),
+                ('osfmk/arm64/loose_ends.c','loose_ends.o',kernel),
+                ('osfmk/arm/cpu_common.c','cpu_common.o',kernel),
+                ('pexpert/gen/pe_gen.c','pe_gen.o',pe),
+                ('pexpert/gen/bootargs.c','bootargs.o',pe),
+                ('pexpert/arm/pe_bootargs.c','pe_bootargs.o',pe),
+                ('pexpert/arm/pe_identify_machine.c','pe_identify_machine.o',pe)):
+            compile_arm(*group,'-c',src/path,'-o',name)
+        # Same device_tree.c and crop as dt_view, but a Mach-O object for the linker.
+        left = tree.index('\nint\nSecureDTEnterEntry(')
+        right = tree.index('\nint\nSecureDTIterateEntries(',left)
+        (work/'dt_reader.c').write_text(tree[:left]+tree[right:])
+        compile_arm(*pe,'-c','dt_reader.c','-o','dt_reader.o')
+        # Static layout checks only; the object is never linked or recorded.
+        compile_arm(*kernel,'-c',Path(__file__).resolve().parent/'early/arminit_layout.c',
+                    '-o','arminit_layout.o')
         from xnu_queue import compile_queue
         compile_queue(src,work,compile_arm,kernel)
         print('XNU: generated',len(defs),'constants, assembled ARM64 start.o')
@@ -123,4 +141,7 @@ def build(src, upstream, out, ctx):
         for name in ('assym.s','start.o','machine.o','cswitch.o','registers.o','arm_init.o','arm_vm_init.o',
                      'cpu.o','routines.o','rtclock.o','resident.elf.o','pmap.elf.o','vmboot.elf.o',
                      'proclayout.elf.o','taskboot.elf.o','kthread.elf.o','migration.elf.o','smpwait.elf.o','interlock.elf.o','rearm.elf.o','hotplug.elf.o','switchcalls.elf.o','callouts.elf.o','heap.elf.o','strings.o','pe.o','dt_init.o','dt_view.elf.o','id_view.elf.o'):
+            (work/name).replace(out/name)
+        for name in ('machine_routines_apple.o','debug.o','pe_gen.o','bootargs.o','pe_bootargs.o',
+                     'pe_identify_machine.o','dt_reader.o','loose_ends.o','cpu_common.o'):
             (work/name).replace(out/name)

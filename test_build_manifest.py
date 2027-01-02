@@ -22,7 +22,7 @@ MANIFEST_SOURCE = REPO / 'build_manifest.py'
 IS_ROOT = hasattr(os, 'geteuid') and os.geteuid() == 0
 
 EARLY_NAMES = (
-    'build.sh chain_ipc.c chain_wait.c cold.S contention.c context.S context.c deadline.c '
+    'arminit_layout.c build.sh chain_ipc.c chain_wait.c cold.S contention.c context.S context.c deadline.c '
     'deadline_env.h dual_ipc.c dual_wait.c entry.S fault_env.h fault_probe.c fdt.c fdt.h '
     'handoff.c handoff.h hash_api.h hash_env.h hash_probe.c hotplug.c hotplug.h identify.S '
     'identify.c image.ld interlock.c interlock.h interlock_env.h internal_env.h internal_probe.c '
@@ -55,7 +55,9 @@ SPEC_O1_NAMES = ('layout', 'bcopy', 'bzero', 'memcmp_zero', 'strnlen', 'strncmp'
                  'WKdmCompress_4k', 'WKdmDecompress_4k', 'WKdmData', 'lz4_encode_arm64',
                  'lz4_decode_arm64')
 SPEC_O2_OBJECTS = ('start', 'machine', 'cswitch', 'registers', 'arm_init', 'arm_vm_init',
-                   'cpu', 'routines', 'rtclock', 'strings', 'pe', 'dt_init')
+                   'cpu', 'routines', 'rtclock', 'strings', 'pe', 'dt_init',
+                   'machine_routines_apple', 'debug', 'pe_gen', 'bootargs', 'pe_bootargs',
+                   'pe_identify_machine', 'dt_reader', 'loose_ends', 'cpu_common')
 SPEC_O2_ELF = ('resident', 'pmap', 'vmboot', 'proclayout', 'taskboot', 'kthread', 'migration',
                'smpwait', 'interlock', 'rearm', 'hotplug', 'switchcalls', 'callouts', 'heap',
                'dt_view', 'id_view')
@@ -859,7 +861,7 @@ class ManifestInterface(ManifestTestCase):
     def test_require_is_read_only_and_path_free(self):
         built = self.build_all()
         targets = self.all_targets(built)
-        self.assertEqual(len(targets), 177)
+        self.assertEqual(len(targets), 186)
         before = {rel: (self.path(rel).stat().st_mtime_ns, file_digest(self.path(rel)))
                   for rel in targets}
         listing = sorted(str(item.relative_to(self.root)) for item in self.root.rglob('*'))
@@ -907,7 +909,7 @@ class ManifestInterface(ManifestTestCase):
         module = load_manifest(copy)
         mapping = module.require(targets)
         self.assertEqual(mapping['out/integration/mock.adt'], copy / 'out/integration/mock.adt')
-        self.assertEqual(len(mapping), 177)
+        self.assertEqual(len(mapping), 186)
 
     def test_errors_have_no_absolute_path_or_duplicate_lines(self):
         built = self.build_all()
@@ -972,7 +974,7 @@ class ManifestInterface(ManifestTestCase):
             scanned.append(path.relative_to(root).as_posix())
         self.assertEqual(sorted(scanned), sorted('early/' + name for name in EARLY_NAMES))
         self.assertEqual(sorted(self.bm.early_files(root)), sorted(scanned))
-        self.assertEqual(len(EARLY_NAMES), 95)
+        self.assertEqual(len(EARLY_NAMES), 96)
         for target in (root, self.root):
             self.assertEqual(self.bm.source_files(target), spec_source_files(target))
         for stage, options in (
@@ -1142,7 +1144,7 @@ class ManifestInterface(ManifestTestCase):
         self.touch_in(root, 'early/__pycache__/cached.c', b'cache')
         self.touch_in(root, 'early/nested/__pycache__/cached.c', b'cache')
         module = load_manifest(root)
-        self.assertEqual(len(module.early_files(root)), 95)
+        self.assertEqual(len(module.early_files(root)), 96)
         self.assertNotIn('early/__pycache__/cached.c', module.early_files(root))
         self.assertNotIn('early/nested/__pycache__/cached.c', module.early_files(root))
         options = {'entry': True, 'source': 'vendored', 'xnu': False}
@@ -1155,8 +1157,8 @@ class ManifestInterface(ManifestTestCase):
         targets = []
         for stage in SPEC_STAGES:
             targets.extend(built[stage][1])
-        self.assertEqual(len(targets), 177)
-        self.assertEqual(len(bm.require(targets)), 177)
+        self.assertEqual(len(targets), 186)
+        self.assertEqual(len(bm.require(targets)), 186)
         early_input = root / 'early/virt.c'
         early_input.write_bytes(early_input.read_bytes() + b'\n// changed\n')
         exc = catch_stale(bm, targets)
@@ -1205,14 +1207,14 @@ class ManifestStructure(ManifestTestCase):
         self.assertEqual(tuple('out/xnu-objects/' + name + '.elf.o' for name in bm.O2_ELF),
                          tuple('out/xnu-objects/' + name + '.elf.o' for name in SPEC_O2_ELF))
         self.assertEqual(len(bm.O1), 11)
-        self.assertEqual(len(bm.O2), 40)
+        self.assertEqual(len(bm.O2), 49)
         self.assertEqual(len(bm.O2_ELF), 16)
         self.assertEqual(set(bm.O1), set(bm.O2) - {'out/xnu-objects/assym.s'} - {
             'out/xnu-objects/' + name + '.o' for name in SPEC_O2_OBJECTS} - {
             'out/xnu-objects/' + name + '.elf.o' for name in SPEC_O2_ELF})
         for raw, total in (({'entry': False, 'source': 'vendored', 'xnu': False}, 1),
                            ({'entry': False, 'source': 'vendored', 'xnu': True}, 12),
-                           ({'entry': True, 'source': 'archive', 'xnu': False}, 41)):
+                           ({'entry': True, 'source': 'archive', 'xnu': False}, 50)):
             options = spec_normalize('sources', raw, promote=True)
             self.assertEqual(bm.expected_outputs('sources', options),
                              spec_outputs('sources', options))
@@ -1254,7 +1256,7 @@ class ManifestStructure(ManifestTestCase):
         built = self.build_all()
         texts = {stage: built[stage][2].splitlines() for stage in SPEC_STAGES}
         everything = [line for stage in SPEC_STAGES for line in texts[stage]]
-        self.assertEqual(len(everything), 177)
+        self.assertEqual(len(everything), 186)
         kinds = {}
         for line in everything:
             match = re.fullmatch(r'manifest (\w+) (\S+) (\S+) ([0-9a-f]{64})', line)
@@ -1266,8 +1268,8 @@ class ManifestStructure(ManifestTestCase):
             self.assertEqual(stage, spec_target_stage(rel))
             self.assertEqual(kind, spec_kind(stage, rel))
             kinds[kind] = kinds.get(kind, 0) + 1
-        self.assertEqual(kinds, {'adt': 1, 'object': 40, 'image-adt': 100, 'image': 36})
-        self.assertEqual(len(texts['sources']), 41)
+        self.assertEqual(kinds, {'adt': 1, 'object': 49, 'image-adt': 100, 'image': 36})
+        self.assertEqual(len(texts['sources']), 50)
         self.assertEqual(len(texts['cold']), 98)
         self.assertEqual(len(texts['smp']), 27)
         self.assertEqual(len(texts['early']), 10)
@@ -1492,7 +1494,7 @@ class ManifestNegatives(ManifestTestCase):
         built = self.build_all()
         targets = self.all_targets(built)
         for _ in range(2):
-            self.assertEqual(len(self.bm.require(targets)), 177)
+            self.assertEqual(len(self.bm.require(targets)), 186)
         self.assertEqual(set(self.bm.require(['out/virt/cold.elf'])), {'out/virt/cold.elf'})
         self.assertEqual(set(self.bm.require(['out/virt/smp2.elf'])), {'out/virt/smp2.elf'})
         self.assertEqual(set(self.bm.require(['out/virt/virt.bin'])), {'out/virt/virt.bin'})
@@ -1917,7 +1919,7 @@ class ManifestLifecycle(ManifestTestCase):
         self.assertEqual(lines[0], 'sources: out/manifest/sources.json missing')
         stale = [line for line in lines if line.startswith('cold: ')
                  and line.endswith(' depends on stale sources')]
-        self.assertEqual(len(stale), 41)
+        self.assertEqual(len(stale), 50)
         self.assertIn('cold: out/integration/mock.adt depends on stale sources', stale)
         self.assertIn('cold: out/xnu-objects/start.o depends on stale sources', stale)
         self.assertEqual(command_lines(caught.exception), [
@@ -2375,7 +2377,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         hidden_patch = self.root / 'patches/hidden'
         built = self.build_all()
         targets = self.all_targets(built)
-        self.assertEqual(len(self.bm.require(targets)), 177)
+        self.assertEqual(len(self.bm.require(targets)), 186)
         early_digest = digest(b'hidden early source\n')[:12]
         patch_digest = digest(b'hidden patch\n')[:12]
 
@@ -2711,7 +2713,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         # E prunes cache directories, so early/ keeps its 95 inputs; S follows B
         # and recurses into every ordinary file, including patches/__pycache__.
         self.assertEqual(bm.early_files(root), spec_early_scan(root))
-        self.assertEqual(len(bm.early_files(root)), 95)
+        self.assertEqual(len(bm.early_files(root)), 96)
         self.assertEqual(bm.source_files(root), spec_source_files(root))
         self.assertIn('patches/__pycache__/cached.patch', bm.source_files(root))
         self.assertNotIn('early/__pycache__/cached.c', bm.source_files(root))
@@ -2746,7 +2748,7 @@ class ManifestDirectoryScan(ManifestTestCase):
 
         os.scandir = spy
         try:
-            self.assertEqual(len(bm.require(targets)), 177)
+            self.assertEqual(len(bm.require(targets)), 186)
         finally:
             os.scandir = real_scandir
         self.assertFalse(any('/early/' in path.replace('\\', '/') and '__pycache__' in path
@@ -2977,7 +2979,7 @@ class ManifestDirectoryScan(ManifestTestCase):
                     make_deep_tree(root / folder, depth, leaf)
                     bm, built = make_records(root)
                     targets = complete_targets(bm)
-                    self.assertEqual(len(bm.require(targets)), 177)
+                    self.assertEqual(len(bm.require(targets)), 186)
                     if folder == 'early':
                         self.assertIn(deep_rel, bm.early_files(root))
                         self.assertNotIn(deep_rel, bm.source_files(root))
@@ -3328,7 +3330,7 @@ class ManifestDiagnostics(ManifestTestCase):
         (root / 'early/sub\nname').mkdir()
         (root / 'early/sub\nname/inner.c').write_bytes(b'z')
         self.assertEqual(bm.early_files(root), spec_early_scan(root))
-        self.assertEqual(len(bm.early_files(root)), 98)
+        self.assertEqual(len(bm.early_files(root)), 99)
         forbidden = (root_text, 'bad\nname', 'ctrl\x01', 'sub\nname')
         exc = catch_stale(bm, ['out/virt/virt.bin'])
         self.assertEqual(str(exc), refusal_text(
@@ -4344,8 +4346,8 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
         os.mkfifo(self.root / 'early/pipe.txt')
         self.touch('early/notes.txt', b'not an input')
         self.assertEqual(self.bm.early_files(self.root), spec_early_scan(self.root))
-        self.assertEqual(len(self.bm.early_files(self.root)), 95)
-        self.assertEqual(len(self.bm.require(targets)), 177)
+        self.assertEqual(len(self.bm.early_files(self.root)), 96)
+        self.assertEqual(len(self.bm.require(targets)), 186)
         for stage in SPEC_STAGES:
             raw = SPEC_FULL_RAW[stage]
             self.begin(stage, raw)
@@ -4355,7 +4357,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
             record = self.read_record(stage)
             for rel in ('early/unrelated.txt', 'early/pipe.txt', 'early/notes.txt'):
                 self.assertNotIn(rel, record['inputs'])
-        self.assertEqual(len(self.bm.require(targets)), 177)
+        self.assertEqual(len(self.bm.require(targets)), 186)
 
     def test_input_suffix_links_and_directory_links_are_rejected(self):
         def case(setup):
@@ -4459,8 +4461,8 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
         # Leaves outside E are skipped before their names are checked, so the
         # E scan and every stage record stay exactly as before.
         self.assertEqual(self.bm.early_files(self.root), spec_early_scan(self.root))
-        self.assertEqual(len(self.bm.early_files(self.root)), 95)
-        self.assertEqual(len(self.bm.require(targets)), 177)
+        self.assertEqual(len(self.bm.early_files(self.root)), 96)
+        self.assertEqual(len(self.bm.require(targets)), 186)
         for stage in SPEC_STAGES:
             options = SPEC_FULL_RAW[stage]
             self.begin(stage, options)
@@ -4470,7 +4472,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
             record = self.read_record(stage)
             for rel in odd:
                 self.assertNotIn(rel, record['inputs'])
-        self.assertEqual(len(self.bm.require(targets)), 177)
+        self.assertEqual(len(self.bm.require(targets)), 186)
 
         # Files with an E suffix keep rejecting invalid names without echoing them.
         rejected = (('early/back\\slash.c', 'back\\slash'),)
@@ -4825,7 +4827,7 @@ class ManifestSpecialFiles(ManifestTestCase):
         real.write_bytes((root / 'out/virt/virt.bin').read_bytes())
         (root / 'out/virt/virt.bin').unlink()
         os.symlink(real, root / 'out/virt/virt.bin')
-        self.assertEqual(len(bm.require(spec_complete_targets())), 177)
+        self.assertEqual(len(bm.require(spec_complete_targets())), 186)
         payload = self.library(root, ('require', ['out/virt/virt.bin']))
         self.assertEqual(payload['status'], 'ok')
         # A dangling link keeps the missing reason; a link to a directory is
@@ -5049,7 +5051,7 @@ def run_copy_suite(case, root, bm):
     case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
     adt.write_bytes(saved_adt)
     printed = verify(cb, commands, targets, lines)
-    case.assertEqual(len(printed), 41 + 27 + 98 + 10)
+    case.assertEqual(len(printed), 50 + 27 + 98 + 10)
 
     copy_root, cb = fresh()
     adt = copy_root / 'out/integration/mock.adt'
@@ -5236,7 +5238,7 @@ def run_copy_suite(case, root, bm):
     case.assertEqual(smp_commands, ['python3 diagnostic_sources.py --entry', smp_command])
     (copy_root / defconfig).write_bytes(saved_defconfig)
     printed = verify(cb, commands, targets, lines)
-    case.assertEqual(len(printed), 41 + 27 + 98 + 10)
+    case.assertEqual(len(printed), 50 + 27 + 98 + 10)
 
     # N4: both specification sha256 values and selected record input digests.
     for spec_rel in ('diagnostic-sources.json', 'xnu-source.json'):
@@ -5446,8 +5448,8 @@ class ManifestRealRecords(ManifestTestCase):
         for stage in SPEC_STAGES:
             record = json.loads((self.root / 'out/manifest' / (stage + '.json')).read_text())
             self.assertEqual(record['options'], SPEC_REAL_OPTIONS[stage])
-        self.assertEqual(len(check_real_records(bm, {})), 177)
-        self.assertEqual(len(check_real_records(bm, {'GITHUB_ACTIONS': 'true'})), 177)
+        self.assertEqual(len(check_real_records(bm, {})), 186)
+        self.assertEqual(len(check_real_records(bm, {'GITHUB_ACTIONS': 'true'})), 186)
         # A complete vendored fixture must not pass as verified records.
         vendored = self.make_copy_with(source='vendored')
         with self.assertRaises(AssertionError) as caught:
@@ -5801,8 +5803,8 @@ print('RESULT_JSON:' + json.dumps(result))
         root = self.make_copy()
         make_records(root)
         record = json.loads((root / 'out/manifest/sources.json').read_text())
-        self.assertEqual(len(record['outputs']), 41)
-        self.assertEqual(set(record['outputs']), set(complete_targets(load_manifest(root))[:41]))
+        self.assertEqual(len(record['outputs']), 50)
+        self.assertEqual(set(record['outputs']), set(complete_targets(load_manifest(root))[:50]))
         parser = ast.parse((REPO / 'xnu_objects.py').read_text())
         build = next(node for node in parser.body if isinstance(node, ast.FunctionDef)
                      and node.name == 'build')
@@ -6039,7 +6041,7 @@ print('RESULT_JSON:' + json.dumps(result))
                 self.assertTrue(record['options']['entry'])
                 manifest_lines = [line for line in result.stdout.splitlines()
                                   if line.startswith('manifest ')]
-                self.assertEqual(len(manifest_lines), 41)
+                self.assertEqual(len(manifest_lines), 50)
                 self.assertNotIn(str(root), result.stdout)
                 module = load_manifest(root)
                 self.assertEqual(set(module.require([module.ADT])), {module.ADT})
