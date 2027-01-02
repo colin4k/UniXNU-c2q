@@ -206,3 +206,53 @@ class ExtraObjects(unittest.TestCase):
                       'deviceTreeP', 'CommandLine', 'bootFlags', 'bus_frequency_hz',
                       'bus_to_cpu_rate_den'):
             self.assertTrue(any(name == field for name, _ in layout_offsets), field)
+
+
+@unittest.skipUnless(all((OBJECTS / (name + '.o')).is_file() for name in EXTRA),
+                     'run diagnostic_sources.py --entry')
+class ArmInitHeaderConstraints(unittest.TestCase):
+    """F8: widths, nested video offsets and masks checked against the headers."""
+
+    def test_width_nested_offset_and_mask_assertions_present(self):
+        layout = Path('early/arminit_layout.c').read_text()
+        for line in (
+                'WIDTH(cpu_data_t, cpu_number, 2);',
+                'WIDTH(cpu_data_t, istackptr, 8);',
+                'WIDTH(cpu_data_t, rtcPop, 8);',
+                'WIDTH(cpu_data_t, rtclock_datap, 8);',
+                'WIDTH(cpu_data_t, cpu_sleep_token, 4);',
+                'WIDTH(cpu_data_t, cpu_pmap_cpu_data.cpu_number, 4);',
+                'WIDTH(cpu_data_entry_t, cpu_data_paddr, 8);',
+                'WIDTH(PE_state_t, initialized, 4);',
+                'WIDTH(PE_state_t, video, 0x90);',
+                'WIDTH(PE_state_t, video.v_pixelFormat, 64);',
+                'WIDTH(PE_state_t, video.v_rotate, 1);',
+                'WIDTH(PE_state_t, video.v_scale, 1);',
+                'WIDTH(clock_frequency_info_t, bus_to_cpu_rate_num, 8);',
+                'WIDTH(ml_topology_info_t, cpus, 8);',
+                'WIDTH(ml_topology_cpu_t, cluster_type, 4);',
+                'WIDTH(ml_topology_cluster_t, cpu_mask, 8);',
+                'WIDTH(boot_args, Revision, 2);',
+                'WIDTH(boot_args, deviceTreeLength, 4);',
+                'WIDTH(boot_args, CommandLine, 1024);',
+                'AT(boot_args, Video.v_baseAddr, 0x28);',
+                'AT(boot_args, Video.v_display, 0x30);',
+                'AT(boot_args, Video.v_rowBytes, 0x38);',
+                'AT(boot_args, Video.v_width, 0x40);',
+                'AT(boot_args, Video.v_height, 0x48);',
+                'AT(boot_args, Video.v_depth, 0x50);',
+                'VALUE(kBootVideoDepthMask, 0xff);',
+                'VALUE(kBootVideoDepthDepthShift, 0);',
+                'VALUE(kBootVideoDepthRotateShift, 8);',
+                'VALUE(kBootVideoDepthScaleShift, 16);',
+                'VALUE(kBootVideoDepthBootRotateShift, 24);',
+                'VALUE(kPEICanHasAssertions, 0x1);',
+                'VALUE(kPEICanHasStatistics, 0x2);',
+                'VALUE(kPEICanHasDiagnosticAPI, 0x4);',
+                '_Static_assert(MACH_ASSERT && (DEVELOPMENT || DEBUG)',
+        ):
+            with self.subTest(line=line):
+                self.assertIn(line, layout)
+        self.assertGreaterEqual(layout.count('WIDTH('), 50)
+        self.assertIn('#define WIDTH(type, field, byte)', layout)
+        self.assertIn('#define VALUE(expr, val)', layout)

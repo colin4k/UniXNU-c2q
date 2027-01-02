@@ -41,6 +41,22 @@ arm_vectors:
 .global arm_tree
 arm_tree:
 #include "tree.inc"
+.org 0xfff8
+.global guard_pool_low
+guard_pool_low:
+    .quad 0x5a5aa5a55a5aa5a5
+.org 0x2c000
+.global guard_pool_high
+guard_pool_high:
+    .quad 0x5a5aa5a55a5aa5a5
+.org 0x32000
+.global guard_excep_bottom
+guard_excep_bottom:
+    .quad 0x5a5aa5a55a5aa5a5
+.org 0x36000
+.global guard_int_top
+guard_int_top:
+    .quad 0x5a5aa5a55a5aa5a5
 .org 0x38780
 .global arm_init_block
 arm_init_block:
@@ -59,20 +75,33 @@ arm_window:
 .global report_context
 report_context:
     .space 0x100
+.org 0x60100
+.global guard_report_stack
+guard_report_stack:
+    .quad 0x5a5aa5a55a5aa5a5
 .org 0x60400
 .global report_stack_top
 report_stack_top:
 .org 0x60408
-.global line_guard
-line_guard:
-    .byte 0xa5
-    .space 7
+.global guard_line_low
+guard_line_low:
+    .quad 0x5a5aa5a55a5aa5a5
+.org 0x60410
 .global line_buffer
 line_buffer:
     .space 0x100
+.org 0x60510
+.global guard_line_high
+guard_line_high:
+    .quad 0x5a5aa5a55a5aa5a5
+.org 0x60518
 .global frame_buffer
 frame_buffer:
-    .space 0x100
+    .space 0xf8
+.org 0x60610
+.global guard_frame_high
+guard_frame_high:
+    .quad 0x5a5aa5a55a5aa5a5
 .org 0x7c000
 .global arm_got
 arm_got:

@@ -1,6 +1,6 @@
 # arm_init 连续执行链清单（ARM-INIT）
 
-本文件是 Issue #2 / T-2-arm-init-chain 的依赖清单与结果记录。当前阶段：**T-2-1 已完成**（九对象、布局断言、构建记录与回归）；T-2-2、T-2-3 完成后在文末补记结果。
+本文件是 Issue #2 / T-2-arm-init-chain 的依赖清单与结果记录，已按代码评审 r1 的 10 条 findings 修正并更新到实现 r2：九对象、布局断言、严格链接器、独立预期模型、边界哨兵、串口帧与轨迹、五例 QEMU 核对、qemu_check 集成及文档校正均在本轮范围内。
 
 **唯一报告终点：`arm_init+0x6c4`，即 `bl _thread_bootstrap` 之前。** 到达该点只表示 QEMU 多执行了一段 XNU 启动代码；不等于完整内核、设备或 iOS 启动。`+6c4` 的 BL 在测试镜像中链接到专属测试停点，用停点入口、原 BL 编码和 LR（`arm_init+0x6c8`）联证；线程自举实现未执行。
 
@@ -10,7 +10,7 @@
 |---|---|
 | 静态 | 由本轮编译的原始对象、反汇编、重定位记录和已打补丁源码直接读出并逐条核对。 |
 | 模拟 | 分析用 Unicorn 原型（平坦映射，从 `_arm_init` 开始）得到的结果，仅用于设计阶段定位，不作为验收证据。 |
-| QEMU | 由完整镜像在 QEMU virt 真实连续执行得到的执行轨迹、内存窗口与串口帧。T-2-1 尚未实现镜像，**尚无 QEMU 结果**。 |
+| QEMU | 由完整镜像在 QEMU virt 真实连续执行得到的执行轨迹、内存窗口与串口帧；本机 QEMU 11.2.0 五例与 CI QEMU 10.2.1 均实际运行并逐项核对。 |
 
 除特别说明外：偏移均为函数内十六进制；`A`=arm_init，`P`=PE_init_platform，`So`=pe_arm_get_soc_base_phys；调用为 `BL`（BRANCH26）；`GOT` 指 `GOT_LOAD_PAGE21`/`GOT_LOAD_PAGEOFF12` 一对；`PAGE21+PAGEOFF12` 指 ADRP/ADD 或访存一对；`ADDEND` 指紧邻的 `ARM64_RELOC_ADDEND`。
 
@@ -21,8 +21,9 @@
   - kernel 组：`osfmk/arm/machine_routines_apple.c`、`osfmk/kern/debug.c`、`osfmk/arm64/loose_ends.c`、`osfmk/arm/cpu_common.c`。
   - pe 组：`pexpert/gen/pe_gen.c`、`pexpert/gen/bootargs.c`、`pexpert/arm/pe_bootargs.c`、`pexpert/arm/pe_identify_machine.c`。
   - `dt_reader` 源为 `pexpert/gen/device_tree.c`，按 `xnu_identify.compile_readers` 相同边界仅去掉 `SecureDTEnterEntry` 与 `SecureDTExitEntry`（保留原 `dt_view` 的裁剪方式），输出为 Mach-O 目标文件。
+  - 九个新对象改用稳定相对源路径 `xnu-src/<源文件>` 编译，中间对象只含该相对路径（`bootargs.o` 的 `__FILE__` 不再含本机临时路径）；原有 40 个对象与原有镜像不受影响，旧镜像不链接这九个对象。
 - `early/arminit_layout.c` 只编译检查（kernel 参数），不登记、不链接、不进 `out/xnu-objects`。它用 `_Static_assert` 对照真实头文件核实 `sizeof`/`offsetof`：
-  `cpu_data_t` 0x500、`cpu_data_entry_t` 0x10、`PE_state_t` 0xb0、`clock_frequency_info_t` 0xc8、`ml_topology_info_t` 0x58、`ml_topology_cpu_t` 0x78、`ml_topology_cluster_t` 0x48、`boot_args` 0x480，`MAX_CPUS=8`、`MAX_CPU_CLUSTERS=2`、`CPU_TOPOLOGY_VERSION=1`，以及 D 模型使用的逐字段偏移（`cpu_data_t`、`PE_state_t`/`PE_video`、`clock_frequency_info_t`、`ml_topology_*`、`boot_args`、`cpu_data_entry_t`）。
+  `cpu_data_t` 0x500、`cpu_data_entry_t` 0x10、`PE_state_t` 0xb0、`clock_frequency_info_t` 0xc8、`ml_topology_info_t` 0x58、`ml_topology_cpu_t` 0x78、`ml_topology_cluster_t` 0x48、`boot_args` 0x480，`MAX_CPUS=8`、`MAX_CPU_CLUSTERS=2`、`CPU_TOPOLOGY_VERSION=1`；此外用 `WIDTH` 断言模型写入/读取字段的宽度（如 `cpu_number` 2、`intstack_top` 8、`rtcPop` 8、`rtclock_datap` 8、`cpu_sleep_token` 4、`cpu_pmap_cpu_data.cpu_number` 4、`PE_state_t.initialized` 4、`video` 0x90、`video.v_pixelFormat` 64、`video.v_rotate/v_scale` 1、`boot_args.CommandLine` 1024 与 `deviceTreeLength` 4 等），用嵌套 `AT(boot_args, Video.v_baseAddr…v_depth, 0x28…0x50)` 固定 `Boot_Video` 取值位置，并用 `VALUE` 断言 `kBootVideoDepthMask=0xff`、四个 depth 移位 0/8/16/24、`kPEICanHasAssertions/Statistics/DiagnosticAPI=1/2/4`、`CLUSTER_TYPE_*=0/1/2` 及 `MACH_ASSERT && (DEVELOPMENT || DEBUG)` 的默认配置位。
 - 构建记录计数（T-2-1 后）：`sources` 输出 41→50（`object` 类 40→49），`early` 文件 95→96，总目标 177→186；cold 98、smp 27、early 10、efi 1 不变。`P_MODULES`/`Q_MODULES` 不扩。
 - 旧 40 个对象类输出的 SHA-256 与本轮基线构建完全一致（`mock.adt` 每次随机生成，不参与比较）。
 
@@ -32,18 +33,18 @@
 |---|---|---|---|---|---|---|
 | 0xc/0x18 | PAGE21+PAGEOFF12 `_PE_state` | 真实全局 | 首条 | 读 `initialized`（0 时不跳过初始化） | — | 静态 |
 | +0x28 | BL `_pe_arm_init_interrupts` | 真实（间接依赖 `_io_map` 尾跳） | 仅 `vm_initialized=true` | **本轮未走** | — | 静态 |
-| +0x3c | B（尾跳）`_pe_arm_init_debug` | 真实 | 仅 `vm_initialized=true` | **本轮未走** | — | 静态 |
+| +0x3c | B（尾跳）`_pe_arm_init_debug` | 真实；在测试镜像中链接到**停点 6** | 仅 `vm_initialized=true` | **本轮未走** | — | 静态 |
 | +0x40 | BL `_ml_page_protection_type` | 真实（routines.o） | 无条件 | 返回 0 | — | 静态 |
 | +0x44/0x48 | PAGE21+PAGEOFF12 `_PE_state` | 真实全局 | 无条件 | 写 `PE_state` 参数字段 | — | 静态 |
 | +0x4c/0x60 | PAGE21+PAGEOFF12 `_page_protection_type` | 真实全局（pe.o Z） | 无条件 | +0x60 写入 0 | — | 静态 |
 | +0x54/0x58 | PAGE21+PAGEOFF12 `l_.str.17` | 常量串 `BBBBBBBBGGGGGGGGRRRRRRRR` | — | +0xc0 `strlcpy` 源 | — | 静态 |
-| +0xc0 | BL `_strlcpy`（`strings.o`） | 真实 | 无条件 | 写 `PE_state.video.v_pixelFormat`（容量 25） | — | 静态 |
-| +0xc8/0xcc | ADDEND 8 + PAGE21 + PAGEOFF12 `_PE_state` | 真实全局 | 无条件 | 取 `&PE_state + 8`（video 基址） | — | 静态 |
+| +0xc0 | BL `_strlcpy`（`strings.o`） | 真实 | 无条件 | 写 `PE_state.video.v_pixelFormat`（字段容量 64） | — | 静态 |
+| +0xc8/0xcc | ADDEND 0x98（152） + PAGE21 + PAGEOFF12 `_PE_state` | 真实全局 | 无条件 | 取 `&PE_state + 0x98`（`deviceTreeHead` 地址）；+0xd0/+0xd4 从该地址读取 `deviceTreeHead` 与偏移 +0x10 的 `deviceTreeSize`，供 +0xd8 `SecureDTInit` 使用 | — | 静态 |
 | +0xd8 | BL `_SecureDTInit`（dt_reader.o） | 真实 | 无条件 | 唯一 dt_reader 状态：写 `DTRootNode`、`DTSize`、`DTEnd`、`DTInitialized`；不解引用树 | — | 静态 |
 | +0xe0 | BL `_pe_identify_machine` | 真实（pe_identify_machine.o） | 无条件 | 写时钟、SoC 三项；见下 | 断言在识别 +0x350、+0x368 | 静态 |
 | +0xf8…+0x14c | PAGE21/PAGEOFF12 `name`/`device-tree` → `SecureDTFindEntry`、`SecureDTGetProperty`、`_gTargetTypeBuffer`、`_memmove` | 真实 | 两组查找（+0xf8、+0x16c） | 根 `target-type` 经 `SecureDTFindEntry`/`find_entry` 写 `startingP`，复制 min(size,16) 后末字节清零 | 复制为 0 长度时跳过 `memmove` | 静态 |
 | +0x16c…+0x1c0 | 同上，串 `model`、`_gModelTypeBuffer` | 真实 | 同上 | 根 `model` 复制，上限 32，末字节清零 | — | 静态 |
-| +0x1dc | BL `_SecureDTLookupEntry`（`l_.str.22`=`/chosen`） | 真实 | 无条件 | 只更新局部结果与 `startingP`（经 `find_entry`） | 失败不 panic（此处忽略返回值） | 静态 |
+| +0x1dc | BL `_SecureDTLookupEntry`（`l_.str.22`=`/chosen`） | 真实 | 无条件 | 在局部 `cur` 上按组件与子节点查找，只更新局部结果，**不写 `startingP`** | 失败不 panic（此处忽略返回值） | 静态 |
 | +0x1fc、+0x244、+0x298、+0x2ec、+0x334 | BL `_SecureDTGetProperty` | 真实 | 条件（5 个属性） | 查 `debug-enabled`、`firmware-version`、`system-firmware-version`、`unique-chip-id`、`dram-vendor-id` | 本轮 ADT 均缺，不复制 | 静态 |
 | +0x204→+0x230、+0x2f4→+0x320、+0x33c→+0x368 | B 条件边 | 真实 | 属性缺失时取跳转边 | 跳过 +0x22c、+0x31c、+0x364 的 `memmove`（目标 `_debug_enabled`、`_gPlatformECID`、`_gPlatformMemoryID`） | 三处汇合点各一次，不弹栈 | 静态 |
 | +0x24c→+0x284、+0x2a0→+0x2d8 | B 条件边 | 真实 | 属性缺失 | 目标 0x284、0x2d8 非观测候选（对应未走 `memmove` +0x278、+0x2cc，写入 `_iBoot_version`、`_iBoot_Stage_2_version`） | — | 静态 |
@@ -52,19 +53,22 @@
 | +0x36c | 返回点 | — | — | 返回到 A+0x5c0 之前 | — | 静态 |
 | +0x350、+0x368（识别内） | `Assert` 调用 | 真实 | 查 `/cpus`、建迭代器失败 | 本轮成功，不进入 | 断言 | 静态 |
 
-`pe_identify_machine`（`pe_identify_machine.o`，`__text` 起点，大小 0x5b4）：
+`pe_identify_machine`（`pe_identify_machine.o`，`__text` 起点，大小 0x36c）：
 
 | 偏移 | 目标 / 分类 | 说明 | 证据 |
 |---|---|---|---|
 | +0x1c | BL `_pe_arm_get_soc_base_phys` | 真实（同对象 +0x36c） | 静态 |
 | +0x28/0x30 | GOT `_gPEClockFrequencyInfo` | 识别函数先清结构，再按唯一 running 的 cpu0 写三组频率；`bus_to_cpu_rate_num/den = (2H/B)/2`（24/2），`bus_to_dec_rate = 1/(B/T)`，其余保持清零 | 静态 |
-| +0x58/0x5c | PAGE21+PAGEOFF12 `lCPI0_0` | 16 字节常量（`100000000`、`400000000` 等） | 静态 |
-| +0x70、+0x84、+0x98、+0x108、+0x124、+0x13c、+0x154…+0x2bc | `SecureDTLookupEntry("/cpus")`、`SecureDTInitEntryIterator`、`SecureDTIterateEntries`、`SecureDTGetProperty`、`_strncmp`（`strings.o`） | 读 `state`、`timebase-frequency`、`bus-frequency`、`clock-frequency`；本轮仅 cpu0 `running` | 静态 |
+| +0x38/+0x3c、+0x58/0x5c | 串 `l_.str`=`/cpus`、常量 `lCPI0_0` | 查找路径串；16 字节常量（`100000000`、`400000000` 等） | 静态 |
+| +0x70、+0x84、+0x98、+0x108 | `SecureDTLookupEntry("/cpus")`、`SecureDTInitEntryIterator`、`SecureDTIterateEntries` | 枚举 `/cpus` 子节点 | 静态 |
+| +0xa4…+0xe4 | 串 `l_.str.3`…`l_.str.10` | 依次为 `state`、`running`、`timebase-frequency`、`bus-frequency`、`memory-frequency`、`peripheral-frequency`、`fixed-frequency`、`clock-frequency` | 静态 |
+| +0x124、+0x154、+0x19c、+0x1f0、+0x238、+0x280、+0x2bc | BL `_SecureDTGetProperty` | 读上述 CPU 属性；本轮仅 cpu0 `running` | 静态 |
+| +0x13c | BL `_strncmp`（`strncmp.o`） | 比较 `state` 与 `running` | 静态 |
 | +0x2f0/0x2f8 | PAGE21+PAGEOFF12 `lCPI0_1` | 16 字节常量（2/1） | 静态 |
-| +0x344 起 | 调 `_pe_arm_get_soc_base_phys` 后再读 `arm-io` 的 `device_type`、`ranges` | `gPESoCDeviceTypeBuffer`（容量 32）、`gPESoCDeviceType`、`gPESoCBasePhys`=ranges 第二个 uintptr_t（0x17000000） | 静态 |
-| `So` +0x78/+0x90/+0xa4 | 写 `gPESoCDeviceTypeBuffer`、`gPESoCDeviceType`、`gPESoCBasePhys` | 三个 SoC 全局在 `pe_identify_machine.o` 的 `__bss` | 静态 |
+| +0x33c/+0x340、+0x344/+0x348 | 串 `l_.str.1`=`pe_identify_machine.c`、`l_.str.2`=`err == kSuccess` | 断言消息串（不是 So 调用） | 静态 |
+| +0x350、+0x368 | BL `_Assert` | 查 `/cpus` 失败与建迭代器失败时进入；本轮均成功，不进入 | 静态 |
 
-`pe_arm_get_soc_base_phys`（`So`，同对象 +0x36c）：+0x20 BL/B 尾跳 `SecureDTFindEntry` → `find_entry`；+0x24 为返回点（尾 B 保留，LR 仍为调用方 So+0x24）。
+`pe_arm_get_soc_base_phys`（`So`，同对象 +0x36c，长 0xb8）：+0x0c/+0x10 串 `name`，+0x14/+0x18 串 `arm-io`，+0x20 BL `_SecureDTFindEntry`（普通调用，非尾跳；内部尾调用 `find_entry`）；+0x2c/+0x30 读 `_gPESoCDeviceType`，非空时 +0x38/+0x3c 读 `_gPESoCBasePhys` 返回；+0x50/+0x54 串 `device_type`，+0x60 BL `_SecureDTGetProperty`，+0x68/+0x6c 取 `_gPESoCDeviceTypeBuffer` 地址，+0x78 BL `_strlcpy`（容量 32）复制设备类型，+0x90 写 `_gPESoCDeviceType` 指针；+0x80/+0x84 串 `ranges`，+0x94 BL `_SecureDTGetProperty`，+0xa0/+0xa4 把 ranges 第二个 uintptr_t 写入 `_gPESoCBasePhys`（本轮 0x17000000）。三个 SoC 全局在 `pe_identify_machine.o` 的 `__bss`；`_gSocPhys`/`_gPicBase`/`_gTimerBase` 在 `__common`，本轮未写。
 
 ## 3.2 `arm_init`（`arm_init.o`，0xab4 字节）
 
@@ -72,13 +76,13 @@
 
 | 偏移 | 指令与重定位 | 目标 / 分类 | 条件 | 读写与副作用 | 异常 | 证据 |
 |---|---|---|---|---|---|---|
-| +0x28 | BL `_arm_set_kernel_tbi` | 真实，已为单 `ret`（`machine.o` `_set_mmu_ttb` 16 字节同源，见 XNU.md） | 无条件 | 无（+0x28 已是 ret；原实现被裁剪） | — | 静态 |
+| +0x28 | BL `_arm_set_kernel_tbi` | 真实，已为单 `ret`（`arm_vm_init.o`）；TTB 辅助 16 字节取 `machine.o` 的 `_set_mmu_ttb` | 无条件 | 无（+0x28 已是 ret；原实现被裁剪） | — | 静态 |
 | +0x2c…+0x64 | GOT `__mh_execute_header`、`section$start/end$__TEXT$__thread_starts`、PAGE21 `_static_kernelcache` | 合成 Mach 头与空表（起止相等，不跑链修复）；`_static_kernelcache` 初值 0 | 无条件 | 读表首尾比较得 0；`_static_kernelcache` 保持 0 | — | 静态 |
 | +0x53c…+0x58c | BL `_PE_set_kc_header`、GOT `_segLOWESTKC` 等、`_vm_kernel_slide` | fileset 分支；`HAS_APPLE_PAC`、fileset 不在本构建路径 | [0xf4,0x578) 为 fileset 分支 | **本轮不执行**（该区间填 BRK） | — | 静态 |
 | +0x578/+0x584 | GOT `_vm_kernel_slide` | 真实全局（arm_vm_init.o） | 无条件 | 读改写（初值 0 → V−LINK）；写入保持 | — | 静态 |
-| +0x58c/0x590 | PAGE21+PAGEOFF12 `_const_boot_args` | 真实全局（arm_init.o 的 `__data`） | 无条件 | 取地址 | — | 静态 |
+| +0x58c/0x590 | PAGE21+PAGEOFF12 `_const_boot_args` | 真实全局（arm_init.o 的 `__const`） | 无条件 | 取地址 | — | 静态 |
 | +0x598 | BL `_memcpy`（bcopy.o，与 `_memmove` 共址于节内 +0x10） | 真实 | 无条件 | 复制原参全部 1152 字节到 `_const_boot_args`；**复制入口 Cpy 计一次** | — | 静态 |
-| +0x59c | PAGE21 `_BootArgs` | 真实全局（`__data`） | 无条件 | 写 `_BootArgs = &_const_boot_args` | — | 静态 |
+| +0x59c | PAGE21 `_BootArgs` | 真实全局（`__const`） | 无条件 | 写 `_BootArgs = &_const_boot_args` | — | 静态 |
 | +0x5a0/0x5a8 | GOT `_percpu_slot_cpu_data` | 真实全局（cpu_common.o `__percpu`，大小 0x500，即 `BootCpuData` 的 per-cpu 槽） | 无条件 | x19 指向该槽；后续读写用它 | — | 静态 |
 | +0x5b0 | BL `_cpu_data_init`（cpu.o） | 真实 | 无条件 | 按 `cpu_data_init` 写初值：flags=0、AST=0、int_state=0、cache_dispatch=0、rtcPop=`0xffffffffffffffff`、rtclock_datap=`&RTClockData`、signal=`SIGPdisabled`(0x80000000)、sleep_token=`0x50535553`、pmap cpu_number=`0xffffffff`，idle/reset/phys/cluster/coresight 等清零、`cpu_cluster_type=CLUSTER_TYPE_SMP` | — | 静态 |
 | +0x5bc | BL `_PE_init_platform` | 真实（pe.o）；进入 P | 无条件 | 见 3.1 | 断言在 P 内 | 静态 |
@@ -88,25 +92,25 @@
 | +0x5cc | BL `_configure_misc_apple_boot_args` | **空函数**（单 ret） | 无条件 | 无 | — | 静态 |
 | +0x5d4 | BL `_configure_misc_apple_regs` | **空函数**（单 ret，参数 true） | 无条件 | 无 | — | 静态 |
 | +0x5d8/0x5dc | PAGE21+PAGEOFF12 `l_.str.2`=`/chosen` | 真实常量串 | 无条件 | +0x5ec `SecureDTLookupEntry` 的串地址 | — | 静态 |
-| +0x5ec | BL `_SecureDTLookupEntry` | 真实（dt_reader.o） | DEVELOPMENT，无条件 | 根即匹配，`startingP` 经 `find_entry` 设为 D | 失败走 +0x5f4→+0xa18→+0xa50→+0xaac→+0xab0 BL `_panic`（停点 2） | 静态 |
+| +0x5ec | BL `_SecureDTLookupEntry` | 真实（dt_reader.o） | DEVELOPMENT，无条件 | 只读树并返回局部结果，不修改 `startingP`；`startingP` 保持此前 `SecureDTFindEntry`/`find_entry` 最后设置的值 D+根 name 属性之后 | 失败走 +0x5f4→+0xa18→+0xa50→+0xaac→+0xab0 BL `_panic`（停点 2） | 静态 |
 | +0x60c | BL `_SecureDTGetProperty`（`l_.str.4`=`xnu_platform_stall`） | 真实 | 非条件；属性存在才写 | 当前 ADT 无该属性，跳过 +0x628 GOT 写 `_xnu_platform_stall_value` | — | 静态 |
 | +0x630 | BL `_platform_stall_panic_or_spin`（debug.o） | 真实 | 无条件 | 读停顿值按位测试；为 0 直接返回（另可 +0x30 paniclog 后 WFE 或 +0x50 panic） | 本轮返回 | 静态 |
 | +0x638/0x640 | GOT `_PAGE_SHIFT_CONST` | 真实全局（arm_vm_init.o） | 无条件 | 写 u32 = 12（经 GOT） | — | 静态 |
-| +0x644/+0x64c | PAGE21+PAGEOFF12 `_page_shift_user32` | 真实全局（arm_init.o `__data`） | 无条件 | 直接写 u32 = 12（`ARM_PGSHIFT`） | — | 静态 |
+| +0x644/+0x64c | PAGE21+PAGEOFF12 `_page_shift_user32` | 真实全局（arm_init.o `__common`） | 无条件 | 直接写 u32 = 12（`ARM_PGSHIFT`） | — | 静态 |
 | +0x654 | BL `_ml_parse_cpu_topology`（routines.o） | 真实 | 无条件 | 读 `cpus`/`cpumask` 与 ADT `/cpus`；写 `_topology_info`、`_topology_cpu_array`、`_topology_cluster_array`、`_cluster_offsets`，写 `TPIDR_EL0`/`TPIDRRO_EL0`；`_cpu_config_correct` 同给或屏蔽启动核才清零，本轮保持 true；断言/panic 在 +0x848、+0x8c0…+0xb84 | — | 静态 |
 | +0x658 | BL `_ml_get_boot_cpu_number` | 真实 | 无条件 | 读拓扑，返回启动 CPU 编号（叶函数） | — | 静态 |
-| +0x65c/0x660 | GOT `_master_cpu` | **测试存储**（processor.c 缺 `mach/processor.h`） | 无条件 | 写 `master_cpu`（非零哨兵）为启动号 0，随后回读 | — | 静态 |
+| +0x65c/0x660 | GOT `_master_cpu` | **测试存储**（processor.c 缺 `mach/processor.h`） | 无条件 | 写 `master_cpu`（非零哨兵）为从输入拓扑推出的启动 CPU 编号（本轮 0），随后回读 | — | 静态 |
 | +0x670 | BL `_ml_get_max_cpu_number` | 真实 | 无条件 | 读拓扑最大号（叶函数） | — | 静态 |
 | +0x67c/0x688 | GOT `_intstack_top` | **测试地址**（`V+0x36000`，与启动一致；地址即栈顶，不再解引用） | 无条件 | 读 GOT 槽值后直接使用 | — | 静态 |
 | +0x680/0x690 | GOT `_excepstack_top` | **测试地址**（`V+0x32000`） | 无条件 | 同上 | — | 静态 |
 | +0x684/0x698 | GOT `_CpuDataEntries` | 真实全局（cpu_common.o `__common`，`cpu_data_entry_t[8]`） | 无条件 | 表基址 | — | 静态 |
-| +0x68c | 重读 `master_cpu` | 测试存储 | 无条件 | 取编号 i=0 | — | 静态 |
+| +0x68c | 重读 `master_cpu` | 测试存储 | 无条件 | 取编号 i=启动 CPU 编号（本轮 0），作为表索引 | — | 静态 |
 | +0x694 | `str` 到 `BootCpuData+0x18`（`intstack_top`） | 真实全局（percpu 槽） | 无条件 | 写 `V+0x36000` | — | 静态 |
 | +0x69c | `str` 到 `BootCpuData+0x10`（`istackptr`） | 真实全局 | 无条件 | 写 `V+0x36000` | — | 静态 |
 | +0x6a0/+0x6a4 | ADDEND 8 + PAGE21/PAGEOFF12 `_const_boot_args` | 复制体的 `virtBase`/`physBase` 地址（+8 加数配对） | 无条件 | 取复制参数 `virtBase`、`physBase` | — | 静态 |
 | +0x6a8 | 半字写 `BootCpuData+0x0`（`cpu_number`） | 真实全局（percpu 槽） | 无条件 | 写 u16 编号 0 | — | 静态 |
 | +0x6b4 | `str` 到 `BootCpuData+0x20`（`excepstack_top`） | 真实全局（percpu 槽） | 无条件 | 写 `V+0x32000` | — | 静态 |
-| +0x6c0 | `STP` 写 `CpuDataEntries[i]+0x10` 处 16 字节 | 真实表项：先物理后虚拟 | 无条件 | 写 `(physBase + C − virtBase, C)`，C=`K(percpu_slot_cpu_data)`，i=0；其余 15 项不变 | map 例在此写异常：ELR=`A+0x6c0`，FAR=`V+M`，ESR=`0x96000046` | 静态 / 模拟 |
+| +0x6c0 | `STP` 写 `CpuDataEntries[i]` 起始的 16 字节 | 真实表项：先物理后虚拟 | 无条件 | 写 `(physBase + C − virtBase, C)`，C=`K(percpu_slot_cpu_data)`，i 为从输入推出的启动 CPU 编号（本轮 0）；`CpuDataEntries` 为 `cpu_data_entry_t[8]`（0x80 字节），其余 7 项不变 | map 例在此写异常：ELR=`A+0x6c0`，FAR=`V+M`，ESR=`0x96000046` | QEMU |
 | **+0x6c4** | BL `_thread_bootstrap` → **停点 1** | **停止点** | — | 不执行线程自举实现；LR=`A+0x6c8` | — | 静态 |
 | +0x6d0 | BL `_machine_set_current_thread` | 真实可用（cswitch.o） | 未执行 | 设置线程寄存器 | — | 静态 |
 | +0x6d8 | BL `_cpu_bootstrap` | **空函数**（单 ret） | 未执行 | 无 | — | 静态 |
@@ -138,24 +142,38 @@
 | 0…0x1000，0x1000…0x4000 | 合成 Mach 头（静态、非 fileset），测试 EL1 入口（x0=R+0x9000）；`thread_starts` 为明列空表（起止相等），不跑链修复 |
 | 0x4000…0x8000，0x8000…0x9000 | `start.o` 真实 `__start` 至冷返回，保留低向量与分支；`machine.o` 的 `set_mmu_ttb` 16 字节 |
 | 0x9000…0x9480，0xa000…0xa010，0xb000…0xc000，0xc000…0x10000 | 原参、测试 `sysreg_restore`=TCR 与 `cpu_ttep`=0、测试向量（16×128，EL1t 同级同步取槽 0）、当轮 `clock32` 嵌入树 |
-| 0x10000…0x2c000，0x2c000…0x32000，0x32000…0x36000 | 按 `arm_vm_init.o` 和 assym 校验的测试页表池 28×4 KiB、异常栈预算、向下中断栈；边界哨兵与 SP 检查 |
-| 0x36000…0x38780，0x38780…0x39234 | 保留及保护；`A` 大小 0xab4；仅上述可达片段，其余 BRK，核实所有出边 |
-| 0x39400…0x50000，0x50000…0x60000，0x60000…0x7c000，0x7c000…0x80000 | 代码/只读常量预算、连续可写全局窗 `W`、独立输出缓冲预算、GOT/空表/停点及报告程序预算 |
+| 0x10000…0x2c000，0x2c000…0x32000，0x32000…0x36000 | 按 `arm_vm_init.o` 和 assym 校验的测试页表池 28×4 KiB、异常栈预算、向下中断栈；保护字位于 0xfff8（池前）、0x2c000（池尾与异常栈底）、0x32000（异常栈顶与中断栈底）、0x36000（中断栈顶），不覆盖有效栈；停点 SP 由帧字段核对 |
+| 0x36000…0x38780，0x38780…0x39234 | 保留及保护；`A` 大小 0xab4；仅上述可达片段，其余填 BRK，所有分支与保留区出边经静态核对（唯一例外是 0x38 的 TBZ 指向被裁掉的 fileset 分支入口 0xf4，该路径对本输入不执行，运行轨迹会拒绝该空洞） |
+| 0x39400…0x50000，0x50000…0x60000，0x60000…0x7c000，0x7c000…0x80000 | 代码/只读常量预算、连续可写全局窗 `W`、独立输出缓冲预算（报告栈底 0x60100、行缓冲 0x60408/0x60510、帧缓冲 0x60510/0x60610 的保护字，均在窗口外）、GOT/空表/停点及报告程序预算 |
+
+停点表共 7 项，依次为停点 1 `_thread_bootstrap`、停点 2 `_panic`、停点 3 `_Assert`、停点 4 `_kprintf`、停点 5 `_paniclog_append_noflush`、停点 6 `_pe_arm_init_debug`、停点 7 `_io_map`（均不可返回）；`_startup_phase` 为测试存储槽。
 
 测试代码只出现在入口前、异常向量、停点和停止后的记录输出；不在主机侧改写客体寄存器、内存或 PC。`_strlen` 在 `strnlen.o` 的 `__text` 节内 +0xc0，其函数内 +0x10（即节内 +0xd0）的 `adr x3` 指向节首，链接器必须保留节首掩码及其与 `_strlen` 的相对布局，不能只截函数体。`intstack_top`、`excepstack_top` 的 GOT 槽值就是栈顶地址，取出后直接使用，不再解引用。
 
-## T-2-2 实现
+### 边界保护字（F6）
+
+`early/arminit.S` 在八个位置放 8 字节保护字 `0x5a5aa5a55a5aa5a5`：`0xfff8`（页表池前）、`0x2c000`（池尾与异常栈底）、`0x32000`（异常栈顶与中断栈底）、`0x36000`（中断栈顶）、`0x60100`（报告栈底）、`0x60408`（报告栈顶/行缓冲低边界）、`0x60510`（行缓冲高边界/帧缓冲低边界）、`0x60610`（帧缓冲高边界）。它们都在 `W` 窗口之外，不覆盖有效栈：实际停点栈深只用到 0x35d90 以上，报告程序栈远高于 0x60100。报告程序逐字比较保护字，把 8 位命中掩码作为帧字段 `guards` 输出（全好为 `0x00000000000000ff`），主机先核对 ELF 初值、再核对帧字段；翻转任一保护字都会改变 ELF 核对或帧掩码，逐字节测试覆盖每个保护字。
+
+### 进程收工规则（F1）
+
+`boot()` 在总时限内用 selector 并行排空 stdout 与 stderr，直到串口帧出现 `ARM-INIT-END\n` 且轨迹文件最后一条完整行的入口 PC 为 `REPORT_END`（`0x4007cc40`）才向 QEMU 发送 `SIGTERM`。只接受两种结束：(1) 本进程发信号前 QEMU 自行以 0 退出且 stderr 为空；(2) 本进程发信号后 QEMU 以 0 退出，stderr 是恰为一行 `qemu-system-aarch64: terminating on signal 15 from pid <本进程 pid> (<进程名或 unknown process>)` 的终止信息（本机 11.2.0 实测为 `<unknown process>`，10.2.1 由 CI 核对进程名写法；信号编号必须为 15，pid 必须是本进程）。`arm` 串口输出拒绝任何 `\r`，只接受客体按约定发出的 LF 行尾，不做全局 CR 删除；帧后余字节、非 ASCII、stderr 噪声、非 0 退出、超时、需要强杀或缺失 `REPORT_END` 一律失败。自测用替身 QEMU 覆盖：合法证据后 `exit 7`、帧中途插 CR、帧后余字节、错误信号/pid stderr、stderr 噪声、无 `REPORT_END` 超时、忽略 `SIGTERM`、延迟写轨迹后正常收工。
+
+### 轨迹与 `cpu_io_recompile`（F5）
+
+`parse_trace` 先逐行校验原始文本：必须以 LF 结尾、无 `\r`、无空行和未知行；只允许 CPU 0 的 `Trace` 行（格式 `Trace 0: 0x<host> [<f1>/<16hex PC>/<f3>/<f4>]`，可带 QEMU 11.2 追加的符号名）、紧邻配对的 `Stopped execution of TB chain before 0x<host> [<16hex PC>]` 与 `cpu_io_recompile: rewound execution of TB to <16hex PC>`。校验原始行后只调用一次 `xnu_smp.trace_events` 完成取消/重试配对，不另写配对逻辑，也不修改 `xnu_smp.py`；随后把事件投影到观测点全集，非观测 TB 必须落在真实可执行片段或对应阶段的正确别名内（低地址：入口、start、ttb、identity 后报告代码、报告程序；高地址：保留的 A 片段、已放置函数体、trap/stop/capture 与停点表之前的控制段），低位停点表与高位 A 空洞、低/高别名混用均拒绝。`arm_initreloc`、`arminitmap`、`arminittree` 三个负例显式拒绝观测到 `A+0x6c4`、停点 1 或成功标记；正例允许 `+6c4` 作为保留区内可忽略 TB，不要求普通 TB 从 `+6c4` 开始。`cpu_io_recompile: rewound execution of TB to <PC>` 出现在报告阶段，是因为报告程序向 UART（`0x09000000`）执行 MMIO 写时 QEMU 需要重编译当前 TB，先打印 rewound 行再打印同一 PC 的新 `Trace` 行；该行只在实际需要的报告程序地址范围 `[0x4007d000, 0x40080000)` 内接受，且必须紧跟同 PC 的 `Trace` 行；它不进入观测点集合，不会造成观测点重复或丢失（本机 11.2.0 实测约 14 万行，配对后事件数不变；CI 10.2.1 同样通过）。轨迹文件最长行尾的换行必须完整，截断（如去掉最后换行）直接拒绝。
+
+## T-2-2 实现（含 r2 返工）
 
 - 文件：`xnu_arminit.py`（严格链接器、固定布局、独立主机模型、串口帧解析、原始轨迹解析、QEMU 启动与核对）、`early/arminit.S`（入口/向量/报告与停点骨架，数据由构建脚本替换）、`test_xnu_arminit.py`（主机模型与五例真实快照）、`build_manifest.py` 新增 `arminit` 阶段（`sources → cold → smp → arminit → early → efi`）、`.github/workflows/check.yml` 在 `xnu_cold` 之后执行 `python3 -c "import xnu_arminit; xnu_arminit.build()"`。
-- 清单：`arminit` 阶段 5 个 `image-adt` 目标（`out/virt/arminit.elf`、`arminitargs.elf`、`arminitmap.elf`、`arminitreloc.elf`、`arminittree.elf`），选项集合为空；输入 = 本轮早期文件 97 + `out/xnu-objects` 49（O2）+ `out/integration/mock.adt` + `P_MODULES` 16 个 `.py` + `xnu_arminit.py`，共 164 项（P/Q 模块表未扩充）。全阶段 191 条记录，其中 `image-adt` 105；`sources` 50 项（`adt` 1 + `object` 49），`early` 97 个输入。旧 40 个对象输出哈希不变。
-- 链接规则：白名单只含 43 个函数单元（`strnlen.o` 整节 `__text`，含节首掩码与 `_strlen` 相对位置）、98 个同对象只读字面量、42 个数据符号、15 个 GOT 槽。每个单元原样搬移；内部无重定位 `B/BL` 仅允许留在本单元或为自调用（`find_entry` 递归），否则拒绝。外部重定位只接受 BRANCH26、PAGE21/PAGEOFF12、GOT 变体及 ADDEND；要求 ADRP 页与 ADD/LDR/STR 低 12 位严格配对（同符号、同加数、同 GOT/非 GOT 类别），按宽度校验对齐与编码形式，回读指令形式。`arm_init` 只保留评审过的六段范围，其余填 BRK；仅 `arminitreloc` 在 `/chosen` 的 ADRP/ADD 加数上加 2。GOT/空表/停点/向量均按公式生成；`ttb` 取 `machine.o` 的 16 字节；页表池由 `xnu_bootstrap.expected_tables` 独立生成；`start.o` 经 `xnu_bootstrap.relocate(cold=True)` 搬至 0x4000。ELF 为单 `PT_LOAD`，入口 `0x40001000`，报告代码链在 `0x4007d000` 之后，`ASSERT . <= 0x40080000`；生成后核对树只嵌入一次、参数/代码/`arm_init` 块/起始字节与模型一致。
-- 串口帧：1059 行固定编码——`ARM-INIT-BEGIN`、18 个 `key=16hex` 字段（`scenario/version/length/kind/ok` + 13 个寄存器）、13 个区域哈希（`args/copy/header/sysregs/vectors/tree/pool/got/empty/arminit/code/start/ttb`，滚动 `h=h*33+b mod 2^64`）、`DATA-BEGIN`、1024 行 128 位小写十六进制（64 KiB 可写窗 `W` 全字节）、`DATA-END`、`ARM-INIT-END`。正例 `ok=1` 仅在 `kind==1` 输出；负例恒 `ok=0`。解析器逐项校验字段名、顺序、长度、小写与结尾换行，拒缺项、重复、重排、余字节和未知行。
-- 独立预期：模型只读本轮的 `clock32` 树、测试参数、合成头、`start.o` 与页表池和原始对象字节，逐条模拟 `PE_state`、`gPEClockFrequencyInfo`、`gPEKernelSetup`、`topology_*`、`percpu_slot_cpu_data`、`CpuDataEntries`、`master_cpu`、`arm64_eventi`、`cnktctl`、栈顶与 `startingP`；不读取镜像或日志来构造预期。五例期望高位事件数（停点前）为 80/80/80/75/14，与评审表一致。
-- 轨迹：`-d exec,nochain -D <本轮私有临时文件> -dfilter 0x40000000..0x4007ffff,0xfffffff008000000..0xfffffff00807ffff`。严格解析 CPU 0 的 `Trace` 行（允许 QEMU 11.2 追加的符号名），`cpu_io_recompile: rewound execution of TB to <16hex>` 必须与其后一行入口 PC 相同；`Stopped execution of TB chain before <host> [<pc>]` 只能作为紧邻上一 `Trace` 行的同 host 同 PC 配对，重试保留独立事件，孤立或错配即拒绝；未知行、非 0 CPU、客体系异常行直接拒绝。每个非观测基本块必须落在允许的可执行区间，并单独拒绝低/高别名混用；观测点由入口、保留区全部 `BL+4`（含未走调用返回点）、自调用返回点、`_memcpy`/`_find_entry`、七个停点、向量与 `REPORT_END` 构成；事件必须与模型逐项相等，`REPORT_END` 只出现一次且为最后一项，负例不得出现停点 1 或成功标记。守护循环用 `WFI`，停止产出轨迹。
+- 清单：`arminit` 阶段 5 个 `image-adt` 目标（`out/virt/arminit.elf`、`arminitargs.elf`、`arminitmap.elf`、`arminitreloc.elf`、`arminittree.elf`），选项集合为空；输入 = 本轮早期文件 97 + `out/xnu-objects` 49（O2）+ `out/integration/mock.adt`（由 `sources` 阶段生成，非 `build_board.py`） + `P_MODULES` 16 个 `.py` + `xnu_arminit.py`，共 164 项（P/Q 模块表未扩充）。全阶段 191 条记录，其中 `image-adt` 105；`sources` 50 项（`adt` 1 + `object` 49），`early` 97 个输入。旧 40 个对象输出哈希不变。
+- 链接规则（F3）：每个对象单元用声明式 `RELOC_CONTRACT` 固定节、符号作用域、逐站点偏移、目标、重定位种类、pcrel、extern、宽度、B/BL 与加数（共 776 条记录，含 24 条紧邻同一站点的 ADDEND；加数按有符号 24 位读取）。白名单只含 43 个函数单元（`strnlen.o` 整节 `__text`，含节首掩码与 `_strlen` 相对位置）、98 个同对象只读字面量、42 个数据符号、15 个 GOT 槽。校验实际重定位表序列与契约逐条相等、完整消费、无重复/重叠、ADDEND 只紧邻合法同址站点；解码每条指令的 opcode、字段宽度与目标作用域；用 CFG 数据流跟踪 ADRP/GOT 页寄存器到 ADD/LDR/STR 的低 12 位消费者（允许共享页基址，拒绝中途覆盖与错误基址）；检查所有本地条件/无条件分支留在本单元、自调用规则与保留区出边；`_topology_info` 的 UNSIGNED 64 数据重定位按原加数（契约要求为 0）计算并检查全宽、对齐、重复与溢出；每条补丁重新反解目标并与原指令保留位对照。`arm_init` 只保留评审过的六段范围，其余填 BRK；仅 `arminitreloc` 在 `/chosen` 的 ADRP/ADD 加数上加 2。GOT/空表/停点/向量均按公式生成；`ttb` 取 `machine.o` 的 16 字节；页表池由 `xnu_bootstrap.expected_tables` 独立生成；`start.o` 经 `xnu_bootstrap.relocate(cold=True)` 搬至 0x4000。ELF 为单 `PT_LOAD`，入口 `0x40001000`，报告代码链在 `0x4007d000` 之后，`ASSERT . <= 0x40080000`。构建按 F4 校验 ELF 架构、入口、每个 PT_LOAD 的物理/虚拟地址、文件与 BSS 大小、对齐、重叠；把低区完整初值（头、入口、start、ttb、参数、sysregs、向量、树、池零、保护字、A 块、代码、初始窗、GOT）与期望逐字节比对，比对停点表/拼接命令区域并反解每个重定位与数据指针，再核对五例注入差集恰为模型所述区域（args/args 树指针/A 块 0x5d8–0x5df/GOT 槽），全部通过后才 `finish` 发布记录。
+- 串口帧：1060 行固定编码——`ARM-INIT-BEGIN`、19 个 `key=16hex` 字段（`scenario/version/length/kind/ok` + 13 个寄存器 + `guards` 保护字命中掩码）、13 个区域哈希（`args/copy/header/sysregs/vectors/tree/pool/got/empty/arminit/code/start/ttb`，滚动 `h=h*33+b mod 2^64`）、`DATA-BEGIN`、1024 行 128 位小写十六进制（64 KiB 可写窗 `W` 全字节）、`DATA-END`、`ARM-INIT-END`。正例 `kind==1` 时 `ok=1`（`arminit` 与 `arminitargs` 都要求成功标记恰好一次），三个负例恒 `ok=0` 且禁止出现成功标记。解析器逐项校验字段名、顺序、长度、小写与结尾换行，拒缺项、重复、重排、余字节和未知行。窗口比较由生产函数 `compare_window` 直接按字节比较，失败时指出首处差异及所属符号。
+- 独立预期（F2/F8）：`Expectation` 与生成器只共享声明式布局常量、原始对象字节和本轮输入（`mock.adt`/参数）。它自己计算符号地址、字面量放置、窗口初值、数据指针（含原加数）、GOT 槽、补丁后的指令编码、事件、期望帧与低区期望镜像，构造过程中不调用 `Layout` 也不读取其任何结果；生成器输出被单独改坏（窗口、代码、GOT、指针、A 块）时期望值不变，而对应 ELF 核对失败。启动 CPU 编号由拓扑输入推出并用作 `master_cpu` 与 `CpuDataEntries` 索引；物理别名按 `physBase + C − virtBase` 从本轮参数推出；配置位按头文件常量 `kPEICanHasAssertions/Statistics/DiagnosticAPI` 与 `MACH_ASSERT`、`DEVELOPMENT` 推出（本轮 3），未写表项保持原值。五例期望高位事件数（停点前）为 80/80/80/75/14。
+- 轨迹与收工：见上文“轨迹与 `cpu_io_recompile`”和“进程收工规则”。`-d exec,nochain -D <本轮私有临时文件> -dfilter 0x40000000..0x4007ffff,0xfffffff008000000..0xfffffff00807ffff`；观测点由入口、保留区全部 `BL+4`（含未走调用返回点）、自调用返回点、`_memcpy`/`_find_entry`、七个停点、向量与 `REPORT_END` 构成；事件必须与模型逐项相等，`REPORT_END` 只出现一次且为最后一项。守护循环用 `WFI`。
 
 ## 本机 QEMU 11.2.0 实测（五例，单独报告）
 
-以下为 macOS 本机 QEMU 11.2.0 运行结果，与 CI 10.2.1 分开记录；全部经 `boot()` 完整核对（原始轨迹事件逐项相符、串口帧逐字节相符、清单 `require` 通过）：
+以下为 macOS 本机 QEMU 11.2.0 运行结果，与 CI 10.2.1 分开记录；全部经 `boot()` 完整核对（原始轨迹事件逐项相符、串口帧逐字节相符、`guards=0x00000000000000ff`、清单 `require` 通过、退出方式为可接受的 `SIGTERM` 收工，退出码 0）：
 
 | 例 | kind | 关键寄存器/状态 | 事件总数（高位） |
 |---|---|---|---|
@@ -165,7 +183,7 @@
 | `arminitreloc` | 2（panic 停点） | LR=`V+A+0xab4`，CNTKCTL=`0x4f`，无拓扑/表写入，`ok=0` | 82（75） |
 | `arminittree` | 8（数据中止） | ELR=`V+find_entry+0x44`，LR=`V+pe_arm_get_soc_base_phys+0x24`，ESR=`0x96000006`，FAR=`F`，SP=`V+0x35d90`，CNTKCTL=0，`ok=0` | 21（14） |
 
-注：`mock.adt` 由 `build_board.py` 每轮随机生成，树内容与 `tree` 哈希随之变化；`args` 哈希不随树内容改变。轨迹格式为本机实测（含符号名与 `cpu_io_recompile` 行），CI 10.2.1 的格式由 CI 运行核对。
+注：`mock.adt` 由 `sources` 阶段每轮随机生成，树内容与 `tree` 哈希随之变化；`args` 哈希不随树内容改变。本机 11.2.0 轨迹带符号名，报告阶段出现 `cpu_io_recompile: rewound execution of TB to ...` 行（约 142,854 行），`Stopped execution of TB chain before ...` 取消行偶发（五例中 0 或 1 行），事件数经 `xnu_smp.trace_events` 配对后与模型一致；CI 10.2.1 的轨迹格式与事件数由 CI 记录核对。
 
 ## qemu_check 集成（T-2-3）
 
@@ -176,12 +194,23 @@
 | 评审 finding | 校正 |
 |---|---|
 | 1 前沿 | 仅就实际到达 P+0xe0 的镜像而言，该调用全部被接管：98 个 cold ELF 中 96 个有 platform 探针，逐个解码见 `0x38d3c→0x39580` 与 `0x39660→0x39a00` 两条 BL（`arm_init+0x5bc` 与 `PE_init_platform+0xe0` 的 BRANCH26）；`xnu_platform.py` 只取 PE 的 `[0,0x24)`、`[0x40,0xe4)`，返回位置已在片段外。platform 两例保存 LR，另 94 个先 `BL identify_probe`；clock32 探针位于 +0x3efd0，内部 BL +0x3eb7c 才是识别实现。`early/identify.c` 有频率门控，独立六例中只 clock32/64 真调用，返回后 `early/identify.S` 转观察、串口或后续夹具，不回 PE 或 arm_init。cold/coldfault 在 TBI 返回后已接管，SMP 等无此路径。以上为链接与控制流核对，不是 QEMU 轨迹。 |
-| 2 PE | P+0x40 调 `ml_page_protection_type`、+0x60 写保护类型，+0x50…+0xbc 及 +0xc0 `strlcpy` 初始化 `PE_state`，+0xd8 唯一 `dt_reader`，+0xe0 真识别；识别 +0x1c 调 `pe_arm_get_soc_base_phys`（其后 +0x78/+0x90/+0xa4 写 SoC 三项），识别 +0x350/+0x368 分别为 `/cpus` 查找/迭代器 Assert。`startingP` 由 `SecureDTFindEntry`/`find_entry` 写，+0x1dc 的 `LookupEntry` 只更新局部结果。+0x1fc/0x244/0x298/0x2ec/0x334 所查属性本次均缺，未走的 +0x22c/0x278/0x2cc/0x31c/0x364 分别复制至 `debug_enabled`、`iBoot_version`、`iBoot_Stage_2_version`、`gPlatformECID`、`gPlatformMemoryID`。+0x368 `pe_init_debug` 有四个参数调用点，`debug_enabled` 为零时跳过 `diagnostic_api`，实际只解析 `assertions`、`statistics`、`cpu-factor`；写 `gPEKernelConfigurationBitmask`，缺 `cpu-factor` 还查根 `target-is-fpga`，两者均缺使 `debug_cpu_performance_degradation_factor` 保持初值 1。+0x28 为 BL，+0x3c 为尾跳 B。未走的中断实现经 `ml_io_map` 尾跳 `io_map`，为间接依赖。 |
+| 2 PE | P+0x40 调 `ml_page_protection_type`、+0x60 写保护类型，+0x50…+0xbc 及 +0xc0 `strlcpy`（容量 64）初始化 `PE_state`，+0xc8/0xcc 用 ADDEND 0x98 取 `&PE_state.deviceTreeHead` 并在 +0xd0/+0xd4 读取 `deviceTreeHead`/`deviceTreeSize`，+0xd8 唯一 `dt_reader`，+0xe0 真识别；识别 +0x1c 调 `pe_arm_get_soc_base_phys`（So 内 +0x78/+0x90/+0xa4 完成 SoC 三项写入），识别 +0x350/+0x368 分别为 `/cpus` 查找/迭代器 Assert。`startingP` 由 `SecureDTFindEntry`/`find_entry` 写，+0x1dc 的 `LookupEntry` 只更新局部结果、不写 `startingP`。+0x1fc/0x244/0x298/0x2ec/0x334 所查属性本次均缺，未走的 +0x22c/0x278/0x2cc/0x31c/0x364 分别复制至 `debug_enabled`、`iBoot_version`、`iBoot_Stage_2_version`、`gPlatformECID`、`gPlatformMemoryID`。+0x368 `pe_init_debug` 有四个参数调用点，`debug_enabled` 为零时跳过 `diagnostic_api`，实际只解析 `assertions`、`statistics`、`cpu-factor`；写 `gPEKernelConfigurationBitmask`，缺 `cpu-factor` 还查根 `target-is-fpga`，两者均缺使 `debug_cpu_performance_degradation_factor` 保持初值 1。+0x28 为 BL，+0x3c 为尾跳 B（测试镜像链接到停点 6）。未走的中断实现经 `ml_io_map` 尾跳 `io_map`，为间接依赖。 |
 | 3 arm_init | 直调均为 BRANCH26，顺序无漏。+0x5c0/+0x5cc/+0x5d4 均单 `ret`；+0x6d8 `cpu_bootstrap` 单 `ret` 未执行。+0x5c4 `wfe_timeout_configure` 经 `PE_parse_boot_argn`、时基、`flsll` 写 `arm64_eventi`；+0x5c8 `wfe_timeout_init` 内 +0x10/+0x1c 读写 `CNTKCTL_EL1`，≥64 转 +0x50 panic。+0x5ec 失败走 +0x5f4→0xa18→0xa50→0xaac→0xab0。+0x60c 成功才有 +0x628 写 `xnu_platform_stall_value`（GOT），本例缺。+0x630 `platform_stall_panic_or_spin` 按位测试，命中可 +0x30 paniclog 后 WFE 或 +0x50 panic，默认返回。+0x64c 直接写 `page_shift_user32`，+0x650 经 GOT 写 `PAGE_SHIFT_CONST`，均 12。+0x654 `ml_parse_cpu_topology` 写 `topology_info`、`topology_cpu_array`、`topology_cluster_array`、`cluster_offsets` 和 +0x884/+0x888 两个 TPIDR；`cpu_config_correct` 初值 true，`cpus` 与 `cpumask` 并给或屏蔽启动 CPU 才在 +0x64/+0x14c 置假。+0x658 取启动编号，+0x664 写 `master_cpu`，+0x668 负数或 +0x670 取最大值后 +0x678 超界均到 `arm_init+0x9d0`，再 +0x9e4 `BL _Assert`。+0x67c/0x680/0x684 为栈顶和 `CpuDataEntries` 的 GOT 页，+0x68c 重读 `master_cpu`。x19 来自 +0x5a0/0x5a8 的 `percpu_slot_cpu_data`；+0x694/+0x69c 写其 +0x18/+0x10 两个中断栈字段，+0x6a8 半字写编号，+0x6b4 写 +0x20 异常栈。+0x6a0/+0x6a4 为 `const_boot_args` ADDEND 8 配 PAGE21/PAGEOFF12；+0x6ac 读 `virtBase`/`physBase`，+0x6c0 `STP` 至表基址加编号×16，先物理后虚拟。+0x6c4 BL 到专属停点，LR=+0x6c8，不得声称执行了线程自举。+0x6f8 与 +0x780 间还有 +0x70c/+0x770 `PE_parse_boot_argn`、+0x730 `PE_get_default`、+0x758 `nanoseconds_to_absolutetime`，未执行。 |
-| 4 可编译性 | 同次 63 补丁树、`xnu_entry.py` 的 kernel/pe 参数与 `dt_view` 同裁剪，九项均通过。`data.s` 可编译，但只取址、复用既有栈布局，故保留占位。入口的 Mach 头、`thread_starts`、页表池、`sysreg_restore`、`cpu_ttep`、向量及栈布局来源见上节 L。 |
+| 4 可编译性 | 同次 63 补丁树、`xnu_entry.py` 的 kernel/pe 参数与 `dt_view` 同裁剪，九项均通过；九个新对象用稳定相对源路径 `xnu-src/...` 编译，旧 40 个对象输出哈希不变。`data.s` 可编译，但只取址、复用既有栈布局，故保留占位。入口的 Mach 头、`thread_starts`、页表池、`sysreg_restore`、`cpu_ttep`、向量及栈布局来源见上节 L；`startup_phase` 为测试存储，停点 1–7 均由测试停点表给出。 |
+
+## 验证命令
+
+~~~sh
+python3 -m unittest test_xnu_arminit
+python3 -m unittest test_xnu_entry test_build_manifest
+python3 -c "import xnu_arminit; xnu_arminit.build()"
+python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --context --arminit --bios-dir /usr/share/seabios
+~~~
+
+`test_xnu_arminit` 含主机模型、契约变异、ELF 反解与注入、五例逐字节窗口翻转、帧协议、轨迹格式/负例和替身进程收工测试，并单独运行本机五例真实 QEMU；完整矩阵（原 307 项加新 5 项、419+ 单测含跳过项、构建记录 191 行）以本分支 push 的 CI 为权威证据。本机 Mac 的 ziglang 0.13.0 `objcopy` 不可用，early 阶段与完整矩阵以 CI 为准。
 
 ## 未验证项
 
-- 五例镜像、主机模型、轨迹/帧核对与 `qemu_check.py --arminit` 集成已实现并纳入测试；平台与轨迹格式以 CI（QEMU 10.2.1）和本机 QEMU 11.2.0 两份记录分别核对，CI 全量结果见本轮提交检查。
-- 本机 QEMU 11.2.0 只用于新五例的单独报告；Mac 的 ziglang 0.13.0 `objcopy` 不可用，early 阶段与完整矩阵以 CI 为准。
 - 未验证任何真实内核、线程自举、中断控制器、串口设备驱动或非 QEMU `virt` 平台；`arm_init` 之后未执行的调用、空函数与占位仅按静态分析列出。
+- 本机 QEMU 11.2.0 只对五例做连续两轮单独报告；CI 的 QEMU 10.2.1 与完整构建矩阵由 push 的 CI 日志核对，若 10.2.1 的轨迹/进程名格式与实测不同，以 CI 证据为准并同步说明。
+- `cpu_io_recompile` 行只在报告程序范围接受；若某个 QEMU 版本仍在该范围输出，本实现按行验证并可重复；其它版本未逐一验证。

@@ -113,6 +113,10 @@ def build(src, upstream, out, ctx):
         compile_arm(*pe,'-c','dt_init.c','-o','dt_init.o')
         from xnu_identify import compile_readers
         compile_readers(src,work,compile_arm,pe)
+        # Stable relative source path for the nine new objects: avoids embedding
+        # the temporary checkout directory in __FILE__ strings (bootargs.o).
+        src_alias = work/'xnu-src'
+        src_alias.symlink_to(src, target_is_directory=True)
         for path,name,group in (
                 ('osfmk/arm/machine_routines_apple.c','machine_routines_apple.o',kernel),
                 ('osfmk/kern/debug.c','debug.o',kernel),
@@ -122,7 +126,7 @@ def build(src, upstream, out, ctx):
                 ('pexpert/gen/bootargs.c','bootargs.o',pe),
                 ('pexpert/arm/pe_bootargs.c','pe_bootargs.o',pe),
                 ('pexpert/arm/pe_identify_machine.c','pe_identify_machine.o',pe)):
-            compile_arm(*group,'-c',src/path,'-o',name)
+            compile_arm(*group,'-c','xnu-src/'+path,'-o',name)
         # Same device_tree.c and crop as dt_view, but a Mach-O object for the linker.
         left = tree.index('\nint\nSecureDTEnterEntry(')
         right = tree.index('\nint\nSecureDTIterateEntries(',left)
