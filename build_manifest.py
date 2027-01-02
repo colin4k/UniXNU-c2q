@@ -19,7 +19,7 @@ import unicodedata
 
 SCHEMA_VERSION = 1
 ROOT = Path(__file__).resolve().parent
-STAGES = ('sources', 'cold', 'smp', 'early', 'efi')
+STAGES = ('sources', 'cold', 'smp', 'arminit', 'early', 'efi')
 STAGE_ORDER = {name: index for index, name in enumerate(STAGES)}
 
 RUN_HEADER = 'Stale build products. QEMU was not started.'
@@ -78,6 +78,9 @@ SMP_KINDS = ('smp', 'migrate', 'parallel', 'timeslice', 'stream', 'smpwait', 'in
 SMP_TARGETS = frozenset('out/virt/%s%d.elf' % (kind, count)
                         for count in SMP_SIZES for kind in SMP_KINDS)
 
+ARMINIT_NAMES = ('arminit', 'arminitargs', 'arminitmap', 'arminitreloc', 'arminittree')
+ARMINIT_TARGETS = frozenset('out/virt/' + name + '.elf' for name in ARMINIT_NAMES)
+
 SOURCE_ROOT_FILES = ('diagnostic-sources.json', 'xnu-source.json', 'board.toml',
                      'rev07c-candidate.json', 'rev07c-core.json',
                      'configs/c2q_diag_defconfig')
@@ -100,12 +103,14 @@ OPTION_KEYS = {
     'sources': ('entry', 'source', 'xnu'),
     'cold': ('context', 'identify', 'platform', 'queue', 'timer'),
     'smp': (),
+    'arminit': (),
     'early': ('mode',),
     'efi': (),
 }
 TOP_KEYS = frozenset(('schema_version', 'stage', 'options', 'inputs', 'outputs'))
 PENDING_KEYS = frozenset(('schema_version', 'stage', 'options', 'inputs'))
 SMP_COMMAND = 'python3 -c "import xnu_smp; xnu_smp.build()"'
+ARMINIT_COMMAND = 'python3 -c "import xnu_arminit; xnu_arminit.build()"'
 
 
 class StaleBuild(RuntimeError):
@@ -125,7 +130,7 @@ class StaleBuild(RuntimeError):
 def _kind(stage, path):
     if stage == 'sources':
         return 'adt' if path == ADT else 'object'
-    if stage == 'cold':
+    if stage in ('cold', 'arminit'):
         return 'image-adt'
     if stage == 'early':
         return 'image-adt' if path in (EARLY_UPSTREAM, EARLY_XNU) else 'image'
@@ -302,6 +307,11 @@ class _Scan:
             elif stage == 'smp':
                 names.update(module_files(P_MODULES))
                 names.update(O2)
+            elif stage == 'arminit':
+                names.update(module_files(P_MODULES))
+                names.add('xnu_arminit.py')
+                names.add(ADT)
+                names.update(O2)
             elif stage == 'early':
                 if mode in ('upstream', 'xnu'):
                     names.add(ADT)
@@ -370,6 +380,8 @@ def expected_outputs(stage, options):
         return sorted('out/virt/' + name + '.elf' for name in names)
     if stage == 'smp':
         return sorted(SMP_TARGETS)
+    if stage == 'arminit':
+        return sorted(ARMINIT_TARGETS)
     if stage == 'early':
         outputs = list(EARLY_NORMAL_BINS)
         if options['mode'] in ('upstream', 'xnu'):
@@ -385,6 +397,7 @@ def _target_stage_table():
     table.update({path: 'sources' for path in O2})
     table.update({path: 'cold' for path in COLD_TARGETS})
     table.update({path: 'smp' for path in SMP_TARGETS})
+    table.update({path: 'arminit' for path in ARMINIT_TARGETS})
     table.update({path: 'early' for path in EARLY_NORMAL_BINS})
     table[EARLY_UPSTREAM] = 'early'
     table[EARLY_XNU] = 'early'
@@ -513,7 +526,7 @@ def normalize_options(stage, options, promote=False):
     if promote:
         defaults = {'sources': {'entry': False, 'source': 'vendored', 'xnu': False},
                     'cold': {name: False for name in OPTION_KEYS['cold']},
-                    'smp': {}, 'early': {'mode': 'none'}, 'efi': {}}
+                    'smp': {}, 'arminit': {}, 'early': {'mode': 'none'}, 'efi': {}}
         options = dict(defaults[stage], **options)
     if set(options) != set(OPTION_KEYS[stage]):
         raise ValueError('Invalid manifest option keys')
@@ -791,7 +804,7 @@ def _satisfies(options, flag):
 def _required_flag(target):
     """Flag the sources record needs to cover one target, or None."""
     stage = TARGET_STAGE[target]
-    if stage in ('cold', 'smp'):
+    if stage in ('cold', 'smp', 'arminit'):
         return '--entry'
     if stage == 'early':
         if target == EARLY_XNU:
@@ -874,8 +887,8 @@ def _selection(targets):
 
 def _sources_command(selection):
     entry_only = set(O2) - set(O1)
-    if any(target in COLD_TARGETS or target in SMP_TARGETS or target in entry_only
-           for target in selection):
+    if any(target in COLD_TARGETS or target in SMP_TARGETS or target in ARMINIT_TARGETS
+           or target in entry_only for target in selection):
         return 'python3 diagnostic_sources.py --entry'
     if any(target == EARLY_XNU or target in O1 for target in selection):
         return 'python3 diagnostic_sources.py --xnu'
@@ -917,6 +930,8 @@ def _commands(flags, selection):
         commands.append(command)
     if 'smp' in flags and not cold_context:
         commands.append(SMP_COMMAND)
+    if 'arminit' in flags:
+        commands.append(ARMINIT_COMMAND)
     if 'early' in flags:
         commands.append(_early_command(selection))
     if 'efi' in flags:
@@ -929,7 +944,7 @@ def _with_source_dependents(flags, selection):
     if 'sources' in flags:
         for target in selection:
             stage = TARGET_STAGE[target]
-            if stage in ('cold', 'smp'):
+            if stage in ('cold', 'smp', 'arminit'):
                 flags.add(stage)
             elif stage == 'early' and target in (EARLY_UPSTREAM, EARLY_XNU):
                 flags.add('early')

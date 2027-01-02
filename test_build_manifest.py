@@ -22,7 +22,7 @@ MANIFEST_SOURCE = REPO / 'build_manifest.py'
 IS_ROOT = hasattr(os, 'geteuid') and os.geteuid() == 0
 
 EARLY_NAMES = (
-    'arminit_layout.c build.sh chain_ipc.c chain_wait.c cold.S contention.c context.S context.c deadline.c '
+    'arminit.S arminit_layout.c build.sh chain_ipc.c chain_wait.c cold.S contention.c context.S context.c deadline.c '
     'deadline_env.h dual_ipc.c dual_wait.c entry.S fault_env.h fault_probe.c fdt.c fdt.h '
     'handoff.c handoff.h hash_api.h hash_env.h hash_probe.c hotplug.c hotplug.h identify.S '
     'identify.c image.ld interlock.c interlock.h interlock_env.h internal_env.h internal_probe.c '
@@ -95,6 +95,8 @@ SPEC_SMP_KINDS = ('smp', 'migrate', 'parallel', 'timeslice', 'stream', 'smpwait'
                   'rearm', 'hotplug')
 SPEC_SMP_TARGETS = tuple('out/virt/%s%d.elf' % (kind, count)
                          for count in SPEC_SMP_SIZES for kind in SPEC_SMP_KINDS)
+SPEC_ARMINIT_NAMES = ('arminit', 'arminitargs', 'arminitmap', 'arminitreloc', 'arminittree')
+SPEC_ARMINIT_TARGETS = tuple('out/virt/' + name + '.elf' for name in SPEC_ARMINIT_NAMES)
 SPEC_RATES = (62500000, 19200000)
 SPEC_FAULTS = ('ro', 'gap', 'xn')
 SPEC_DEFAULT_EFI = '/usr/share/qemu-efi-aarch64/QEMU_EFI.fd'
@@ -102,6 +104,7 @@ SPEC_FULL_RAW = {
     'sources': {'entry': True, 'source': 'vendored', 'xnu': False},
     'cold': {'context': True},
     'smp': {},
+    'arminit': {},
     'early': {'mode': 'xnu'},
     'efi': {},
 }
@@ -109,6 +112,7 @@ SPEC_REAL_OPTIONS = {
     'sources': {'entry': True, 'source': 'archive', 'xnu': False},
     'cold': {'context': True, 'identify': True, 'platform': True, 'queue': True, 'timer': True},
     'smp': {},
+    'arminit': {},
     'early': {'mode': 'xnu'},
     'efi': {},
 }
@@ -116,6 +120,7 @@ SPEC_OPTION_KEYS = {
     'sources': ('entry', 'source', 'xnu'),
     'cold': ('context', 'identify', 'platform', 'queue', 'timer'),
     'smp': (),
+    'arminit': (),
     'early': ('mode',),
     'efi': (),
 }
@@ -125,7 +130,7 @@ def spec_normalize(stage, options, promote=False):
     if promote:
         defaults = {'sources': {'entry': False, 'source': 'vendored', 'xnu': False},
                     'cold': {name: False for name in SPEC_OPTION_KEYS['cold']},
-                    'smp': {}, 'early': {'mode': 'none'}, 'efi': {}}
+                    'smp': {}, 'arminit': {}, 'early': {'mode': 'none'}, 'efi': {}}
         options = dict(defaults[stage], **options)
     if stage == 'sources':
         return {'entry': bool(options['entry']), 'source': options['source'],
@@ -166,6 +171,8 @@ def spec_outputs(stage, options):
         return sorted('out/virt/' + name + '.elf' for name in names)
     if stage == 'smp':
         return sorted(SPEC_SMP_TARGETS)
+    if stage == 'arminit':
+        return sorted(SPEC_ARMINIT_TARGETS)
     if stage == 'early':
         outputs = list(SPEC_EARLY_BINS)
         if options['mode'] in ('upstream', 'xnu'):
@@ -209,6 +216,9 @@ def spec_inputs(root, stage, options):
         return sorted({name + '.py' for name in P_MODULES} | early | {SPEC_ADT} | set(SPEC_O2))
     if stage == 'smp':
         return sorted({name + '.py' for name in P_MODULES} | early | set(SPEC_O2))
+    if stage == 'arminit':
+        return sorted({name + '.py' for name in P_MODULES} | {'xnu_arminit.py'} | early |
+                      {SPEC_ADT} | set(SPEC_O2))
     if stage == 'early':
         names = set(early)
         if options['mode'] in ('upstream', 'xnu'):
@@ -233,6 +243,8 @@ def spec_target_stage(rel):
         return 'cold'
     if rel in SPEC_SMP_TARGETS:
         return 'smp'
+    if rel in SPEC_ARMINIT_TARGETS:
+        return 'arminit'
     if rel in SPEC_EARLY_BINS or rel in (SPEC_EARLY_UPSTREAM, SPEC_EARLY_XNU):
         return 'early'
     if rel == SPEC_EFI:
@@ -243,7 +255,7 @@ def spec_target_stage(rel):
 def spec_kind(stage, rel):
     if stage == 'sources':
         return 'adt' if rel == SPEC_ADT else 'object'
-    if stage == 'cold':
+    if stage in ('cold', 'arminit'):
         return 'image-adt'
     if stage == 'early':
         return 'image-adt' if rel in (SPEC_EARLY_UPSTREAM, SPEC_EARLY_XNU) else 'image'
@@ -252,18 +264,19 @@ def spec_kind(stage, rel):
 
 def spec_complete_targets():
     targets = []
-    for stage in ('sources', 'cold', 'smp', 'early', 'efi'):
+    for stage in ('sources', 'cold', 'smp', 'arminit', 'early', 'efi'):
         options = spec_normalize(stage, SPEC_FULL_RAW[stage], promote=True)
         targets.extend(spec_outputs(stage, options))
     return targets
 
 
-SPEC_STAGES = ('sources', 'cold', 'smp', 'early', 'efi')
+SPEC_STAGES = ('sources', 'cold', 'smp', 'arminit', 'early', 'efi')
 SPEC_STAGE_ORDER = {stage: index for index, stage in enumerate(SPEC_STAGES)}
 SPEC_RUN_HEADER = 'Stale build products. QEMU was not started.'
 SPEC_BUILD_HEADER = 'Stale build products. Build stopped.'
 SPEC_REBUILD_HEADER = 'Rebuild in this order:'
 SPEC_SMP_COMMAND = 'python3 -c "import xnu_smp; xnu_smp.build()"'
+SPEC_ARMINIT_COMMAND = 'python3 -c "import xnu_arminit; xnu_arminit.build()"'
 
 
 def spec_token(value):
@@ -309,6 +322,8 @@ def spec_stage_of_path(rel):
         return 'cold'
     if rel in SPEC_SMP_TARGETS:
         return 'smp'
+    if rel in SPEC_ARMINIT_TARGETS:
+        return 'arminit'
     if rel in SPEC_EARLY_BINS or rel in (SPEC_EARLY_UPSTREAM, SPEC_EARLY_XNU):
         return 'early'
     if rel == SPEC_EFI:
@@ -457,7 +472,7 @@ def spec_sources_found(options):
 
 def spec_required_sources_flag(target):
     stage = spec_target_stage(target)
-    if stage in ('cold', 'smp'):
+    if stage in ('cold', 'smp', 'arminit'):
         return '--entry'
     if stage == 'early':
         return '--xnu' if target == SPEC_EARLY_XNU else None
@@ -574,7 +589,7 @@ def spec_with_source_dependents(flags, selection):
     if 'sources' in flags:
         for target in selection:
             stage = spec_target_stage(target)
-            if stage in ('cold', 'smp'):
+            if stage in ('cold', 'smp', 'arminit'):
                 flags.add(stage)
             elif stage == 'early' and target in (SPEC_EARLY_UPSTREAM, SPEC_EARLY_XNU):
                 flags.add('early')
@@ -587,7 +602,7 @@ def spec_commands(flags, selection):
     if 'sources' in flags:
         entry_only = set(SPEC_O2) - set(SPEC_O1)
         if any(target in spec_cold_targets() or target in SPEC_SMP_TARGETS or
-               target in entry_only for target in selection):
+               target in SPEC_ARMINIT_TARGETS or target in entry_only for target in selection):
             commands.append('python3 diagnostic_sources.py --entry')
         elif any(target == SPEC_EARLY_XNU or target in SPEC_O1 for target in selection):
             commands.append('python3 diagnostic_sources.py --xnu')
@@ -612,6 +627,8 @@ def spec_commands(flags, selection):
         commands.append(command)
     if 'smp' in flags and not cold_context:
         commands.append(SPEC_SMP_COMMAND)
+    if 'arminit' in flags:
+        commands.append(SPEC_ARMINIT_COMMAND)
     if 'early' in flags:
         if SPEC_EARLY_XNU in selection:
             commands.append('sh early/build.sh --xnu')
@@ -722,7 +739,7 @@ def template():
             shutil.copyfile(REPO / rel, target)
         for rel in ('dts', 'patches', 'early'):
             shutil.copytree(REPO / rel, root / rel)
-        for name in Q_MODULES + HOST_ONLY:
+        for name in Q_MODULES + HOST_ONLY + ('xnu_arminit',):
             shutil.copyfile(REPO / (name + '.py'), root / (name + '.py'))
         _TEMPLATE = root
     return _TEMPLATE
@@ -808,11 +825,12 @@ class ManifestTestCase(unittest.TestCase):
             'sources': sources or {'entry': True, 'source': 'vendored', 'xnu': False},
             'cold': cold or {'context': True},
             'smp': {},
+            'arminit': {},
             'early': early or {'mode': 'xnu'},
             'efi': {},
         }
         built = {}
-        for stage in ('sources', 'cold', 'smp', 'early', 'efi'):
+        for stage in SPEC_STAGES:
             options = spec_normalize(stage, raw[stage], promote=True)
             self.begin(stage, raw[stage])
             outputs = self.fill_outputs(stage, options)
@@ -861,7 +879,7 @@ class ManifestInterface(ManifestTestCase):
     def test_require_is_read_only_and_path_free(self):
         built = self.build_all()
         targets = self.all_targets(built)
-        self.assertEqual(len(targets), 186)
+        self.assertEqual(len(targets), 191)
         before = {rel: (self.path(rel).stat().st_mtime_ns, file_digest(self.path(rel)))
                   for rel in targets}
         listing = sorted(str(item.relative_to(self.root)) for item in self.root.rglob('*'))
@@ -909,7 +927,7 @@ class ManifestInterface(ManifestTestCase):
         module = load_manifest(copy)
         mapping = module.require(targets)
         self.assertEqual(mapping['out/integration/mock.adt'], copy / 'out/integration/mock.adt')
-        self.assertEqual(len(mapping), 186)
+        self.assertEqual(len(mapping), 191)
 
     def test_errors_have_no_absolute_path_or_duplicate_lines(self):
         built = self.build_all()
@@ -974,7 +992,7 @@ class ManifestInterface(ManifestTestCase):
             scanned.append(path.relative_to(root).as_posix())
         self.assertEqual(sorted(scanned), sorted('early/' + name for name in EARLY_NAMES))
         self.assertEqual(sorted(self.bm.early_files(root)), sorted(scanned))
-        self.assertEqual(len(EARLY_NAMES), 96)
+        self.assertEqual(len(EARLY_NAMES), 97)
         for target in (root, self.root):
             self.assertEqual(self.bm.source_files(target), spec_source_files(target))
         for stage, options in (
@@ -983,6 +1001,7 @@ class ManifestInterface(ManifestTestCase):
                 ('cold', spec_normalize('cold', {'context': True}, promote=True)),
                 ('cold', spec_normalize('cold', {}, promote=True)),
                 ('smp', {}),
+                ('arminit', {}),
                 ('early', {'mode': 'none'}),
                 ('early', {'mode': 'xnu'}),
                 ('efi', {})):
@@ -1049,10 +1068,10 @@ class ManifestInterface(ManifestTestCase):
 
     def test_option_normalization_matches_spec(self):
         bm = self.bm
-        for stage in ('sources', 'cold', 'smp', 'early', 'efi'):
+        for stage in SPEC_STAGES:
             defaults = {'sources': {'entry': False, 'source': 'vendored', 'xnu': False},
                         'cold': {name: False for name in SPEC_OPTION_KEYS['cold']},
-                        'smp': {}, 'early': {'mode': 'none'}, 'efi': {}}
+                        'smp': {}, 'arminit': {}, 'early': {'mode': 'none'}, 'efi': {}}
             self.assertEqual(bm.normalize_options(stage, defaults[stage], promote=True),
                              spec_normalize(stage, defaults[stage], promote=True))
         for mask in range(32):
@@ -1072,6 +1091,7 @@ class ManifestInterface(ManifestTestCase):
         for mode in ('none', 'upstream', 'xnu'):
             self.assertEqual(bm.normalize_options('early', {'mode': mode}), {'mode': mode})
         self.assertEqual(bm.normalize_options('smp', {}), {})
+        self.assertEqual(bm.normalize_options('arminit', {}), {})
         self.assertEqual(bm.normalize_options('efi', {}), {})
         bad_cases = [
             ('unknown', {}, True),
@@ -1084,6 +1104,7 @@ class ManifestInterface(ManifestTestCase):
             ('early', {'mode': 'other'}, True),
             ('early', {}, False),
             ('smp', {'mode': 'none'}, True),
+            ('arminit', {'mode': 'none'}, True),
             ('efi', {'entry': True}, True),
         ]
         for stage, options, promote in bad_cases:
@@ -1144,7 +1165,7 @@ class ManifestInterface(ManifestTestCase):
         self.touch_in(root, 'early/__pycache__/cached.c', b'cache')
         self.touch_in(root, 'early/nested/__pycache__/cached.c', b'cache')
         module = load_manifest(root)
-        self.assertEqual(len(module.early_files(root)), 96)
+        self.assertEqual(len(module.early_files(root)), 97)
         self.assertNotIn('early/__pycache__/cached.c', module.early_files(root))
         self.assertNotIn('early/nested/__pycache__/cached.c', module.early_files(root))
         options = {'entry': True, 'source': 'vendored', 'xnu': False}
@@ -1157,15 +1178,15 @@ class ManifestInterface(ManifestTestCase):
         targets = []
         for stage in SPEC_STAGES:
             targets.extend(built[stage][1])
-        self.assertEqual(len(targets), 186)
-        self.assertEqual(len(bm.require(targets)), 186)
+        self.assertEqual(len(targets), 191)
+        self.assertEqual(len(bm.require(targets)), 191)
         early_input = root / 'early/virt.c'
         early_input.write_bytes(early_input.read_bytes() + b'\n// changed\n')
         exc = catch_stale(bm, targets)
         lines = problem_lines(exc)
         stages = {line.split(':', 1)[0] for line in lines}
-        self.assertEqual(stages, {'sources', 'cold', 'smp', 'early'})
-        for stage in ('sources', 'cold', 'smp', 'early'):
+        self.assertEqual(stages, {'sources', 'cold', 'smp', 'arminit', 'early'})
+        for stage in ('sources', 'cold', 'smp', 'arminit', 'early'):
             self.assertTrue(any(line.startswith(stage + ': early/virt.c changed (recorded ')
                                 for line in lines), (stage, lines))
         self.assertTrue(str(exc).startswith(SPEC_RUN_HEADER))
@@ -1245,6 +1266,8 @@ class ManifestStructure(ManifestTestCase):
                              spec_outputs('cold', options))
         self.assertEqual(bm.expected_outputs('smp', {}), sorted(SPEC_SMP_TARGETS))
         self.assertEqual(len(bm.expected_outputs('smp', {})), 27)
+        self.assertEqual(bm.expected_outputs('arminit', {}), sorted(SPEC_ARMINIT_TARGETS))
+        self.assertEqual(len(bm.expected_outputs('arminit', {})), 5)
         for mode, total in (('none', 8), ('upstream', 9), ('xnu', 10)):
             options = {'mode': mode}
             self.assertEqual(bm.expected_outputs('early', options),
@@ -1256,7 +1279,7 @@ class ManifestStructure(ManifestTestCase):
         built = self.build_all()
         texts = {stage: built[stage][2].splitlines() for stage in SPEC_STAGES}
         everything = [line for stage in SPEC_STAGES for line in texts[stage]]
-        self.assertEqual(len(everything), 186)
+        self.assertEqual(len(everything), 191)
         kinds = {}
         for line in everything:
             match = re.fullmatch(r'manifest (\w+) (\S+) (\S+) ([0-9a-f]{64})', line)
@@ -1268,10 +1291,11 @@ class ManifestStructure(ManifestTestCase):
             self.assertEqual(stage, spec_target_stage(rel))
             self.assertEqual(kind, spec_kind(stage, rel))
             kinds[kind] = kinds.get(kind, 0) + 1
-        self.assertEqual(kinds, {'adt': 1, 'object': 49, 'image-adt': 100, 'image': 36})
+        self.assertEqual(kinds, {'adt': 1, 'object': 49, 'image-adt': 105, 'image': 36})
         self.assertEqual(len(texts['sources']), 50)
         self.assertEqual(len(texts['cold']), 98)
         self.assertEqual(len(texts['smp']), 27)
+        self.assertEqual(len(texts['arminit']), 5)
         self.assertEqual(len(texts['early']), 10)
         self.assertEqual(len(texts['efi']), 1)
         self.assertEqual(sorted(texts['sources']), texts['sources'])
@@ -1280,10 +1304,11 @@ class ManifestStructure(ManifestTestCase):
                 'sources', {'entry': True, 'source': 'vendored', 'xnu': False}, promote=True)),
             'cold': spec_outputs('cold', spec_normalize('cold', {'context': True}, promote=True)),
             'smp': spec_outputs('smp', {}),
+            'arminit': spec_outputs('arminit', {}),
             'early': spec_outputs('early', {'mode': 'xnu'}),
             'efi': spec_outputs('efi', {}),
         }
-        for stage in ('sources', 'cold', 'smp', 'early', 'efi'):
+        for stage in SPEC_STAGES:
             recorded = [line.split()[3] for line in texts[stage]]
             self.assertEqual(recorded, expected_stage_lines[stage])
 
@@ -1494,7 +1519,7 @@ class ManifestNegatives(ManifestTestCase):
         built = self.build_all()
         targets = self.all_targets(built)
         for _ in range(2):
-            self.assertEqual(len(self.bm.require(targets)), 186)
+            self.assertEqual(len(self.bm.require(targets)), 191)
         self.assertEqual(set(self.bm.require(['out/virt/cold.elf'])), {'out/virt/cold.elf'})
         self.assertEqual(set(self.bm.require(['out/virt/smp2.elf'])), {'out/virt/smp2.elf'})
         self.assertEqual(set(self.bm.require(['out/virt/virt.bin'])), {'out/virt/virt.bin'})
@@ -1512,11 +1537,12 @@ class ManifestNegatives(ManifestTestCase):
         self.assertEqual(problem_lines(exc), [
             'sources: out/integration/mock.adt changed (recorded %s, found %s)' % (old, new),
             'cold: out/integration/mock.adt changed (recorded %s, found %s)' % (old, new),
+            'arminit: out/integration/mock.adt changed (recorded %s, found %s)' % (old, new),
             'early: out/integration/mock.adt changed (recorded %s, found %s)' % (old, new),
         ])
         self.assertEqual(command_lines(exc), [
             'python3 diagnostic_sources.py --entry', 'python3 xnu_cold.py --context',
-            'sh early/build.sh --xnu'])
+            SPEC_ARMINIT_COMMAND, 'sh early/build.sh --xnu'])
         self.assertEqual(set(self.bm.require(['out/virt/smp2.elf'])), {'out/virt/smp2.elf'})
         self.assertEqual(len(self.bm.require(self.bm.EARLY_NORMAL_BINS)), 8)
         self.assertEqual(set(self.bm.require(['out/c2q.efi'])), {'out/c2q.efi'})
@@ -1542,6 +1568,7 @@ class ManifestNegatives(ManifestTestCase):
         self.assertEqual(problem_lines(exc), [
             'sources: out/integration/mock.adt missing',
             'cold: out/integration/mock.adt missing',
+            'arminit: out/integration/mock.adt missing',
             'early: out/integration/mock.adt missing',
         ])
 
@@ -1559,11 +1586,13 @@ class ManifestNegatives(ManifestTestCase):
         self.assertEqual(problem_lines(exc), [
             'cold: out/integration/mock.adt changed (recorded %s, found %s)' % (old_digest,
                                                                               new_digest),
+            'arminit: out/integration/mock.adt changed (recorded %s, found %s)' % (
+                old_digest, new_digest),
             'early: out/integration/mock.adt changed (recorded %s, found %s)' % (old_digest,
                                                                                new_digest),
         ])
         self.assertEqual(command_lines(exc), [
-            'python3 xnu_cold.py --context', 'sh early/build.sh --xnu'])
+            'python3 xnu_cold.py --context', SPEC_ARMINIT_COMMAND, 'sh early/build.sh --xnu'])
 
     def test_deleted_elfs_use_the_minimal_layer_command(self):
         self.build_all()
@@ -1724,10 +1753,11 @@ class ManifestNegatives(ManifestTestCase):
         self.assertIn('cold: out/virt/irqrun.elf missing', lines)
         self.assertIn('smp: out/virt/smp2.elf missing', lines)
         self.assertIn('efi: out/c2q.efi missing', lines)
+        self.assertIn('arminit: out/integration/mock.adt changed', ' '.join(lines))
         self.assertIn('early: out/integration/mock.adt changed', ' '.join(lines))
         self.assertEqual(command_lines(exc), [
             'python3 diagnostic_sources.py --entry', 'python3 xnu_cold.py --context',
-            'sh early/build.sh --xnu', 'sh build.sh'])
+            SPEC_ARMINIT_COMMAND, 'sh early/build.sh --xnu', 'sh build.sh'])
         # SMP and EFI do not depend on the ADT, so sources is not listed.
         exc = self.catch(['out/virt/smp2.elf', 'out/c2q.efi'])
         self.assertEqual(command_lines(exc), [
@@ -2377,7 +2407,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         hidden_patch = self.root / 'patches/hidden'
         built = self.build_all()
         targets = self.all_targets(built)
-        self.assertEqual(len(self.bm.require(targets)), 186)
+        self.assertEqual(len(self.bm.require(targets)), 191)
         early_digest = digest(b'hidden early source\n')[:12]
         patch_digest = digest(b'hidden patch\n')[:12]
 
@@ -2713,7 +2743,7 @@ class ManifestDirectoryScan(ManifestTestCase):
         # E prunes cache directories, so early/ keeps its 95 inputs; S follows B
         # and recurses into every ordinary file, including patches/__pycache__.
         self.assertEqual(bm.early_files(root), spec_early_scan(root))
-        self.assertEqual(len(bm.early_files(root)), 96)
+        self.assertEqual(len(bm.early_files(root)), 97)
         self.assertEqual(bm.source_files(root), spec_source_files(root))
         self.assertIn('patches/__pycache__/cached.patch', bm.source_files(root))
         self.assertNotIn('early/__pycache__/cached.c', bm.source_files(root))
@@ -2748,7 +2778,7 @@ class ManifestDirectoryScan(ManifestTestCase):
 
         os.scandir = spy
         try:
-            self.assertEqual(len(bm.require(targets)), 186)
+            self.assertEqual(len(bm.require(targets)), 191)
         finally:
             os.scandir = real_scandir
         self.assertFalse(any('/early/' in path.replace('\\', '/') and '__pycache__' in path
@@ -2979,7 +3009,7 @@ class ManifestDirectoryScan(ManifestTestCase):
                     make_deep_tree(root / folder, depth, leaf)
                     bm, built = make_records(root)
                     targets = complete_targets(bm)
-                    self.assertEqual(len(bm.require(targets)), 186)
+                    self.assertEqual(len(bm.require(targets)), 191)
                     if folder == 'early':
                         self.assertIn(deep_rel, bm.early_files(root))
                         self.assertNotIn(deep_rel, bm.source_files(root))
@@ -3330,7 +3360,7 @@ class ManifestDiagnostics(ManifestTestCase):
         (root / 'early/sub\nname').mkdir()
         (root / 'early/sub\nname/inner.c').write_bytes(b'z')
         self.assertEqual(bm.early_files(root), spec_early_scan(root))
-        self.assertEqual(len(bm.early_files(root)), 99)
+        self.assertEqual(len(bm.early_files(root)), 100)
         forbidden = (root_text, 'bad\nname', 'ctrl\x01', 'sub\nname')
         exc = catch_stale(bm, ['out/virt/virt.bin'])
         self.assertEqual(str(exc), refusal_text(
@@ -4346,8 +4376,8 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
         os.mkfifo(self.root / 'early/pipe.txt')
         self.touch('early/notes.txt', b'not an input')
         self.assertEqual(self.bm.early_files(self.root), spec_early_scan(self.root))
-        self.assertEqual(len(self.bm.early_files(self.root)), 96)
-        self.assertEqual(len(self.bm.require(targets)), 186)
+        self.assertEqual(len(self.bm.early_files(self.root)), 97)
+        self.assertEqual(len(self.bm.require(targets)), 191)
         for stage in SPEC_STAGES:
             raw = SPEC_FULL_RAW[stage]
             self.begin(stage, raw)
@@ -4357,7 +4387,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
             record = self.read_record(stage)
             for rel in ('early/unrelated.txt', 'early/pipe.txt', 'early/notes.txt'):
                 self.assertNotIn(rel, record['inputs'])
-        self.assertEqual(len(self.bm.require(targets)), 186)
+        self.assertEqual(len(self.bm.require(targets)), 191)
 
     def test_input_suffix_links_and_directory_links_are_rejected(self):
         def case(setup):
@@ -4461,8 +4491,8 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
         # Leaves outside E are skipped before their names are checked, so the
         # E scan and every stage record stay exactly as before.
         self.assertEqual(self.bm.early_files(self.root), spec_early_scan(self.root))
-        self.assertEqual(len(self.bm.early_files(self.root)), 96)
-        self.assertEqual(len(self.bm.require(targets)), 186)
+        self.assertEqual(len(self.bm.early_files(self.root)), 97)
+        self.assertEqual(len(self.bm.require(targets)), 191)
         for stage in SPEC_STAGES:
             options = SPEC_FULL_RAW[stage]
             self.begin(stage, options)
@@ -4472,7 +4502,7 @@ class ManifestUnrelatedLeaves(ManifestTestCase):
             record = self.read_record(stage)
             for rel in odd:
                 self.assertNotIn(rel, record['inputs'])
-        self.assertEqual(len(self.bm.require(targets)), 186)
+        self.assertEqual(len(self.bm.require(targets)), 191)
 
         # Files with an E suffix keep rejecting invalid names without echoing them.
         rejected = (('early/back\\slash.c', 'back\\slash'),)
@@ -4827,7 +4857,7 @@ class ManifestSpecialFiles(ManifestTestCase):
         real.write_bytes((root / 'out/virt/virt.bin').read_bytes())
         (root / 'out/virt/virt.bin').unlink()
         os.symlink(real, root / 'out/virt/virt.bin')
-        self.assertEqual(len(bm.require(spec_complete_targets())), 186)
+        self.assertEqual(len(bm.require(spec_complete_targets())), 191)
         payload = self.library(root, ('require', ['out/virt/virt.bin']))
         self.assertEqual(payload['status'], 'ok')
         # A dangling link keeps the missing reason; a link to a directory is
@@ -4876,6 +4906,7 @@ def make_records(root, sources=None, cold=None, early=None):
         'sources': sources or {'entry': True, 'source': 'vendored', 'xnu': False},
         'cold': cold or {'context': True},
         'smp': {},
+        'arminit': {},
         'early': early or {'mode': 'xnu'},
         'efi': {},
     }
@@ -4906,7 +4937,7 @@ def check_real_records(bm, environ):
         bm.require(targets)
     except bm.StaleBuild as exc:
         problems.update(item[0] for item in exc.problems)
-    for stage in ('sources', 'cold', 'smp', 'early', 'efi'):
+    for stage in SPEC_STAGES:
         try:
             record = json.loads((bm.ROOT / 'out/manifest' / (stage + '.json')).read_text())
         except (OSError, ValueError, RecursionError):
@@ -4915,8 +4946,7 @@ def check_real_records(bm, environ):
         if not isinstance(record, dict) or record.get('options') != SPEC_REAL_OPTIONS[stage]:
             problems.add(stage)
     if problems:
-        ordered = [stage for stage in ('sources', 'cold', 'smp', 'early', 'efi')
-                   if stage in problems]
+        ordered = [stage for stage in SPEC_STAGES if stage in problems]
         label = ', '.join(ordered) if ordered else 'unknown'
         if environ.get('GITHUB_ACTIONS') == 'true':
             raise AssertionError('complete build records required: ' + label)
@@ -4963,6 +4993,8 @@ def rebuild_commands(bm, commands, source_option, produce=False):
             stage = 'cold'
         elif command == 'python3 -c "import xnu_smp; xnu_smp.build()"':
             raw, stage = {}, 'smp'
+        elif command == 'python3 -c "import xnu_arminit; xnu_arminit.build()"':
+            raw, stage = {}, 'arminit'
         elif command.startswith('sh early/build.sh'):
             mode = 'xnu' if '--xnu' in command else 'upstream' if '--upstream' in command else 'none'
             raw, stage = {'mode': mode}, 'early'
@@ -5043,15 +5075,17 @@ def run_copy_suite(case, root, bm):
     case.assertEqual(lines, [
         'sources: out/integration/mock.adt changed (recorded %s, found %s)' % (old_adt, new_adt),
         'cold: out/integration/mock.adt changed (recorded %s, found %s)' % (old_adt, new_adt),
+        'arminit: out/integration/mock.adt changed (recorded %s, found %s)' % (old_adt, new_adt),
         'early: out/integration/mock.adt changed (recorded %s, found %s)' % (old_adt, new_adt)])
     case.assertEqual(commands, ['python3 diagnostic_sources.py --entry',
-                                'python3 xnu_cold.py --context', 'sh early/build.sh --xnu'])
+                                'python3 xnu_cold.py --context', SPEC_ARMINIT_COMMAND,
+                                'sh early/build.sh --xnu'])
     case.assertEqual(set(cb.require(['out/virt/smp2.elf'])), {'out/virt/smp2.elf'})
     case.assertEqual(len(cb.require(list(SPEC_EARLY_BINS))), 8)
     case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
     adt.write_bytes(saved_adt)
     printed = verify(cb, commands, targets, lines)
-    case.assertEqual(len(printed), 50 + 27 + 98 + 10)
+    case.assertEqual(len(printed), 50 + 27 + 98 + 5 + 10)
 
     copy_root, cb = fresh()
     adt = copy_root / 'out/integration/mock.adt'
@@ -5060,9 +5094,11 @@ def run_copy_suite(case, root, bm):
     lines, commands, _ = refusal(cb, targets)
     case.assertEqual(lines, ['sources: out/integration/mock.adt missing',
                              'cold: out/integration/mock.adt missing',
+                             'arminit: out/integration/mock.adt missing',
                              'early: out/integration/mock.adt missing'])
     case.assertEqual(commands, ['python3 diagnostic_sources.py --entry',
-                                'python3 xnu_cold.py --context', 'sh early/build.sh --xnu'])
+                                'python3 xnu_cold.py --context', SPEC_ARMINIT_COMMAND,
+                                'sh early/build.sh --xnu'])
     case.assertEqual(set(cb.require(['out/virt/smp2.elf'])), {'out/virt/smp2.elf'})
     case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
     adt.write_bytes(saved_adt)
@@ -5080,8 +5116,10 @@ def run_copy_suite(case, root, bm):
     cold_old = json.loads(originals_text['cold'])['inputs']['out/integration/mock.adt'][:12]
     case.assertEqual(lines, [
         'cold: out/integration/mock.adt changed (recorded %s, found %s)' % (cold_old, fresh_adt),
+        'arminit: out/integration/mock.adt changed (recorded %s, found %s)' % (cold_old, fresh_adt),
         'early: out/integration/mock.adt changed (recorded %s, found %s)' % (cold_old, fresh_adt)])
-    case.assertEqual(commands, ['python3 xnu_cold.py --context', 'sh early/build.sh --xnu'])
+    case.assertEqual(commands, ['python3 xnu_cold.py --context', SPEC_ARMINIT_COMMAND,
+                                'sh early/build.sh --xnu'])
     case.assertEqual(set(cb.require(['out/virt/smp2.elf'])), {'out/virt/smp2.elf'})
     case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
     verify(cb, commands, targets, lines)
@@ -5128,7 +5166,7 @@ def run_copy_suite(case, root, bm):
     for rel in SPEC_O2:
         path = b_root / rel
         path.write_bytes(path.read_bytes() + b'# configuration B object\n')
-    for stage in ('cold', 'smp', 'early', 'efi'):
+    for stage in ('cold', 'smp', 'arminit', 'early', 'efi'):
         options = spec_normalize(stage, json.loads(originals_text[stage])['options'],
                                  promote=True)
         for rel in spec_outputs(stage, options):
@@ -5146,7 +5184,7 @@ def run_copy_suite(case, root, bm):
     # Cross-copy only the objects of B into A: sources, cold, IPC, SMP and xnu reject.
     copy_root, cb = fresh()
     selection = ['out/virt/cold.elf', 'out/virt/ctxrcvearly.elf', 'out/virt/smp2.elf',
-                 'out/virt/xnu.bin', 'out/virt/virt.bin', SPEC_EFI]
+                 'out/virt/arminit.elf', 'out/virt/xnu.bin', 'out/virt/virt.bin', SPEC_EFI]
     for rel in SPEC_O2:
         shutil.copyfile(b_root / rel, copy_root / rel)
     expected = spec_expected_refusal(copy_root, selection)
@@ -5155,6 +5193,7 @@ def run_copy_suite(case, root, bm):
     case.assertIn('sources: out/xnu-objects/start.o changed (', text)
     case.assertIn('cold: out/xnu-objects/start.o changed (', text)
     case.assertIn('smp: out/xnu-objects/start.o changed (', text)
+    case.assertIn('arminit: out/xnu-objects/start.o changed (', text)
     case.assertIn('early: out/xnu-objects/bcopy.o changed (', text)
     case.assertEqual(len(cb.require(list(SPEC_EARLY_BINS))), 8)
     case.assertEqual(set(cb.require([SPEC_EARLY_UPSTREAM])), {SPEC_EARLY_UPSTREAM})
@@ -5227,9 +5266,10 @@ def run_copy_suite(case, root, bm):
     case.assertIn('sources: %s changed (recorded %s, found %s)' % (
         defconfig, digest(saved_defconfig)[:12], digest(changed)[:12]), lines)
     stages = {line.split(':', 1)[0] for line in lines}
-    case.assertEqual(stages, {'sources', 'cold', 'smp', 'early'})
+    case.assertEqual(stages, {'sources', 'cold', 'smp', 'arminit', 'early'})
     case.assertEqual(commands, ['python3 diagnostic_sources.py --entry',
-                                'python3 xnu_cold.py --context', 'sh early/build.sh --xnu'])
+                                'python3 xnu_cold.py --context', SPEC_ARMINIT_COMMAND,
+                                'sh early/build.sh --xnu'])
     case.assertEqual(len(cb.require(list(SPEC_EARLY_BINS))), 8)
     case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
     smp_lines, smp_commands, _ = refusal(cb, ['out/virt/smp2.elf'])
@@ -5238,7 +5278,7 @@ def run_copy_suite(case, root, bm):
     case.assertEqual(smp_commands, ['python3 diagnostic_sources.py --entry', smp_command])
     (copy_root / defconfig).write_bytes(saved_defconfig)
     printed = verify(cb, commands, targets, lines)
-    case.assertEqual(len(printed), 50 + 27 + 98 + 10)
+    case.assertEqual(len(printed), 50 + 27 + 98 + 5 + 10)
 
     # N4: both specification sha256 values and selected record input digests.
     for spec_rel in ('diagnostic-sources.json', 'xnu-source.json'):
@@ -5256,9 +5296,10 @@ def run_copy_suite(case, root, bm):
             case.assertIn('sources: %s changed (recorded %s, found %s)' % (
                 spec_rel, digest(saved_spec)[:12], digest(changed)[:12]), lines)
             case.assertEqual({line.split(':', 1)[0] for line in lines},
-                             {'sources', 'cold', 'smp', 'early'})
+                             {'sources', 'cold', 'smp', 'arminit', 'early'})
             case.assertEqual(commands, ['python3 diagnostic_sources.py --entry',
                                         'python3 xnu_cold.py --context',
+                                        SPEC_ARMINIT_COMMAND,
                                         'sh early/build.sh --xnu'])
             case.assertEqual(len(cb.require(list(SPEC_EARLY_BINS))), 8)
             case.assertEqual(set(cb.require([SPEC_EFI])), {SPEC_EFI})
@@ -5276,6 +5317,8 @@ def run_copy_suite(case, root, bm):
         ('cold', 'out/integration/mock.adt', 'b' * 64, ['out/virt/cold.elf'],
          ['python3 xnu_cold.py']),
         ('early', 'early/virt.c', 'c' * 64, ['out/virt/virt.bin'], ['sh early/build.sh']),
+        ('arminit', 'xnu_arminit.py', 'f' * 64, ['out/virt/arminit.elf'],
+         [SPEC_ARMINIT_COMMAND]),
         ('efi', 'probe.zig', 'd' * 64, [SPEC_EFI], ['sh build.sh']),
     ]
     for stage, key, fake, selection, expected_commands in record_cases:
@@ -5448,8 +5491,8 @@ class ManifestRealRecords(ManifestTestCase):
         for stage in SPEC_STAGES:
             record = json.loads((self.root / 'out/manifest' / (stage + '.json')).read_text())
             self.assertEqual(record['options'], SPEC_REAL_OPTIONS[stage])
-        self.assertEqual(len(check_real_records(bm, {})), 186)
-        self.assertEqual(len(check_real_records(bm, {'GITHUB_ACTIONS': 'true'})), 186)
+        self.assertEqual(len(check_real_records(bm, {})), 191)
+        self.assertEqual(len(check_real_records(bm, {'GITHUB_ACTIONS': 'true'})), 191)
         # A complete vendored fixture must not pass as verified records.
         vendored = self.make_copy_with(source='vendored')
         with self.assertRaises(AssertionError) as caught:
@@ -5467,13 +5510,13 @@ class ManifestRealRecords(ManifestTestCase):
         with self.assertRaises(AssertionError) as caught:
             check_real_records(bm, {'GITHUB_ACTIONS': 'true'})
         message = str(caught.exception)
-        for stage in ('sources', 'cold', 'smp'):
+        for stage in ('sources', 'cold', 'smp', 'arminit'):
             self.assertIn(stage, message)
         self.assertNotIn('early', message)
         self.assertNotIn('efi', message)
         with self.assertRaises(unittest.SkipTest) as skipped:
             check_real_records(bm, {})
-        for stage in ('sources', 'cold', 'smp'):
+        for stage in ('sources', 'cold', 'smp', 'arminit'):
             self.assertIn(stage, str(skipped.exception))
 
     def test_environment_branch_narrow_cold_and_early(self):
@@ -5503,12 +5546,12 @@ class ManifestRealRecords(ManifestTestCase):
         (self.root / 'out/integration/mock.adt').write_bytes(b'corrupted adt')
         with self.assertRaises(AssertionError) as caught:
             check_real_records(bm, {'GITHUB_ACTIONS': 'true'})
-        for stage in ('sources', 'cold', 'early'):
+        for stage in ('sources', 'cold', 'arminit', 'early'):
             self.assertIn(stage, str(caught.exception))
         for environ in ({}, {'GITHUB_ACTIONS': 'True'}, {'GITHUB_ACTIONS': '1'}):
             with self.assertRaises(unittest.SkipTest) as skipped:
                 check_real_records(bm, environ)
-            for stage in ('sources', 'cold', 'early'):
+            for stage in ('sources', 'cold', 'arminit', 'early'):
                 self.assertIn(stage, str(skipped.exception))
 
     def test_environment_branch_lists_source_options_with_stale_consumers(self):
@@ -5533,7 +5576,7 @@ class ManifestRealRecords(ManifestTestCase):
         (self.root / 'out/xnu-objects/start.o').write_bytes(obj.read_bytes())
         (self.root / 'out/manifest/sources.json').write_text(
             (other / 'out/manifest/sources.json').read_text())
-        expected = 'complete build records required: sources, cold, smp'
+        expected = 'complete build records required: sources, cold, smp, arminit'
         with self.assertRaises(AssertionError) as caught:
             check_real_records(self.bm, {'GITHUB_ACTIONS': 'true'})
         self.assertEqual(str(caught.exception), expected)

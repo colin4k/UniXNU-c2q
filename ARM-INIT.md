@@ -129,7 +129,7 @@
 - 平台要求：EL1、MMU 已开、可访问 `CNTKCTL_EL1`。端点之前不需要中断控制器、串口或其它外设。
 - 无法编译的原因：`thread.c`、`startup.c` 缺 `mach/thread_act.h`；`processor.c` 缺 `mach/processor.h`；`timer_call.c` 缺 `mach/resource_notify.h`；`kdebug.c` 有类型冲突及缺头。当前工具链没有 MIG。`data.s` 可用已有 `assym.s` 的生成目录与现有汇编参数编译（含 `RTClockData` 和两个栈顶），本轮仍按仅取地址、复用既有栈布局保留占位，不引用其实现。
 
-## 入口与测试布局（L，待 T-2-2 实现）
+## 入口与测试布局（L，已实现）
 
 以 `early/cold.S`、`xnu_bootstrap.relocate(cold=True)`、`xnu_cold.helper/read_constants/vm_setup` 和 `xnu_platform.platform_args` 为准，单独生成（不修改现有文件）：
 
@@ -144,6 +144,29 @@
 
 测试代码只出现在入口前、异常向量、停点和停止后的记录输出；不在主机侧改写客体寄存器、内存或 PC。`_strlen` 在 `strnlen.o` 的 `__text` 节内 +0xc0，其函数内 +0x10（即节内 +0xd0）的 `adr x3` 指向节首，链接器必须保留节首掩码及其与 `_strlen` 的相对布局，不能只截函数体。`intstack_top`、`excepstack_top` 的 GOT 槽值就是栈顶地址，取出后直接使用，不再解引用。
 
+## T-2-2 实现
+
+- 文件：`xnu_arminit.py`（严格链接器、固定布局、独立主机模型、串口帧解析、原始轨迹解析、QEMU 启动与核对）、`early/arminit.S`（入口/向量/报告与停点骨架，数据由构建脚本替换）、`test_xnu_arminit.py`（主机模型与五例真实快照）、`build_manifest.py` 新增 `arminit` 阶段（`sources → cold → smp → arminit → early → efi`）、`.github/workflows/check.yml` 在 `xnu_cold` 之后执行 `python3 -c "import xnu_arminit; xnu_arminit.build()"`。
+- 清单：`arminit` 阶段 5 个 `image-adt` 目标（`out/virt/arminit.elf`、`arminitargs.elf`、`arminitmap.elf`、`arminitreloc.elf`、`arminittree.elf`），选项集合为空；输入 = 本轮早期文件 97 + `out/xnu-objects` 49（O2）+ `out/integration/mock.adt` + `P_MODULES` 16 个 `.py` + `xnu_arminit.py`，共 164 项（P/Q 模块表未扩充）。全阶段 191 条记录，其中 `image-adt` 105；`sources` 50 项（`adt` 1 + `object` 49），`early` 97 个输入。旧 40 个对象输出哈希不变。
+- 链接规则：白名单只含 43 个函数单元（`strnlen.o` 整节 `__text`，含节首掩码与 `_strlen` 相对位置）、98 个同对象只读字面量、42 个数据符号、15 个 GOT 槽。每个单元原样搬移；内部无重定位 `B/BL` 仅允许留在本单元或为自调用（`find_entry` 递归），否则拒绝。外部重定位只接受 BRANCH26、PAGE21/PAGEOFF12、GOT 变体及 ADDEND；要求 ADRP 页与 ADD/LDR/STR 低 12 位严格配对（同符号、同加数、同 GOT/非 GOT 类别），按宽度校验对齐与编码形式，回读指令形式。`arm_init` 只保留评审过的六段范围，其余填 BRK；仅 `arminitreloc` 在 `/chosen` 的 ADRP/ADD 加数上加 2。GOT/空表/停点/向量均按公式生成；`ttb` 取 `machine.o` 的 16 字节；页表池由 `xnu_bootstrap.expected_tables` 独立生成；`start.o` 经 `xnu_bootstrap.relocate(cold=True)` 搬至 0x4000。ELF 为单 `PT_LOAD`，入口 `0x40001000`，报告代码链在 `0x4007d000` 之后，`ASSERT . <= 0x40080000`；生成后核对树只嵌入一次、参数/代码/`arm_init` 块/起始字节与模型一致。
+- 串口帧：1059 行固定编码——`ARM-INIT-BEGIN`、18 个 `key=16hex` 字段（`scenario/version/length/kind/ok` + 13 个寄存器）、13 个区域哈希（`args/copy/header/sysregs/vectors/tree/pool/got/empty/arminit/code/start/ttb`，滚动 `h=h*33+b mod 2^64`）、`DATA-BEGIN`、1024 行 128 位小写十六进制（64 KiB 可写窗 `W` 全字节）、`DATA-END`、`ARM-INIT-END`。正例 `ok=1` 仅在 `kind==1` 输出；负例恒 `ok=0`。解析器逐项校验字段名、顺序、长度、小写与结尾换行，拒缺项、重复、重排、余字节和未知行。
+- 独立预期：模型只读本轮的 `clock32` 树、测试参数、合成头、`start.o` 与页表池和原始对象字节，逐条模拟 `PE_state`、`gPEClockFrequencyInfo`、`gPEKernelSetup`、`topology_*`、`percpu_slot_cpu_data`、`CpuDataEntries`、`master_cpu`、`arm64_eventi`、`cnktctl`、栈顶与 `startingP`；不读取镜像或日志来构造预期。五例期望高位事件数（停点前）为 80/80/80/75/14，与评审表一致。
+- 轨迹：`-d exec,nochain -D <本轮私有临时文件> -dfilter 0x40000000..0x4007ffff,0xfffffff008000000..0xfffffff00807ffff`。严格解析 CPU 0 的 `Trace` 行（允许 QEMU 11.2 追加的符号名），`cpu_io_recompile: rewound execution of TB to <16hex>` 必须与其后一行入口 PC 相同；`Stopped execution of TB chain before <host> [<pc>]` 只能作为紧邻上一 `Trace` 行的同 host 同 PC 配对，重试保留独立事件，孤立或错配即拒绝；未知行、非 0 CPU、客体系异常行直接拒绝。每个非观测基本块必须落在允许的可执行区间，并单独拒绝低/高别名混用；观测点由入口、保留区全部 `BL+4`（含未走调用返回点）、自调用返回点、`_memcpy`/`_find_entry`、七个停点、向量与 `REPORT_END` 构成；事件必须与模型逐项相等，`REPORT_END` 只出现一次且为最后一项，负例不得出现停点 1 或成功标记。守护循环用 `WFI`，停止产出轨迹。
+
+## 本机 QEMU 11.2.0 实测（五例，单独报告）
+
+以下为 macOS 本机 QEMU 11.2.0 运行结果，与 CI 10.2.1 分开记录；全部经 `boot()` 完整核对（原始轨迹事件逐项相符、串口帧逐字节相符、清单 `require` 通过）：
+
+| 例 | kind | 关键寄存器/状态 | 事件总数（高位） |
+|---|---|---|---|
+| `arminit` | 1（停点 1） | LR=`V+A+0x6c8`，SP=`V+0x35f40`，CNTKCTL=`0x4f`，`arm64_eventi=4`，8 核拓扑，表项已写，`ok=1` | 87（80） |
+| `arminitargs` | 1（停点 1） | CNTKCTL=`0x7f`，`arm64_eventi=7`，4 核拓扑，`cluster_offsets=(0,-1)`，未选 4 核表项保持清零 | 87（80） |
+| `arminitmap` | 8（数据中止） | ELR=`V+A+0x6c0`，LR=`V+A+0x674`，ESR=`0x96000046`，FAR=`F`，`_CpuDataEntries` 保持全零，`ok=0` | 87（80） |
+| `arminitreloc` | 2（panic 停点） | LR=`V+A+0xab4`，CNTKCTL=`0x4f`，无拓扑/表写入，`ok=0` | 82（75） |
+| `arminittree` | 8（数据中止） | ELR=`V+find_entry+0x44`，LR=`V+pe_arm_get_soc_base_phys+0x24`，ESR=`0x96000006`，FAR=`F`，SP=`V+0x35d90`，CNTKCTL=0，`ok=0` | 21（14） |
+
+注：`mock.adt` 由 `build_board.py` 每轮随机生成，树内容与 `tree` 哈希随之变化；`args` 哈希不随树内容改变。轨迹格式为本机实测（含符号名与 `cpu_io_recompile` 行），CI 10.2.1 的格式由 CI 运行核对。
+
 ## R1 清单校正（已并入上文）
 
 | 评审 finding | 校正 |
@@ -155,5 +178,6 @@
 
 ## 未验证项
 
-- T-2-1 时点：九对象已实际编译并核对旧 40 个对象类输出哈希一致、`arminit_layout.c` 静态断言编译通过；**新链路的完整镜像、连续 QEMU 执行、硬件异常寄存器、原始轨迹与串口帧均尚未实现或运行**（T-2-2/T-2-3）。
-- Mac 的 ziglang 0.13.0 `objcopy` 不可用，early 阶段与完整矩阵（含 307 项旧场景）以推送分支触发的 CI 为准；本机 QEMU 11.2.0 只用于新五例的实测结果，单独报告。
+- 步骤 2 时点：五个镜像、主机模型、轨迹/帧核对与本机五例已实测；**CI 完整矩阵（307 项旧场景 + 5 项新场景、191 条记录、CI 上的 QEMU 版本与轨迹格式）以及 `qemu_check.py --arminit` 集成仍是后续步骤**，以推送触发的 CI 与 T-2-3 记录为准。
+- 本机 QEMU 11.2.0 只用于新五例的单独报告；Mac 的 ziglang 0.13.0 `objcopy` 不可用，early 阶段与完整矩阵以 CI 为准。
+- 未验证任何真实内核、线程自举、中断控制器、串口设备驱动或非 QEMU `virt` 平台；`arm_init` 之后未执行的调用、空函数与占位仅按静态分析列出。

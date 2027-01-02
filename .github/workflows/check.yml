@@ -15,6 +15,7 @@ jobs:
       - run: python3 build_board.py
       - run: python3 diagnostic_sources.py --entry
       - run: python3 xnu_cold.py --platform --identify --timer --queue --context
+      - run: python3 -c "import xnu_arminit; xnu_arminit.build()"
       - run: sh early/build.sh --xnu
       - run: sh build.sh
       - run: python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --context --bios-dir /usr/share/seabios
