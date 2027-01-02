@@ -1145,6 +1145,7 @@ class ModelUnit(unittest.TestCase):
                     rolling(block),
                     arm.HASH_LITERALS['arminit'][
                         'arminitreloc' if case == 'arminitreloc' else 'base'])
+                self.assertEqual(arm.fixed_arm_hash(case), rolling(block))
 
     def test_window_byte_flips_host_snapshots(self):
         for case in arm.CASES:
@@ -1673,7 +1674,7 @@ class ModelUnit(unittest.TestCase):
         reject_text(early, 'early report TB')
 
         boundary = list(events)
-        boundary.insert(1, arm.RAM + arm.ENTRY + arm.ENTRY_SIZE)
+        boundary.insert(1, arm.RAM + arm.ENTRY + 0x20)
         reject_text(trace_text(boundary), 'entry stub end')
 
         late_entry = list(events[:-1]) + [arm.RAM + arm.ENTRY, events[-1]]
