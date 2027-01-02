@@ -2089,6 +2089,7 @@ else:
             self.assertEqual(result.values['kind'], 1)
             self.assertEqual(status()['exit'], 0)
             self.assertEqual(status()['term'], 0)
+            set_proc(allowed[0])
             reset('delayed')
             result = arm.boot('arminit', timeout=5)
             self.assertEqual(result.termination, 'signal')
