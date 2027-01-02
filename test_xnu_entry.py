@@ -12,6 +12,42 @@ START = Path('out/xnu-objects/start.o')
 OBJECTS = Path('out/xnu-objects')
 EXTRA = ('machine_routines_apple', 'debug', 'pe_gen', 'bootargs', 'pe_bootargs',
          'pe_identify_machine', 'dt_reader', 'loose_ends', 'cpu_common')
+REQUIRED_WIDTHS = {
+    'cpu_data_t': {'cpu_number': 2, 'cpu_flags': 2, 'cpu_type': 4, 'istackptr': 8,
+                   'intstack_top': 8, 'excepstack_top': 8, 'cpu_id': 8, 'cpu_signal': 4,
+                   'cpu_pending_ast': 4, 'rtcPop': 8, 'rtclock_datap': 8, 'cpu_phys_id': 4,
+                   'cpu_sleep_token': 4, 'cpu_cluster_type': 4, 'cpu_cluster_id': 4,
+                   'cpu_l2_id': 4, 'cpu_l3_id': 4, 'halt_status': 4,
+                   'cpu_pmap_cpu_data.cpu_number': 4},
+    'cpu_data_entry_t': {'cpu_data_paddr': 8, 'cpu_data_vaddr': 8},
+    'PE_state_t': {'initialized': 4, 'video': 144, 'video.v_baseAddr': 8,
+                   'video.v_rowBytes': 8, 'video.v_width': 8, 'video.v_height': 8,
+                   'video.v_depth': 8, 'video.v_display': 8, 'video.v_pixelFormat': 64,
+                   'video.v_rotate': 1, 'video.v_scale': 1, 'deviceTreeHead': 8,
+                   'bootArgs': 8, 'deviceTreeSize': 8},
+    'clock_frequency_info_t': {'bus_clock_rate_hz': 8, 'cpu_clock_rate_hz': 8,
+                               'bus_to_cpu_rate_num': 8, 'bus_to_cpu_rate_den': 8,
+                               'timebase_frequency_hz': 8, 'bus_frequency_hz': 8,
+                               'cpu_frequency_hz': 8, 'dec_clock_rate_hz': 8,
+                               'bus_clock_rate_num': 8, 'bus_clock_rate_den': 8,
+                               'bus_to_dec_rate_num': 8, 'bus_to_dec_rate_den': 8,
+                               'bus_frequency_min_hz': 8, 'bus_frequency_max_hz': 8,
+                               'cpu_frequency_min_hz': 8, 'cpu_frequency_max_hz': 8},
+    'ml_topology_info_t': {'version': 4, 'num_cpus': 4, 'max_cpu_id': 4, 'num_clusters': 4,
+                           'max_cluster_id': 4, 'max_die_id': 4, 'cpus': 8, 'clusters': 8,
+                           'boot_cpu': 8, 'boot_cluster': 8, 'chip_revision': 4,
+                           'cluster_types': 4},
+    'ml_topology_cpu_t': {'cpu_id': 4, 'phys_id': 4, 'cluster_id': 4, 'die_id': 4,
+                          'cluster_type': 4, 'die_cluster_id': 4, 'cluster_core_id': 4},
+    'ml_topology_cluster_t': {'cluster_id': 4, 'cluster_type': 4, 'num_cpus': 4,
+                              'first_cpu_id': 4, 'cpu_mask': 8},
+    'boot_args': {'Revision': 2, 'Version': 2, 'virtBase': 8, 'physBase': 8, 'memSize': 8,
+                  'topOfKernelData': 8, 'Video': 48, 'machineType': 4, 'deviceTreeP': 8,
+                  'deviceTreeLength': 4, 'CommandLine': 1024, 'bootFlags': 8,
+                  'memSizeActual': 8, 'Video.v_baseAddr': 8, 'Video.v_display': 8,
+                  'Video.v_rowBytes': 8, 'Video.v_width': 8, 'Video.v_height': 8,
+                  'Video.v_depth': 8},
+}
 EXPECTED_TEXT = {
     'machine_routines_apple': ('_configure_timer_apple_regs', '_configure_misc_apple_boot_args',
                                '_configure_misc_apple_regs'),
@@ -235,6 +271,21 @@ class ArmInitHeaderConstraints(unittest.TestCase):
                 'WIDTH(boot_args, Revision, 2);',
                 'WIDTH(boot_args, deviceTreeLength, 4);',
                 'WIDTH(boot_args, CommandLine, 1024);',
+                'WIDTH(clock_frequency_info_t, dec_clock_rate_hz, 8);',
+                'WIDTH(clock_frequency_info_t, bus_clock_rate_num, 8);',
+                'WIDTH(clock_frequency_info_t, bus_clock_rate_den, 8);',
+                'WIDTH(clock_frequency_info_t, bus_to_dec_rate_num, 8);',
+                'WIDTH(clock_frequency_info_t, bus_to_dec_rate_den, 8);',
+                'WIDTH(clock_frequency_info_t, bus_frequency_min_hz, 8);',
+                'WIDTH(clock_frequency_info_t, bus_frequency_max_hz, 8);',
+                'WIDTH(clock_frequency_info_t, cpu_frequency_min_hz, 8);',
+                'WIDTH(clock_frequency_info_t, cpu_frequency_max_hz, 8);',
+                'WIDTH(boot_args, Video.v_baseAddr, 8);',
+                'WIDTH(boot_args, Video.v_display, 8);',
+                'WIDTH(boot_args, Video.v_rowBytes, 8);',
+                'WIDTH(boot_args, Video.v_width, 8);',
+                'WIDTH(boot_args, Video.v_height, 8);',
+                'WIDTH(boot_args, Video.v_depth, 8);',
                 'AT(boot_args, Video.v_baseAddr, 0x28);',
                 'AT(boot_args, Video.v_display, 0x30);',
                 'AT(boot_args, Video.v_rowBytes, 0x38);',
@@ -253,6 +304,21 @@ class ArmInitHeaderConstraints(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 self.assertIn(line, layout)
-        self.assertGreaterEqual(layout.count('WIDTH('), 50)
         self.assertIn('#define WIDTH(type, field, byte)', layout)
         self.assertIn('#define VALUE(expr, val)', layout)
+
+    def test_width_assertions_cover_model_fields_by_name(self):
+        layout = Path('early/arminit_layout.c').read_text()
+        widths = {}
+        for typ, field, byte in re.findall(
+                r'^WIDTH\((\w+), ([\w.]+), (0x[0-9a-fA-F]+|\d+)\);$', layout, re.M):
+            self.assertNotIn((typ, field), widths, f'duplicate WIDTH {typ}.{field}')
+            widths[(typ, field)] = int(byte, 0)
+        for typ, fields in REQUIRED_WIDTHS.items():
+            for field, byte in fields.items():
+                with self.subTest(type=typ, field=field):
+                    self.assertIn((typ, field), widths)
+                    self.assertEqual(widths[(typ, field)], byte)
+        unknown = set(widths) - {(typ, field) for typ, fields in REQUIRED_WIDTHS.items()
+                                 for field in fields}
+        self.assertEqual(unknown, set())
