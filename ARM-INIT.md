@@ -159,11 +159,11 @@
 `boot()` 先 `build_manifest.require`，再读取本轮镜像并调用 `check_elf` 反解确认（同时绑定 ELF `.report` 节的实际结束地址）后才启动进程。守护循环在总时限内用 selector 并行排空 stdout 与 stderr；只有串口帧出现 `ARM-INIT-END\n` 且轨迹文件最后一条完整行的入口 PC 为 `REPORT_END`（`0x4007cc40`），并确认子进程仍存活、两路管道未关闭且稳定一个观察周期（0.05 秒）后，才向 QEMU 发送 `SIGTERM`。若两路管道在发信号前都到达 EOF，则按自行退出路径等待子进程退出。两种结束严格区分：
 
 1. 自行退出：退出码必须为 0 且 stderr 必须为空；
-2. 主动 `SIGTERM`：退出码必须为 0，stderr 必须整体匹配且仅匹配一行 `qemu-system-aarch64: terminating on signal 15 from pid <本进程 pid> (<进程名>)\n`，含唯一的行尾 LF；空诊断、缺失行尾、多一个 LF、额外字节、错误 pid、错误信号或 stderr 噪声一律拒绝。
+2. 主动 `SIGTERM`：退出码必须为 0，stderr 必须整体匹配且仅匹配一行 `qemu-system-aarch64: terminating on signal 15 from pid <本进程 pid> (<发送者进程名>)\n`，含唯一的行尾 LF；空诊断、缺失行尾、多一个 LF、额外字节、错误 pid、错误信号或 stderr 噪声一律拒绝。
 
-允许的进程名只有两种：本机 QEMU 11.2.0 为 `<unknown process>`（macOS 无 `/proc`，QEMU `qemu_get_pid_name` 返回 NULL 后按 `<unknown process>` 输出）；CI QEMU 10.2.1 为 `qemu-system-aarch64`（Linux 上 QEMU 读 `/proc/<pid>/cmdline` 的首项，即我们传入的 `argv[0]`）。依据为 QEMU `qemu_kill_report`/`qemu_get_pid_name` 的输出格式与本机 11.2.0 实测 stderr；CI 日志未打印该行，故 10.2.1 的真实 stderr 行未从 CI 观测，只在替身测试中按该源码形式核对。
+括号里的名字是**发送信号的本进程**的进程名，由 QEMU `qemu_kill_report` 调 `qemu_get_pid_name(shutdown_pid)` 得到，不是 QEMU 自己的名字：Linux（CI QEMU 10.2.1）读 `/proc/<pid>/cmdline` 的第一个 NUL 结束字符串，即本进程的 `argv[0]`（CI 以 `python3 -m unittest -v` 启动时为 `python3`）；macOS（本机 QEMU 11.2.0）没有 `/proc`，`qemu_get_pid_name` 返回 NULL，输出 `<unknown process>`。实现按同一来源在运行时从自己的 `/proc/self/cmdline` 推出允许的 Linux 写法（本机则只有 `<unknown process>`），不硬编码猜测的进程名；除这些实际发送者写法之外的任何名字都拒绝。CI 日志不打印 stderr 原文，故 10.2.1 的原始行未直接展示，只能由本规则的严格校验在 CI 通过来印证。
 
-`arm` 串口输出拒绝任何 `\r`，只接受客体按约定发出的 LF 行尾，不做全局 CR 删除；帧后余字节、非 ASCII、非 0 退出、超时、需要强杀或缺失 `REPORT_END` 一律失败。替身测试在输出任何字节之前就安装最终的信号处理方式（合法处理器、静默退出处理器或 `SIG_IGN`），每个用例都读取替身写出的实际退出码与是否收到信号，而不依赖固定短延时排序；覆盖合法收工（两种进程名）、缺行尾、多 LF、额外字节、错误 pid、空 stderr、错误进程名、stderr 噪声、自行退出 0（stderr 空）、自行以 7 退出、帧插 CR、帧后余字节、无输出 exit 7、仅尾标记、延迟写轨迹后正常收工、缺 `REPORT_END` 超时、忽略 `SIGTERM` 与纯静默挂起。相关测试在本机连续运行 20 次全部通过。
+`arm` 串口输出拒绝任何 `\r`，只接受客体按约定发出的 LF 行尾，不做全局 CR 删除；帧后余字节、非 ASCII、非 0 退出、超时、需要强杀或缺失 `REPORT_END` 一律失败。替身测试在输出任何字节之前就安装最终的信号处理方式（合法处理器、静默退出处理器或 `SIG_IGN`），每个用例都读取替身写出的实际退出码与是否收到信号，而不依赖固定短延时排序；覆盖合法收工（运行时允许的全部发送者写法）、缺行尾、多 LF、额外字节、错误 pid、空 stderr、错误进程名、stderr 噪声、自行退出 0（stderr 空）、自行以 7 退出、帧插 CR、帧后余字节、无输出 exit 7、仅尾标记、延迟写轨迹后正常收工、缺 `REPORT_END` 超时、忽略 `SIGTERM` 与纯静默挂起。相关测试在本机连续运行 20 次全部通过。
 
 ### 轨迹与 `cpu_io_recompile`（F5）
 
@@ -216,13 +216,13 @@
 
 注：`mock.adt` 由 `sources` 阶段每轮随机生成，树内容与 `tree` 哈希随之变化；`args` 哈希不随树内容改变。本机 11.2.0 轨迹带符号名，报告阶段出现 `cpu_io_recompile: rewound execution of TB to ...` 行（每例固定 142,854 行），`Stopped execution of TB chain before ...` 取消行偶发（五例中 0 或 1 行），事件数经 `xnu_smp.trace_events` 配对后与模型一致；CI 10.2.1 的轨迹格式与事件数由 CI 记录核对。
 
-r3 在最终提交上又单独运行两轮（2027-01-02，macOS arm64，QEMU 11.2.0，CPU Cortex-A72，512 MiB，离线，无磁盘/网络设备）：两轮五例全部通过，`termination=signal`、退出码 0、`guards=0x00000000000000ff`，事件数保持 87/87/87/82/21；每例轨迹行数 469,247–488,508 行，`rewinds` 均 142,854，`cancels` 在第二轮 `arminit` 与 `arminitmap` 各出现 1 行、其余为 0。主动收工的本机 stderr 脱敏原始形式（去掉本进程 pid 与任何路径）为：
+r3 在最终代码上又单独运行两轮（2027-01-02，macOS arm64，QEMU 11.2.0，CPU Cortex-A72，512 MiB，离线，无磁盘/网络设备）：两轮五例全部通过，`termination=signal`、退出码 0、`guards=0x00000000000000ff`，事件数保持 87/87/87/82/21；每例轨迹行数 469,247–488,508 行，`rewinds` 均 142,854，`cancels` 在两轮中分别为第一轮 `arminit` 1 行、第二轮 `arminitmap` 1 行，其余为 0。主动收工的本机 stderr 脱敏原始形式（去掉本进程 pid 与任何路径）为：
 
 ```
 qemu-system-aarch64: terminating on signal 15 from pid <pid> (<unknown process>)\n
 ```
 
-CI 10.2.1 的对应形式按 QEMU 源码应为 `qemu-system-aarch64: terminating on signal 15 from pid <pid> (qemu-system-aarch64)\n`，已由替身测试按两种允许写法核对，但 CI 日志不打印 stderr 原文，故该行未从 CI 实际观测。
+CI 10.2.1 在 Linux 上按同一源码规则从发送者 `/proc/<pid>/cmdline` 取首项；CI 的启动命令为 `python3 -m unittest -v`，对应脱敏形式应为 `qemu-system-aarch64: terminating on signal 15 from pid <pid> (python3)\n`，但 CI 日志不打印 stderr 原文，该行未从 CI 直接观测，仅由严格校验通过间接印证。
 
 ## qemu_check 集成（T-2-3）
 
@@ -244,7 +244,7 @@ CI 10.2.1 的对应形式按 QEMU 源码应为 `qemu-system-aarch64: terminating
 | 1 独立期望 | 期望布局改用字面量 `FIXED_*` 表，不再调用 `align_up` 或生成器放置/编码函数；ELF 核对改为逐字节比固定布局镜像 + 从机器字反向解码目标并与固定表加原符号推出的地址比较；五类生成器单点变异各有测试，期望值不变且 `check_elf` 拒绝；共享函数与理由见“独立预期与共享函数”。 |
 | 2 契约 | 每个站点固定原对象完整 32 位指令字，并逐字段比较重定位记录（种类、pcrel、extern、宽度、符号/加数与分支方向）；ADDEND 记录也逐项比较；GOT 低 12 位强制 64 位 LDR；`P+0xc8` 三个 ADDEND 标志变异、`A+0x688`、`P+0x60`、`P+0x40` 变异均在 `test_contract_rejects_pinned_instruction_and_addend_mutations` 中拒绝；Mac 与 CI 的九个新对象 SHA-256 逐字节一致。 |
 | 3 轨迹 | 按入口/高位/报告阶段使用真实代码边界（`.report` 实际节范围），所有客体 PC 要求 4 字节对齐，填充/常量/另一别名拒绝，host 地址按原始字符串严格比较，仍只调用一次 `xnu_smp.trace_events`，正向样本不在开头预置报告 TB；`V+0x7cb80`、`V+0x7cc40`、`R+0x7fffc`、`R+0x7d001`（含 rewind）与大小写不同 host 均拒绝。 |
-| 4 收工 | 明确区分自行退出（退出码 0、stderr 空）与主动 `SIGTERM`（退出码 0、stderr 整体匹配唯一一行含唯一 LF）；允许进程名仅 `<unknown process>` 与 `qemu-system-aarch64` 并写明依据；替身在输出前装好最终处理器，测试核对实际退出码，不依赖固定短延时；本机连续运行 20 次通过。 |
+| 4 收工 | 明确区分自行退出（退出码 0、stderr 空）与主动 `SIGTERM`（退出码 0、stderr 整体匹配唯一一行含唯一 LF）；按发送者进程名实际来源允许 `<unknown process>`（macOS 无 `/proc`）与运行时自身 `/proc/self/cmdline` 首项（Linux），并写明依据；替身在输出前装好最终处理器，测试核对实际退出码，不依赖固定短延时；本机连续运行 20 次通过。 |
 | 5 字段宽度 | `early/arminit_layout.c` 补齐 `clock_frequency_info_t` 九个字段与 `boot_args.Video` 六个成员宽度；测试按字段名逐项核对 94 个 `WIDTH` 断言。 |
 | 6 测试承接 | 补齐链接器负例、Macho 解析、重复定义、节名错误、掩码截断、ADR 替换、短补丁、未知 kind/符号索引 0/重复站点/ADDEND 改值、五例独立常量矩阵、栈顶 GOT 值、全序列物理别名折叠、无输出 exit 7、仅尾标记、纯静默挂起；段重叠样本文件偏移改为 0x800 并断言拒绝原因为重叠；每次只破坏一项。 |
 | 7 文档 | type 10 计数改为 26；修正 `A+0x28` 调用点与被调函数、`+0x53c…+0x574` 与 `+0x578` 起已保留区、保护字测试覆盖范围、帧行 128 个十六进制字符、收工/轨迹/契约/独立预期与命令顺序（先构建后测试），并按原对象与最终代码复核全文。 |
@@ -271,5 +271,5 @@ python3 qemu_check.py --xnu --cold --platform --identify --timer --queue --conte
 ## 未验证项
 
 - 未验证任何真实内核、线程自举、中断控制器、串口设备驱动或非 QEMU `virt` 平台；`arm_init` 之后未执行的调用、空函数与占位仅按静态分析列出。
-- 本机 QEMU 11.2.0 只对五例做连续两轮单独报告；CI 的 QEMU 10.2.1 与完整构建矩阵由 push 的 CI 日志核对。CI 日志未打印 stderr 的原始终止行，因此 10.2.1 的进程名形式 `qemu-system-aarch64` 仅依据 QEMU 源码与替身测试核对，未从 CI 实际 stderr 观测。
+- 本机 QEMU 11.2.0 只对五例做连续两轮单独报告；CI 的 QEMU 10.2.1 与完整构建矩阵由 push 的 CI 日志核对。CI 日志未打印 stderr 的原始终止行，因此 10.2.1 的发送者进程名形式仅依据 QEMU 源码、运行时 `/proc/self/cmdline` 推导与 CI 严格校验通过间接印证，未从 CI 实际 stderr 原文直接观测。
 - `cpu_io_recompile` 行只在报告程序范围接受；若某个 QEMU 版本仍在该范围输出，本实现按行验证并可重复；其它版本未逐一验证。

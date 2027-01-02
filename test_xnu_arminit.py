@@ -1366,23 +1366,21 @@ def finish(code):
         pass
     os._exit(code)
 HANDLERS = {
-    'valid_unknown': 'unknown', 'valid_linux': 'linux', 'valid_extra_lf': 'extra_lf',
+    'valid': 'name', 'valid_extra_lf': 'extra_lf',
     'valid_no_newline': 'no_newline', 'valid_extra_bytes': 'extra_bytes',
     'valid_wrong_pid': 'wrong_pid', 'valid_empty_stderr': 'empty',
     'valid_bad_proc': 'bad_proc', 'valid_noise': 'noise',
     'exit0': 'ignore', 'exit7': 'ignore', 'cr': 'ignore', 'extra': 'ignore',
-    'no_output_exit7': 'ignore', 'tail_marker': 'ignore', 'delayed': 'unknown',
-    'no_end': 'unknown', 'ignore': 'ignore', 'silent_hang': 'ignore',
+    'no_output_exit7': 'ignore', 'tail_marker': 'ignore', 'delayed': 'name',
+    'no_end': 'name', 'ignore': 'ignore', 'silent_hang': 'ignore',
 }
 kind = HANDLERS[mode]
 if kind == 'ignore':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 else:
     def handler(signum, frame_obj):
-        if kind == 'unknown':
-            text = line()
-        elif kind == 'linux':
-            text = line('qemu-system-aarch64')
+        if kind == 'name':
+            text = line(os.environ.get('FAKE_PROC', '<unknown process>'))
         elif kind == 'extra_lf':
             text = line() + '\\n'
         elif kind == 'no_newline':
@@ -1447,7 +1445,7 @@ else:
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
         status_path.write_text('{}')
         old_path = os.environ.get('PATH', '')
-        keys = ('FAKE_MODE', 'FAKE_FRAME', 'FAKE_TRACE', 'FAKE_STATUS')
+        keys = ('FAKE_MODE', 'FAKE_FRAME', 'FAKE_TRACE', 'FAKE_STATUS', 'FAKE_PROC')
         old_env = {k: os.environ.get(k) for k in keys}
         os.environ['PATH'] = str(tmp) + os.pathsep + old_path
         os.environ['FAKE_FRAME'] = str(frame_path)
@@ -1482,15 +1480,35 @@ else:
                     got = status()
                     self.assertEqual(got['exit'], expected['exit'])
                     self.assertEqual(got['term'], expected['term'])
-            for mode in ('valid_unknown', 'valid_linux'):
-                reset(mode)
-                with self.subTest(mode=mode):
+            allowed = arm._sender_names(os.getpid())
+            self.assertIn('<unknown process>', allowed)
+            for index, name in enumerate(allowed):
+                reset('valid')
+                os.environ['FAKE_PROC'] = name
+                with self.subTest(sender=index):
                     result = arm.boot('arminit', timeout=5)
                     self.assertEqual(result.termination, 'signal')
                     self.assertEqual(result.returncode, 0)
                     self.assertEqual(result.events, exp.events)
                     self.assertEqual(status()['exit'], 0)
                     self.assertEqual(status()['term'], 1)
+            # Direct contract checks for exact single-line diagnostics.
+            pid = os.getpid()
+            line = 'qemu-system-aarch64: terminating on signal 15 from pid %d (%%s)' % pid
+            for name in allowed:
+                self.assertTrue(arm._signal_stderr(pid, (line % name + '\n').encode(),
+                                                   allowed))
+            for bad in (line % allowed[0], line % allowed[0] + '\n\n',
+                        line % 'other-process' + '\n',
+                        ('qemu-system-aarch64: terminating on signal 15 from pid %d (%s)\n'
+                         % (pid + 1, allowed[0])), b''):
+                self.assertFalse(arm._signal_stderr(pid, bad.encode()
+                                                    if isinstance(bad, str) else bad, allowed))
+            reset('valid')
+            os.environ['FAKE_PROC'] = 'other-process'
+            with self.assertRaises(ValueError):
+                arm.boot('arminit', timeout=5)
+            os.environ['FAKE_PROC'] = '<unknown process>'
             reset('exit0')
             result = arm.boot('arminit', timeout=5)
             self.assertEqual(result.termination, 'exit')
@@ -1555,7 +1573,8 @@ else:
         self.assertIn('共享函数', text)
         self.assertNotIn('逐字节测试覆盖每个保护字', text)
         self.assertIn('<unknown process>', text)
-        self.assertIn('qemu-system-aarch64)', text)
+        self.assertIn('/proc/<pid>/cmdline', text)
+        self.assertIn('发送者进程名', text)
         block = text[text.index('## 验证命令'):]
         self.assertLess(block.index('xnu_arminit.build()'),
                         block.index('unittest test_xnu_arminit'))

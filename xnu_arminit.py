@@ -4225,16 +4225,38 @@ def _trace_has_end(path, want_pc):
     return int(match.group(4), 16) == want_pc
 
 
-def _signal_stderr(pid, data):
+def _sender_names(pid):
+    """Allowed sender-name spellings for QEMU's kill diagnostic.
+
+    QEMU prints the name of the process that sent the signal (not its own
+    name) using qemu_get_pid_name(pid): on Linux it reads the first
+    NUL-terminated field of /proc/<pid>/cmdline, which is our own argv[0];
+    on macOS there is no /proc, so it prints "<unknown process>".  Derive the
+    Linux spelling from our own /proc entry at runtime instead of hardcoding it.
+    """
+    names = ['<unknown process>']
+    try:
+        data = Path('/proc/%d/cmdline' % pid).read_bytes()
+    except OSError:
+        data = b''
+    first = data.split(b'\0', 1)[0]
+    if first:
+        try:
+            name = first.decode('ascii')
+        except UnicodeDecodeError:
+            name = ''
+        if name and len(name) <= 128 and not any(c in name for c in '\r\n()'):
+            names.append(name)
+    return tuple(names)
+
+
+def _signal_stderr(pid, data, sender_names):
     """Exact single-line QEMU termination diagnostic (with its unique LF)."""
     try:
         text = bytes(data).decode('ascii')
     except UnicodeDecodeError:
         return False
-    # QEMU 10.2.1 on Linux reads /proc/<pid>/cmdline for the sender name, which
-    # is our argv[0] "qemu-system-aarch64"; QEMU 11.2.0 on macOS has no /proc
-    # and prints "<unknown process>".  No other spelling is accepted.
-    for name in ('<unknown process>', 'qemu-system-aarch64'):
+    for name in sender_names:
         if text == ('qemu-system-aarch64: terminating on signal 15 from pid %d (%s)\n'
                     % (pid, name)):
             return True
@@ -4342,7 +4364,7 @@ def boot(case, *, timeout=30):
         if returncode != 0:
             raise ValueError('Unexpected QEMU exit status')
         if sig_sent:
-            if not _signal_stderr(os.getpid(), err):
+            if not _signal_stderr(os.getpid(), err, _sender_names(os.getpid())):
                 raise ValueError('Unexpected QEMU termination diagnostic')
             termination = 'signal'
         else:
